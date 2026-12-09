@@ -1,0 +1,27 @@
+# Борд проекта: Telegram-бот канбан задач команды (grinders)
+# Формат работы — очередь, не скрам: backlog это приоритизированная очередь,
+# активные статусы (doing, review) держатclaim, done освобождает.
+name: tg-kanban bot
+initial: backlog
+
+statuses:
+  - id: backlog
+    label: Очередь
+  - id: doing
+    label: В работе
+    active: true
+  - id: blocked
+    label: Заблокировано
+  - id: review
+    label: Ревью
+    active: true
+  - id: done
+    label: Готово
+    terminal: true
+
+transitions:
+  backlog: [doing, blocked]
+  doing: [backlog, review, blocked]
+  blocked: [backlog, doing]
+  review: [doing, done, backlog]
+  done: [doing]
