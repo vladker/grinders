@@ -71,11 +71,16 @@ def session(pins: Sequence[str] | None = None) -> BaseSession:
     chain = tuple(pins) if pins else pinned_ips()
     if not chain:
         raise ValueError("не задан ни один адрес для подмены")
-    aio_session = AiohttpSession()
-    aio_session._connector_init["resolver"] = PinResolver(chain)
+    proxy = os.environ.get("TGKANBAN_PROXY", "").strip()
+    aio_session = AiohttpSession(proxy=proxy or None)
+    if not proxy:
+        aio_session._connector_init["resolver"] = PinResolver(chain)
     aio_session._connector_init.pop("ttl_dns_cache", None)
     aio_session._should_reset_connector = True
-    log.info("api.telegram.org: кроме ДНС пробуем %s", ", ".join(chain))
+    if proxy:
+        log.info("telegram через прокси %s", proxy)
+    else:
+        log.info("api.telegram.org: кроме ДНС пробуем %s", ", ".join(chain))
     return aio_session
 
 
