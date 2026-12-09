@@ -1,7 +1,7 @@
-# ДНС api.telegram.org на этом хосте отдаёт адрес, до которого нет пути: прямой
-# запрос уходит в таймаут, а запрос к рабочему IP того же домена отвечает сразу.
-# Поэтому резолвер ниже подменяет адрес домена, а сертификат проверяется как обычно.
-"""Транспорт до сервера Telegram с подменой адреса домена."""
+# ДНС api.telegram.org то отдаёт адрес, до которого нет пути (127.0.0.53), то живые
+# адреса, до которых пути нет из-за провайдера. Резолвер ниже ставит в очередь всё:
+# сначала то, что отдал ДНС (если это не 127.x), потом публичные IP Telegram.
+"""Транспорт до сервера Telegram с запасными адресами домена."""
 
 from __future__ import annotations
 
@@ -19,8 +19,15 @@ from aiohttp.resolver import ThreadedResolver
 log = logging.getLogger("tgkanban.net")
 
 HOST = "api.telegram.org"
-# Публичные адреса API Telegram; первый проверен с этого хоста 09.12.
-FALLBACK_IPS: tuple[str, ...] = ("149.154.167.220", "149.154.167.51", "149.154.166.120")
+# Публичные адреса API Telegram; проверяются все по очереди, порядок не важен.
+FALLBACK_IPS: tuple[str, ...] = (
+    "149.154.166.110",
+    "149.154.167.220",
+    "149.154.167.51",
+    "149.154.166.120",
+    "91.108.56.130",
+    "91.108.56.192",
+)
 
 
 def pinned_ips(raw: str | None = None) -> tuple[str, ...]:
@@ -32,11 +39,11 @@ def pinned_ips(raw: str | None = None) -> tuple[str, ...]:
 
 
 class PinResolver(ThreadedResolver):
-    """Отвечает за домен фиксированным адресом, остальное резолверит как обычно."""
+    """Очередь адресов Telegram: ответ ДНС первым, публичные IP запасными."""
 
-    def __init__(self, pins: dict[str, str]) -> None:
+    def __init__(self, pins: Sequence[str]) -> None:
         super().__init__(None)
-        self._pins = pins
+        self._pins = tuple(pins)
 
     async def resolve(
         self,
@@ -44,24 +51,31 @@ class PinResolver(ThreadedResolver):
         port: int = 0,
         family: socket.AddressFamily = socket.AF_INET,
     ) -> list[ResolveResult]:
-        ip = self._pins.get(host)
-        if ip is None:
+        if host != HOST or not self._pins:
             return await super().resolve(host, port, family)
-        return [{"hostname": host, "host": ip, "port": port, "family": int(family), "proto": 0, "flags": 0}]
+        try:
+            real = await super().resolve(host, port, family)
+        except Exception:  # ДНС может лежать - тогда только публичные адреса
+            real = []
+        # Отравленный ДНС отдаёт 127.0.0.53: с ним говорить бессмысленно.
+        good = [r for r in real if not str(r["host"]).startswith("127.")]
+        pinned: list[ResolveResult] = [
+            {"hostname": host, "host": ip, "port": port, "family": int(family), "proto": 0, "flags": 0}
+            for ip in self._pins
+        ]
+        return [*good, *pinned]
 
 
 def session(pins: Sequence[str] | None = None) -> BaseSession:
-    """Сессия aiogram, у которой коннектор резолвит сервер Telegram на фиксированный IP."""
+    """Сессия aiogram, у которой коннектор перебирает адреса Telegram по очереди."""
     chain = tuple(pins) if pins else pinned_ips()
-    first, *rest = chain
-    if not first:
+    if not chain:
         raise ValueError("не задан ни один адрес для подмены")
     aio_session = AiohttpSession()
-    aio_session._connector_init["resolver"] = PinResolver({HOST: first})
+    aio_session._connector_init["resolver"] = PinResolver(chain)
     aio_session._connector_init.pop("ttl_dns_cache", None)
     aio_session._should_reset_connector = True
-    if rest:
-        log.info("api.telegram.org закреплен за %s; запасные: %s", first, ", ".join(rest))
+    log.info("api.telegram.org: кроме ДНС пробуем %s", ", ".join(chain))
     return aio_session
 
 
