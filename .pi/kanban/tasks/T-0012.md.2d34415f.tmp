@@ -1,0 +1,23 @@
+---
+id: T-0012
+title: T-G12 все действия из меню (клавиатура, шаг с вопросом)
+status: doing
+created: 2026-12-09T13:31:27.562Z
+updated: 2026-12-09T13:32:03.383Z
+rev: 2
+history:
+  - at: 2026-12-09T13:31:27.562Z
+    action: create
+    by: root
+    to: backlog
+  - at: 2026-12-09T13:32:03.383Z
+    action: move
+    by: root
+    from: backlog
+    to: doing
+  - at: 2026-12-09T13:32:03.383Z
+    action: assign
+    by: root
+    assignee: root
+assignee: root
+---

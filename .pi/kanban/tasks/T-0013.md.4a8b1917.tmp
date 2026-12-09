@@ -1,0 +1,31 @@
+---
+id: T-0013
+title: T-G13 ссылка на задачу, /share в личку, общая доска и авто-вступление
+status: review
+created: 2026-12-09T13:31:29.098Z
+updated: 2026-12-09T13:32:08.836Z
+rev: 4
+history:
+  - at: 2026-12-09T13:31:29.098Z
+    action: create
+    by: root
+    to: backlog
+  - at: 2026-12-09T13:32:04.758Z
+    action: move
+    by: root
+    from: backlog
+    to: doing
+  - at: 2026-12-09T13:32:04.758Z
+    action: assign
+    by: root
+    assignee: root
+  - at: 2026-12-09T13:32:06.202Z
+    action: move
+    by: root
+    from: doing
+    to: review
+assignee: root
+---
+
+<!-- kanban:comment at=2026-12-09T13:32:08.836Z by=root -->
+ссылка https://t.me/<bot>?start=task-N в карточке (кнопка 🔗) и /link; /share 12 @anna отправляет карточку в личку и втягивает человека в область; /start task-N пускает незнакомца участником; миграция v2: приглашение по @username (человек мог ещё не писать боту) + таблица flows; в групповом чате писавший становится участником области; /board create|list|use для общей доски. Тесты: test_menu.py (9 тестов).
