@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
 import pytest
+from PIL import Image
 
 from tgkanban.board import (
     BadInput,
@@ -12,35 +16,51 @@ from tgkanban.board import (
     add_note,
     assign,
     block_task,
+    blockers_of,
+    board_tasks,
     checks_of,
     close_task,
+    close_theme,
     column_tasks,
     create_area,
+    create_from_template,
     create_task,
     create_team,
+    create_theme,
     depend,
+    dependents_of,
     digest,
     due_reminders,
     ensure_user,
     get_task,
+    helpers_of,
     invite,
+    link_tasks,
+    list_themes,
+    mark_theme_asked,
     members,
     mine,
     move_task,
     next_task,
+    notes_of,
     role_of,
     search,
     set_due,
     set_priority,
     set_role,
+    set_task_theme,
     set_wip,
     stale_tasks,
+    themes_finished,
     toggle_check,
     undo_last,
 )
 from tgkanban.db import connect, migrate, schema_version, tx
 
 ROOT, ANNA, BOB, VERA = 1, 2, 3, 4
+BOARD = 1
+UTC = ZoneInfo("UTC")
+NOW = 1_700_000_000
 
 
 @pytest.fixture
@@ -64,7 +84,11 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 2
+    assert schema_version(conn) == 4
+    assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
+    assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"themes", "task_helpers"} <= tables
     assert conn.execute("SELECT COUNT(*) FROM flows").fetchone()[0] == 0
     assert "invitee_username" in [r[1] for r in conn.execute("PRAGMA table_info(invites)")]
     assert conn.execute("SELECT COUNT(*) FROM columns WHERE board_id = 1").fetchone()[0] == 6
@@ -232,3 +256,112 @@ def test_search_mine_stale_digest(conn):
     assert d["counts"]["В работе"] == 1
     assert d["per_person"]["@anna"] == 1
     assert checks_of(conn, t)[0]["done"] == 1
+
+
+def area_id_of(conn) -> int:
+    return int(conn.execute("SELECT id FROM areas LIMIT 1").fetchone()["id"])
+
+
+def test_task_template_fills_every_field(conn):
+    with tx(conn):
+        blocker = create_task(conn, board_id=BOARD, actor_id=ROOT, title="выдать доступ")
+        set_role(conn, area_id_of(conn), BOB, "member", ROOT)
+        topic = create_theme(conn, area_id=area_id_of(conn), actor_id=ROOT, title="Релиз 2.0")
+        task = create_from_template(
+            conn,
+            board_id=BOARD,
+            actor_id=ROOT,
+            title="собрать сборку",
+            description="нужен установщик на windows 10",
+            assignee_id=ANNA,
+            result_channel="почта",
+            theme_id=int(topic["id"]),
+            helpers=(BOB,),
+            blocked_by=(int(blocker["id"]),),
+        )
+    assert task["description"] == "нужен установщик на windows 10"
+    assert task["result_channel"] == "почта"
+    assert task["assignee_id"] == ANNA
+    assert task["theme_id"] == int(topic["id"])
+    assert [h["tg_user_id"] for h in helpers_of(conn, int(task["id"]))] == [BOB]
+    assert [b["id"] for b in blockers_of(conn, int(task["id"]))] == [int(blocker["id"])]
+    assert [d["id"] for d in dependents_of(conn, int(blocker["id"]))] == [int(task["id"])]
+
+
+def test_template_helper_must_belong_to_the_area(conn):
+    with tx(conn), pytest.raises(BadInput):
+        create_from_template(conn, board_id=BOARD, actor_id=ROOT, title="чужой помощник", helpers=(VERA,))
+
+
+def test_link_tasks_directions(conn):
+    with tx(conn):
+        left = create_task(conn, board_id=BOARD, actor_id=ROOT, title="пила")
+        right = create_task(conn, board_id=BOARD, actor_id=ROOT, title="молоток")
+        link_tasks(conn, int(left["id"]), int(right["id"]), ROOT, "blocks")
+    assert [d["id"] for d in dependents_of(conn, int(left["id"]))] == [int(right["id"])]
+    with tx(conn), pytest.raises(BadInput):
+        link_tasks(conn, int(right["id"]), int(left["id"]), ROOT, "blocked_by")
+
+
+def test_backup_snapshot_roundtrip_and_picture(conn, tmp_path):
+    from tgkanban import backup, boardpic
+
+    with tx(conn):
+        first = create_task(conn, board_id=BOARD, actor_id=ROOT, title="раз")
+        add_note(conn, int(first["id"]), ROOT, "коммент раз")
+        second = create_task(conn, board_id=BOARD, actor_id=ROOT, title="два")
+        add_note(conn, int(second["id"]), ROOT, "коммент два")
+
+    manifest = backup.dump(conn, tmp_path / "backups", tz=UTC, why="тест")
+    assert manifest["counts"]["tasks"] == 2
+    snapshot = Path(manifest["path"])
+    assert (snapshot / "dump.json").exists()
+    assert (snapshot / "manifest.json").exists()
+    assert any(p.name.startswith("board-1-") and p.suffix == ".csv" for p in snapshot.iterdir())
+
+    gone = backup.wipe(conn)
+    assert gone["tasks"] == 2
+    assert board_tasks(conn, BOARD) == []
+
+    restored = backup.restore(conn, manifest["path"])
+    assert restored["tasks"] == 2
+    assert sorted(t["title"] for t in board_tasks(conn, BOARD)) == ["два", "раз"]
+    bodies = [n["body"] for t in board_tasks(conn, BOARD) for n in notes_of(conn, int(t["id"]))]
+    assert "коммент раз" in bodies
+    assert "коммент два" in bodies
+
+    root = tmp_path / "kept"
+    for name in ("2026-01-01-000000", "2026-01-02-000000", "2026-01-03-000000"):
+        (root / name).mkdir(parents=True)
+    assert backup.prune(root, 2) == ["2026-01-01-000000"]
+
+    picture = boardpic.draw_board(conn, BOARD, tmp_path / "board.png", UTC, NOW)
+    image = Image.open(picture)
+    assert image.format == "PNG"
+    assert image.width > 400
+    assert image.height > 150
+
+
+def test_theme_question_when_its_tasks_are_done(conn):
+    with tx(conn):
+        topic = create_theme(conn, area_id=area_id_of(conn), actor_id=ROOT, title="Отчёт за год")
+        first = create_task(conn, board_id=BOARD, actor_id=ROOT, title="собрать цифры")
+        second = create_task(conn, board_id=BOARD, actor_id=ROOT, title="сверить")
+        set_task_theme(conn, int(first["id"]), ROOT, int(topic["id"]))
+        set_task_theme(conn, int(second["id"]), ROOT, int(topic["id"]))
+    assert themes_finished(conn) == []
+    with tx(conn):
+        close_task(conn, int(first["id"]), ROOT)
+    assert themes_finished(conn) == []
+    with tx(conn):
+        close_task(conn, int(second["id"]), ROOT)
+    done = themes_finished(conn)
+    assert [x["title"] for x in done] == ["Отчёт за год"]
+    mark_theme_asked(conn, int(done[0]["id"]))
+    assert themes_finished(conn) == []
+    with tx(conn):
+        closed = close_theme(conn, int(done[0]["id"]), ROOT)
+    assert closed["status"] == "closed"
+    assert closed["closed"] == 2
+    assert list_themes(conn, area_id_of(conn)) == []
+    assert [x["title"] for x in list_themes(conn, area_id_of(conn), "closed")] == ["Отчёт за год"]

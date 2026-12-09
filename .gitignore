@@ -10,3 +10,11 @@ data/
 .coverage
 .pytest_cache/
 .ruff_cache/
+
+# живая база и кэш тулчейнов
+*.db
+*.db-wal
+*.db-shm
+# состояние харнеса
+.pi/fabric/
+.pi/loops/

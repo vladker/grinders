@@ -46,6 +46,7 @@ strict = ["tgkanban/times.py"]
 
 [dependency-groups]
 dev = [
+    "pillow>=13.0.0",
     "pyright>=1.1.414",
     "pytest-asyncio>=1.5.0",
 ]

@@ -25,6 +25,14 @@ KIND_ICON = {
 }
 
 
+def plain(value: Any) -> str:
+    """Текст для кнопки: без разметки и переносов."""
+    text = str(value)
+    for a, b in (("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"')):
+        text = text.replace(a, b)
+    return " ".join(text.split())
+
+
 def esc(value: Any) -> str:
     return escape("" if value is None else str(value))
 
@@ -68,6 +76,10 @@ def card_text(
     column_count: int,
     tz: ZoneInfo,
     ts: int,
+    description: str | None = None,
+    channel: str | None = None,
+    theme: str | None = None,
+    helpers: list[str] | None = None,
 ) -> str:
     """Карточка задачи: то, что человек читает с телефона."""
     icon = KIND_ICON.get(str(column["kind"]), "📄")
@@ -83,6 +95,12 @@ def card_text(
 
     if task["blocked_reason"]:
         lines.append(f"⛔ {esc(task['blocked_reason'])}")
+    if theme:
+        lines.append(f"🗂 <b>тема:</b> {esc(theme)}")
+    if channel:
+        lines.append(f"📮 сдавать результат: {esc(channel)}")
+    if helpers:
+        lines.append("👥 помогают: " + ", ".join(esc(h) for h in helpers))
     if labels:
         lines.append("🏷 " + " ".join(f"#{esc(x)}" for x in labels))
     if checks:
@@ -107,6 +125,9 @@ def card_text(
     if extra:
         lines.append(" · ".join(extra))
 
+    if description:
+        lines.append("")
+        lines.append(esc(description))
     lines.append("")
     lines.append(f"<i>создал {esc(creator)}, {stamp(task['created_at'], tz)}</i>")
     return "\n".join(lines)
@@ -118,6 +139,7 @@ def feed_text(
     """Закреплённая лента колонки: живая доска в чате."""
     icon = KIND_ICON.get(str(column["kind"]), "📄")
     head = f"<b>{icon} {esc(column['name'])}</b> — {wip_line(column, len(tasks))}"
+
     if not tasks:
         return f"{head}\n<i>пусто</i>"
     lines = [head, ""]
@@ -129,6 +151,77 @@ def feed_text(
             due = " 🔴" if int(t["due_at"]) < ts else f" ⏰{stamp(t['due_at'], tz, '%d.%m')}"
         lines.append(f"{dot} <b>#{t['id']}</b> {esc(str(t['title'])[:70])} · {esc(who)}{due}")
     return "\n".join(lines)
+
+
+def boards_line(boards: list[dict[str, Any]], current_id: int) -> str:
+    """Список досок области прямо в ленте: видно, куда можно переключиться."""
+    parts = []
+    for item in boards:
+        name = esc(str(item["name"]))
+        parts.append(f"<b>▸ {name}</b>" if int(item["id"]) == current_id else name)
+    return "🗂 доски: " + " · ".join(parts) if parts else "🗂 досок нет"
+
+
+def sort_by_due(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Просроченные и скорые наверх; без срока — в конец."""
+    return sorted(
+        tasks,
+        key=lambda t: (t["due_at"] is None, int(t["due_at"] or 0), -int(t["priority"] or 1), int(t["id"])),
+    )
+
+
+def mine_text(
+    owner: str,
+    tasks: list[dict[str, Any]],
+    tz: ZoneInfo,
+    ts: int,
+    *,
+    mode: str = "due",
+    order: list[str] | None = None,
+    boards: list[dict[str, Any]] | None = None,
+    current_board: int = 0,
+) -> str:
+    """Лента человека: его задачи по сроку или разложенные по статусам."""
+    late = [t for t in tasks if t["due_at"] is not None and int(t["due_at"]) < ts]
+    head = f"<b>👤 {esc(owner)}</b> — {len(tasks)} задач" + (f", из них 🔴 {len(late)}" if late else "")
+    lines = [head, ""]
+    if not tasks:
+        return head + "\n<i>на тебе ничего нет</i>"
+
+    def row(t: dict[str, Any]) -> str:
+        dot = PRIO_DOT[int(t["priority"] or 1)]
+        due = due_line(t["due_at"], tz, ts)
+        where = f" · {KIND_ICON.get(str(t.get('column_kind', '')), '📄')} {esc(t['column_name'])}"
+        tail = f"{due}" if due else ""
+        return f"{dot} <b>#{t['id']}</b> {esc(str(t['title'])[:60])}{where}" + (
+            f"\n     {tail}" if tail else ""
+        )
+
+    if mode == "status":
+        wanted = order or sorted({str(t["column_name"]) for t in tasks})
+        by_column: dict[str, list[dict[str, Any]]] = {}
+        for t in tasks:
+            by_column.setdefault(str(t["column_name"]), []).append(t)
+        for name in wanted:
+            group = by_column.pop(name, [])
+            if not group:
+                continue
+            lines.append(f"<b>{esc(name)}</b> · {len(group)}")
+            for t in sort_by_due(group):
+                lines.append(row(t))
+            lines.append("")
+        for name, group in by_column.items():
+            lines.append(f"<b>{esc(name)}</b> · {len(group)}")
+            for t in sort_by_due(group):
+                lines.append(row(t))
+    else:
+        for t in sort_by_due(tasks):
+            lines.append(row(t))
+
+    if boards:
+        lines.append("")
+        lines.append(boards_line(boards, current_board))
+    return "\n".join(lines).rstrip()
 
 
 def digest_text(area_name: str, board_name: str, data: dict[str, Any], tz: ZoneInfo, ts: int) -> str:

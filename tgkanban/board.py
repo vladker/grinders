@@ -1118,6 +1118,249 @@ def checks_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
     ]
 
 
+# --- темы, помощники и шаблон задачи ---------------------------------
+
+CHANNELS = ("почта", "telegram", "встреча", "документ", "комментарий в задаче")
+
+
+def create_theme(
+    conn: sqlite3.Connection, *, area_id: int, actor_id: int, title: str, notes: str | None = None
+) -> dict[str, Any]:
+    """Тема — связка задач. Её выбирают в шаблоне задачи."""
+    require(conn, actor_id, area_id, "task.create")
+    title = (title or "").strip()
+    if not title:
+        raise BadInput("нужно название темы")
+    try:
+        cur = conn.execute(
+            "INSERT INTO themes (area_id, title, notes, creator_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            (area_id, title, notes, actor_id, now()),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise BadInput(f"тема «{title}» уже есть") from exc
+    return theme(conn, _last_id(cur))
+
+
+def theme(conn: sqlite3.Connection, theme_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM themes WHERE id = ?", (theme_id,)).fetchone()
+    if row is None:
+        raise NotFound("нет такой темы")
+    out = dict(row)
+    out["open"], out["closed"] = theme_counts(conn, theme_id)
+    return out
+
+
+def theme_counts(conn: sqlite3.Connection, theme_id: int) -> tuple[int, int]:
+    row = conn.execute(
+        "SELECT SUM(closed_at IS NULL), SUM(closed_at IS NOT NULL) FROM tasks WHERE theme_id = ?",
+        (theme_id,),
+    ).fetchone()
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+def list_themes(conn: sqlite3.Connection, area_id: int, status: str | None = "open") -> list[dict[str, Any]]:
+    if status is None:
+        rows = conn.execute(
+            "SELECT * FROM themes WHERE area_id = ? ORDER BY created_at", (area_id,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM themes WHERE area_id = ? AND status = ? ORDER BY created_at", (area_id, status)
+        ).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["open"], item["closed"] = theme_counts(conn, int(item["id"]))
+        out.append(item)
+    return out
+
+
+def set_task_theme(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, theme_id: int | None
+) -> dict[str, Any]:
+    task = _guard_edit(conn, task_id, actor_id)
+    if theme_id is not None:
+        area_id = area_for_board(conn, int(task["board_id"]))
+        found = conn.execute(
+            "SELECT id FROM themes WHERE id = ? AND area_id = ?", (theme_id, area_id)
+        ).fetchone()
+        if found is None:
+            raise BadInput("тема из другой области")
+    _undo(conn, actor_id, task, "theme")
+    conn.execute("UPDATE tasks SET theme_id = ?, updated_at = ? WHERE id = ?", (theme_id, now(), task_id))
+    _touch(conn, task_id)
+    name = "" if theme_id is None else str(theme(conn, int(theme_id))["title"])
+    _event(conn, task_id, actor_id, "theme", name)
+    return get_task(conn, task_id)
+
+
+def close_theme(conn: sqlite3.Connection, theme_id: int, actor_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM themes WHERE id = ?", (theme_id,)).fetchone()
+    if row is None:
+        raise NotFound("нет такой темы")
+    require(conn, actor_id, int(row["area_id"]), "wip.set")
+    conn.execute(
+        "UPDATE themes SET status = 'closed', closed_at = ?, asked_at = NULL WHERE id = ?", (now(), theme_id)
+    )
+    return theme(conn, theme_id)
+
+
+def reopen_theme(conn: sqlite3.Connection, theme_id: int, actor_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM themes WHERE id = ?", (theme_id,)).fetchone()
+    if row is None:
+        raise NotFound("нет такой темы")
+    require(conn, actor_id, int(row["area_id"]), "wip.set")
+    conn.execute(
+        "UPDATE themes SET status = 'open', closed_at = NULL, asked_at = NULL WHERE id = ?", (theme_id,)
+    )
+    return theme(conn, theme_id)
+
+
+def themes_finished(conn: sqlite3.Connection, cooldown: int = 7 * 86400) -> list[dict[str, Any]]:
+    """Открытые темы, где все задачи закрыты: бот должен спросить, что с ними делать.
+
+    Спрошенную тему вспоминаем не раньше, чем через неделю после вопроса.
+    """
+    rows = conn.execute(
+        "SELECT * FROM themes WHERE status = 'open' "
+        "AND (asked_at IS NULL OR asked_at <= ?) "
+        "AND EXISTS (SELECT 1 FROM tasks WHERE theme_id = themes.id) "
+        "AND NOT EXISTS (SELECT 1 FROM tasks WHERE theme_id = themes.id AND closed_at IS NULL) "
+        "ORDER BY id",
+        (now() - cooldown,),
+    ).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["open"], item["closed"] = theme_counts(conn, int(item["id"]))
+        out.append(item)
+    return out
+
+
+def mark_theme_asked(conn: sqlite3.Connection, theme_id: int) -> None:
+    conn.execute("UPDATE themes SET asked_at = ? WHERE id = ?", (now(), theme_id))
+
+
+def set_description(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, text: str | None
+) -> dict[str, Any]:
+    task = _guard_edit(conn, task_id, actor_id)
+    _undo(conn, actor_id, task, "description")
+    conn.execute("UPDATE tasks SET description = ?, updated_at = ? WHERE id = ?", (text, now(), task_id))
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "description", (text or "")[:80])
+    return get_task(conn, task_id)
+
+
+def set_result_channel(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, channel: str | None
+) -> dict[str, Any]:
+    task = _guard_edit(conn, task_id, actor_id)
+    _undo(conn, actor_id, task, "channel")
+    conn.execute(
+        "UPDATE tasks SET result_channel = ?, updated_at = ? WHERE id = ?", (channel, now(), task_id)
+    )
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "channel", channel or "")
+    return get_task(conn, task_id)
+
+
+def helpers_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT u.* FROM task_helpers h JOIN users u ON u.tg_user_id = h.user_id WHERE h.task_id = ? "
+        "ORDER BY h.added_at",
+        (task_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_helper(conn: sqlite3.Connection, task_id: int, actor_id: int, user_id: int) -> dict[str, Any]:
+    """Помощник — из состава области; он не ответственный, но его видно на карточке."""
+    task = _guard_edit(conn, task_id, actor_id)
+    area_id = area_for_board(conn, int(task["board_id"]))
+    if role_of(conn, user_id, area_id) is None:
+        raise BadInput("человека нет в составе области")
+    if int(task["assignee_id"] or 0) == int(user_id):
+        raise BadInput("это и так ответственный")
+    conn.execute(
+        "INSERT OR IGNORE INTO task_helpers (task_id, user_id, added_by, added_at) VALUES (?, ?, ?, ?)",
+        (task_id, user_id, actor_id, now()),
+    )
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "helper", display_name(conn, user_id))
+    return get_task(conn, task_id)
+
+
+def remove_helper(conn: sqlite3.Connection, task_id: int, actor_id: int, user_id: int) -> dict[str, Any]:
+    _guard_edit(conn, task_id, actor_id)
+    conn.execute("DELETE FROM task_helpers WHERE task_id = ? AND user_id = ?", (task_id, user_id))
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "helper", "− " + display_name(conn, user_id))
+    return get_task(conn, task_id)
+
+
+def link_tasks(conn: sqlite3.Connection, task_id: int, other_id: int, actor_id: int, direction: str) -> None:
+    """direction = 'blocks': задача блокирует other_id; 'blocked_by': задача ждёт other_id."""
+    if int(task_id) == int(other_id):
+        raise BadInput("задача не может ждать саму себя")
+    task = _guard_edit(conn, task_id, actor_id)
+    _guard_edit(conn, other_id, actor_id)
+    left, right = (int(other_id), int(task_id)) if direction == "blocks" else (int(task_id), int(other_id))
+    try:
+        conn.execute("INSERT INTO links (task_id, depends_on) VALUES (?, ?)", (left, right))
+    except sqlite3.IntegrityError as exc:
+        raise BadInput("такая связь уже есть") from exc
+    _undo(conn, actor_id, task, "link")
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "link", f"{direction} #{other_id}")
+
+
+def create_from_template(
+    conn: sqlite3.Connection,
+    *,
+    board_id: int,
+    actor_id: int,
+    title: str,
+    description: str | None = None,
+    notes: str | None = None,
+    priority: int = 1,
+    assignee_id: int | None = None,
+    due_at: int | None = None,
+    result_channel: str | None = None,
+    theme_id: int | None = None,
+    helpers: tuple[int, ...] = (),
+    blocks: tuple[int, ...] = (),
+    blocked_by: tuple[int, ...] = (),
+    column_ref: str | None = None,
+) -> dict[str, Any]:
+    """Шаблон: название, описание, ответственный, срок, канал результата, тема, помощники, связи."""
+    task = create_task(
+        conn,
+        board_id=board_id,
+        actor_id=actor_id,
+        title=title,
+        notes=notes,
+        priority=priority,
+        assignee_id=assignee_id,
+        due_at=due_at,
+        column_ref=column_ref,
+    )
+    task_id = int(task["id"])
+    if description:
+        task = set_description(conn, task_id, actor_id, description)
+    if result_channel:
+        task = set_result_channel(conn, task_id, actor_id, result_channel)
+    if theme_id is not None:
+        task = set_task_theme(conn, task_id, actor_id, theme_id)
+    for user_id in helpers:
+        task = add_helper(conn, task_id, actor_id, int(user_id))
+    for other in blocks:
+        link_tasks(conn, task_id, int(other), actor_id, "blocks")
+    for other in blocked_by:
+        link_tasks(conn, task_id, int(other), actor_id, "blocked_by")
+    return task
+
+
 # --- выборки: очередь, поиск, просрочка, дайджест ---------------------
 
 
@@ -1163,7 +1406,8 @@ def next_task(conn: sqlite3.Connection, board_id: int, user_id: int) -> dict[str
 
 def mine(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT t.*, c.name AS column_name FROM tasks t JOIN columns c ON c.id = t.column_id "
+        "SELECT t.*, c.name AS column_name, c.kind AS column_kind "
+        "FROM tasks t JOIN columns c ON c.id = t.column_id "
         "WHERE t.assignee_id = ? AND t.closed_at IS NULL "
         "ORDER BY t.priority DESC, (t.due_at IS NULL), t.due_at",
         (user_id,),

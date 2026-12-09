@@ -263,7 +263,52 @@ CREATE TABLE flows (
 );
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _V1), (2, _V2))
+# v3: лента умеет показывать не только колонку (мои задачи по сроку/статусам),
+# плюс настройки уровня бота (автобэкап).
+_V3 = """
+ALTER TABLE feeds ADD COLUMN mode TEXT NOT NULL DEFAULT 'column';
+ALTER TABLE feeds ADD COLUMN owner_id INTEGER REFERENCES users(tg_user_id);
+
+CREATE TABLE settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"""
+
+# v4: тема как сущность (её выбирают в шаблоне задачи), описание задачи,
+# канал, куда сдаётся результат, и помощники исполнителя.
+_V4 = """
+CREATE TABLE themes (
+    id         INTEGER PRIMARY KEY,
+    area_id    INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    title      TEXT NOT NULL,
+    notes      TEXT,
+    status     TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
+    creator_id INTEGER REFERENCES users(tg_user_id),
+    created_at INTEGER NOT NULL,
+    closed_at  INTEGER,
+    asked_at   INTEGER,
+    UNIQUE (area_id, title)
+);
+
+CREATE TABLE task_helpers (
+    task_id  INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    user_id  INTEGER NOT NULL REFERENCES users(tg_user_id) ON DELETE CASCADE,
+    added_by INTEGER REFERENCES users(tg_user_id),
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (task_id, user_id)
+);
+
+ALTER TABLE tasks ADD COLUMN theme_id INTEGER REFERENCES themes(id) ON DELETE SET NULL;
+ALTER TABLE tasks ADD COLUMN description TEXT;
+ALTER TABLE tasks ADD COLUMN result_channel TEXT;
+
+CREATE INDEX idx_tasks_theme ON tasks(theme_id);
+CREATE INDEX idx_themes_area ON themes(area_id, status);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _V1), (2, _V2), (3, _V3), (4, _V4))
 
 
 def connect(path: str | os.PathLike[str] = DEFAULT_DB) -> sqlite3.Connection:

@@ -210,6 +210,71 @@ async def test_card_gets_redrawn_after_a_button():
     assert any("Иван" not in t and "дело" in t for t in edited_texts(session))
 
 
+async def test_template_wizard_builds_a_full_task():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("выдать доступ"))
+    area_id = int(board.board_for_chat(conn, -100042)["area_id"])
+    board.set_role(conn, area_id, 2, "member", 1)
+    await layer.on_callback(callback(bot, "tpl:start"), bot)
+    await layer.on_text(msg(bot, "собрать сборку"), bot)
+    await layer.on_text(msg(bot, "нужен установщик"), bot)
+    await layer.on_callback(callback(bot, "tpl:as:2"), bot)
+    await layer.on_text(msg(bot, "завтра"), bot)
+    await layer.on_callback(callback(bot, "tpl:ch:0"), bot)
+    await layer.on_callback(callback(bot, "tpl:th:0"), bot)
+    await layer.on_callback(callback(bot, "tpl:hp:1"), bot)
+    await layer.on_callback(callback(bot, "tpl:hp:done"), bot)
+    await layer.on_callback(callback(bot, "tpl:lk:1"), bot)
+    await layer.on_callback(callback(bot, "tpl:ld:blocked_by"), bot)
+    await layer.on_callback(callback(bot, "tpl:go"), bot)
+    task = board.get_task(conn, 2)
+    assert task["title"] == "собрать сборку"
+    assert task["assignee_id"] == 2
+    assert task["description"] == "нужен установщик"
+    assert task["result_channel"] == "почта"
+    assert task["due_at"] is not None
+    assert [h["tg_user_id"] for h in board.helpers_of(conn, 2)] == [1]
+    assert [b["id"] for b in board.blockers_of(conn, 2)] == [1]
+
+
+async def test_theme_question_after_closing_the_last_task():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сдать отчёт"))
+    area_id = int(board.board_for_chat(conn, -100042)["area_id"])
+    topic = board.create_theme(conn, area_id=area_id, actor_id=1, title="Отчёт")
+    board.set_task_theme(conn, 1, 1, int(topic["id"]))
+    await layer.cmd_move(msg(bot, "/move"), bot, args("1 готово"))
+    assert any("тема" in t and "Отчёт" in t for t in sent_texts(session))
+
+
+async def test_theme_menu_lists_progress():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сдать отчёт"))
+    await layer.cmd_theme(msg(bot, "/theme"), bot, args("Отчёт за год"))
+    topic = conn.execute("SELECT id FROM themes").fetchone()["id"]
+    board.set_task_theme(conn, 1, 1, int(topic))
+    await layer.run_command(msg(bot, "/themes"), bot, "themes", "")
+    assert any("Отчёт за год" in t and "1 в работе" in t for t in sent_texts(session))
+
+
+async def test_board_picture_is_sent(tmp_path, monkeypatch):
+    _, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    monkeypatch.setattr(layer, "PIC_DIR", tmp_path)
+    await layer.run_command(msg(bot, "/pic"), bot, "pic", "")
+    assert any(type(m).__name__ == "SendPhoto" for m in session.calls)
+    assert (tmp_path / "board-1.png").exists()
+
+
+async def test_backup_command_writes_a_snapshot(tmp_path, monkeypatch):
+    _, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    monkeypatch.setattr(layer.backup, "BACKUP_DIR", str(tmp_path))
+    await layer.cmd_backup(msg(bot, "/backup"), args("проверка"))
+    assert any("копия" in t for t in sent_texts(session))
+    assert list(tmp_path.glob("*/manifest.json"))
+
+
 async def test_export_sends_a_file():
     conn, bot, session = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))

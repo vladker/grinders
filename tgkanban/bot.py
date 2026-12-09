@@ -10,10 +10,12 @@ import inspect
 import io
 import json
 import logging
+import os
 import re
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
@@ -27,13 +29,14 @@ from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
     Chat,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
     User,
 )
 
-from . import board, render, tgnet
+from . import backup, board, boardpic, render, tgnet
 from .db import now, tx
 from .times import get_tz, parse_due
 
@@ -58,6 +61,8 @@ MY_COMMANDS = [
     BotCommand(command="help", description="справка"),
 ]
 ROLE_TO_KEY = {label: key for key, label in board.ROLE_LABEL.items() if key != "guest"}
+PIC_DIR = Path(os.environ.get("TGKANBAN_PIC_DIR", ".tmp"))
+
 DIGEST_AT = "digest_time"
 DIGEST_LAST = "digest_last"
 
@@ -188,6 +193,11 @@ def card_view(t: dict[str, Any]) -> str:
     conn = st().conn
     column = board.column(conn, int(t["column_id"]))
     task_id = int(t["id"])
+    theme_row = (
+        conn.execute("SELECT title FROM themes WHERE id = ?", (t["theme_id"],)).fetchone()
+        if t["theme_id"] is not None
+        else None
+    )
     return render.card_text(
         t,
         column,
@@ -202,6 +212,10 @@ def card_view(t: dict[str, Any]) -> str:
         column_count=board.active_count(conn, int(column["id"])),
         tz=st().tz,
         ts=now(),
+        description=t["description"],
+        channel=t["result_channel"],
+        theme=None if theme_row is None else str(theme_row["title"]),
+        helpers=[board.display_name(conn, h["tg_user_id"]) for h in board.helpers_of(conn, task_id)],
     )
 
 
@@ -214,6 +228,18 @@ async def send_link(bot: Bot, chat_id: int, task_id: int) -> None:
     await bot.send_message(chat_id, text)
 
 
+MODE_WORDS = {
+    "мои": "due",
+    "мои по сроку": "due",
+    "по сроку": "due",
+    "due": "due",
+    "мои по статусам": "status",
+    "по статусам": "status",
+    "статусы": "status",
+    "status": "status",
+}
+
+
 def feed_view(column: dict[str, Any]) -> str:
     conn = st().conn
     tasks = board.column_tasks(conn, int(column["id"]))
@@ -221,7 +247,61 @@ def feed_view(column: dict[str, Any]) -> str:
     for t in tasks:
         if t["assignee_id"] is not None:
             names[int(t["assignee_id"])] = board.display_name(conn, int(t["assignee_id"]))
-    return render.feed_text(column, tasks, names, st().tz, now())
+    body = render.feed_text(column, tasks, names, st().tz, now())
+    return f"{body}\n\n{boards_line_for(int(column['board_id']))}"
+
+
+def boards_line_for(board_id: int) -> str:
+    conn = st().conn
+    return render.boards_line(board.list_boards(conn, board.area_for_board(conn, board_id)), board_id)
+
+
+def feed_body(feed: dict[str, Any]) -> str:
+    """Что писать в закреплённую ленту: колонку борда или личные задачи человека."""
+    conn = st().conn
+    board_id = int(feed["board_id"])
+    mode = str(feed.get("mode") or "column")
+    boards = board.list_boards(conn, board.area_for_board(conn, board_id))
+    if mode in ("due", "status"):
+        owner_id = int(feed.get("owner_id") or 0)
+        if not owner_id:
+            return "это личная лента, но тот, кто её закрепил, исчез"
+        order = [c["name"] for item in boards for c in board.columns_of(conn, int(item["id"]))]
+        return render.mine_text(
+            board.display_name(conn, owner_id),
+            board.mine(conn, owner_id),
+            st().tz,
+            now(),
+            mode=mode,
+            order=order,
+            boards=boards,
+            current_board=board_id,
+        )
+    return feed_view(board.column(conn, int(feed["column_id"])))
+
+
+def feed_keyboard(feed: dict[str, Any]) -> InlineKeyboardMarkup:
+    """Под лентой: чем её показывать и какой борд."""
+    feed_id = int(feed["id"])
+    views = [
+        InlineKeyboardButton(text="📋 колонка", callback_data=f"fv:{feed_id}:column"),
+        InlineKeyboardButton(text="⏰ мои по сроку", callback_data=f"fv:{feed_id}:due"),
+        InlineKeyboardButton(text="🗂 мои по статусам", callback_data=f"fv:{feed_id}:status"),
+    ]
+    nav = [
+        InlineKeyboardButton(text="◀ доска", callback_data=f"fb:{feed_id}:-1"),
+        InlineKeyboardButton(text="доска ▶", callback_data=f"fb:{feed_id}:1"),
+    ]
+    rows = [views, nav]
+    boards = board.list_boards(st().conn, board.area_for_board(st().conn, int(feed["board_id"])))
+    if len(boards) > 1:
+        rows.append(
+            [
+                InlineKeyboardButton(text=f"{item['name']}", callback_data=f"fbd:{feed_id}:{int(item['id'])}")
+                for item in boards[:4]
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def chat_of_board(conn: sqlite3.Connection, board_id: int) -> int:
@@ -251,10 +331,13 @@ async def push_card(bot: Bot, task_id: int) -> None:
 async def push_feeds(bot: Bot, board_id: int) -> None:
     dead: list[int] = []
     for row in st().conn.execute("SELECT * FROM feeds WHERE board_id = ?", (board_id,)):
-        column = board.column(st().conn, int(row["column_id"]))
+        feed = dict(row)
         try:
             await bot.edit_message_text(
-                text=feed_view(column), chat_id=int(row["chat_id"]), message_id=int(row["message_id"])
+                text=feed_body(feed),
+                chat_id=int(feed["chat_id"]),
+                message_id=int(feed["message_id"]),
+                reply_markup=feed_keyboard(feed),
             )
         except TelegramBadRequest as exc:
             if "not modified" not in str(exc):
@@ -273,6 +356,8 @@ async def after_change(bot: Bot, task_id: int, freed: list[dict[str, Any]] | Non
         if chat:
             names = ", ".join(f"#{f['id']} {f['title']}" for f in freed)
             await bot.send_message(chat, f"🔓 разблокировано: {names}")
+    if t["closed_at"] is not None:
+        await ask_finished_themes(bot, area_id=board.area_for_board(st().conn, board_id))
 
 
 async def send_card(bot: Bot, chat_id: int, task_id: int) -> None:
@@ -415,8 +500,15 @@ async def cmd_show(message: Message, command: CommandObject) -> None:
     ctx = await scope(message)
     if ctx is None:
         return
+    ref = (command.args or "").strip()
+    mode = MODE_WORDS.get(ref.lower())
+    if mode:
+        await message.answer(
+            feed_body({"board_id": ctx.board_id, "mode": mode, "owner_id": int(ctx.who.id), "id": 0})
+        )
+        return
     try:
-        column = board.pick_column(st().conn, ctx.board_id, (command.args or "").strip() or "queue")
+        column = board.pick_column(st().conn, ctx.board_id, ref or "queue")
     except board.BoardError as exc:
         await message.answer(str(exc))
         return
@@ -425,20 +517,47 @@ async def cmd_show(message: Message, command: CommandObject) -> None:
 
 @router.message(Command("pin"))
 async def cmd_pin(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Закрепить ленту: колонку борда или свои задачи по сроку/статусам."""
     ctx = await scope(message)
     if ctx is None:
         return
+    ref = (command.args or "").strip()
+    mode = MODE_WORDS.get(ref.lower(), "column")
+    chat_id = int(message.chat.id)
     try:
-        column = board.pick_column(st().conn, ctx.board_id, (command.args or "").strip() or "queue")
-        sent = await bot.send_message(int(message.chat.id), text=feed_view(column))
-        await bot.pin_chat_message(int(message.chat.id), int(sent.message_id), disable_notification=True)
+        column = board.pick_column(st().conn, ctx.board_id, ref if mode == "column" else "queue")
+        draft = {
+            "id": 0,
+            "board_id": ctx.board_id,
+            "column_id": int(column["id"]),
+            "mode": mode,
+            "owner_id": int(ctx.who.id),
+        }
+        sent = await bot.send_message(chat_id, text=feed_body(draft), reply_markup=feed_keyboard(draft))
+        message_id = int(sent.message_id)
+        await bot.pin_chat_message(chat_id, message_id, disable_notification=True)
     except (board.BoardError, TelegramBadRequest) as exc:
         await message.answer(str(exc))
         return
     st().conn.execute(
-        "INSERT INTO feeds (board_id, chat_id, message_id, column_id) VALUES (?, ?, ?, ?)",
-        (ctx.board_id, int(message.chat.id), int(sent.message_id), int(column["id"])),
+        "INSERT INTO feeds (board_id, chat_id, message_id, column_id, mode, owner_id) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (ctx.board_id, chat_id, message_id, int(column["id"]), mode, int(ctx.who.id)),
     )
+    row = (
+        st()
+        .conn.execute("SELECT * FROM feeds WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+        .fetchone()
+    )
+    if row is not None:
+        await bot.edit_message_text(
+            text=feed_body(dict(row)),
+            chat_id=chat_id,
+            message_id=message_id,
+            reply_markup=feed_keyboard(dict(row)),
+        )
+    hint = "колонка «" + str(column["name"]) + "»" if mode == "column" else f"свои задачи: {mode}"
+    await message.answer(f"закрепил: {hint}; переключить вид — кнопки под лентой")
 
 
 @router.message(Command("next"))
@@ -997,6 +1116,22 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
         if head in ("mn", "do", "ask"):
             await _menu_action(cb, bot, head, rest)
             return
+        if head == "fl":
+            await _flood_button(cb, rest)
+            return
+        if head in ("fv", "fb", "fbd"):
+            await _feed_button(cb, bot, head, rest)
+            return
+        if head == "pic":
+            await send_board_pic(bot, chat_id, int(rest))
+            await cb.answer("картинка борда в чате")
+            return
+        if head == "tpl":
+            await _tpl_button(cb, bot, rest)
+            return
+        if head in ("th", "thq"):
+            await _theme_button(cb, bot, head, rest, ctx)
+            return
         if head == "lk":
             await send_link(bot, chat_id, int(rest))
             await cb.answer("ссылка в чате — перешли её коллеге")
@@ -1118,6 +1253,8 @@ async def tick(bot: Bot, state: State) -> None:
             log.info("напоминание %s не дошло: %s", task["id"], exc)
         board.mark_reminder(state.conn, int(task["id"]), kind, ts)
     await send_digests(bot, state, ts)
+    await auto_backup(bot, state, ts)
+    await ask_finished_themes(bot)
 
 
 async def send_digests(bot: Bot, state: State, ts: int) -> None:
@@ -1201,6 +1338,7 @@ ASKS: dict[str, tuple[str, str, str]] = {
     "area": ("как назвать проектную область?", "area", "create"),
     "board": ("как назвать доску?", "board", "create"),
     "use": ("на какую доску перевести этот чат? список — кнопкой «доски области»", "board", "use"),
+    "theme": ("как назвать тему?", "theme", ""),
 }
 
 
@@ -1231,11 +1369,13 @@ def _kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
 def menu_main() -> InlineKeyboardMarkup:
     return _kb(
         [
-            [_btn("✏️ новая задача", "ask:new"), _btn("🎯 взять из очереди", "do:next")],
+            [_btn("✏️ новая задача", "ask:new"), _btn("🧩 по шаблону", "tpl:start")],
+            [_btn("🎯 взять из очереди", "do:next"), _btn("🗂 темы", "do:themes")],
             [_btn("📋 очередь", "do:show:queue"), _btn("👤 мои задачи", "do:mine")],
             [_btn("🔎 поиск", "ask:find"), _btn("⏰ застрявшие", "do:stale:5")],
             [_btn("👥 люди и роли", "mn:people"), _btn("🗂 доски и области", "mn:boards")],
             [_btn("📊 сводка", "do:digest"), _btn("📤 выгрузить", "do:export:csv")],
+            [_btn("🖼 борд картинкой", "do:pic:"), _btn("💾 копия в файлы", "do:backup:")],
             [_btn("↩️ отменить шаг", "do:undo"), _btn("❓ справка", "mn:help")],
         ]
     )
@@ -1256,6 +1396,10 @@ def menu_boards() -> InlineKeyboardMarkup:
         [
             [_btn("🆕 доска в области", "ask:board"), _btn("🔗 перевести чат на доску", "ask:use")],
             [_btn("🗂 доски области", "do:board:list"), _btn("📌 закрепить колонку", "ask:pin")],
+            [
+                _btn("⏰ мои по сроку в закреп", "do:pin:мои по сроку"),
+                _btn("🗂 мои по статусам в закреп", "do:pin:мои по статусам"),
+            ],
             [_btn("🏗 создать область", "ask:area"), _btn("📄 мои области", "do:area:list")],
             [_btn("⬅ назад", "mn:root")],
         ]
@@ -1289,7 +1433,9 @@ async def _menu_action(cb: CallbackQuery, bot: Bot, head: str, rest: str) -> Non
         elif rest == "boards":
             await message.edit_text("доски и области", reply_markup=menu_boards())
         elif rest == "help":
-            await message.edit_text(render.help_text(), reply_markup=menu_main())
+            await message.edit_text(render.help_text(), reply_markup=menu_help())
+        elif rest == "flood":
+            await confirm_flood(message, st().conn)
         else:
             await message.edit_text("что делаем?", reply_markup=menu_main())
         await cb.answer()
@@ -1311,9 +1457,16 @@ async def on_text(message: Message, bot: Bot) -> None:
     if row is None:
         await message.answer("меню: /menu", reply_markup=menu_main())
         return
+    text = (message.text or "").strip()
+    if str(row["action"]) == FLOOD_FLOW:
+        flow_clear(chat_id)
+        await finish_flood(message, bot, text)
+        return
+    if str(row["action"]).startswith("tpl:"):
+        await _tpl_text_step(message, chat_id, str(row["action"]), text)
+        return
     prompt = ASKS.get(str(row["action"]))
     flow_clear(chat_id)
-    text = (message.text or "").strip()
     if prompt is None or text.lower() in ("отмена", "cancel", "/cancel"):
         await message.answer("отменил", reply_markup=menu_main())
         return
@@ -1425,8 +1578,566 @@ async def open_task_link(bot: Bot, message: Message, task_id: int, ctx: Ctx) -> 
     await send_card(bot, int(message.chat.id), task_id)
 
 
+# --- вид ленты, потоп и копии ----------------------------------------
+
+FLOOD_FLOW = "flood"
+FLOOD_PASSWORD = "потоп"  # noqa: S105 - не секрет, а защита от случайного «начать сначала»
+FLOOD_HINT = "второе переспрашивание: напиши пароль (он про наводнение, 5 букв)"
+
+
+def menu_help() -> InlineKeyboardMarkup:
+    rows = list(menu_main().inline_keyboard)
+    rows.append([_btn("🌊 начать сначала", "mn:flood")])
+    return _kb(rows)
+
+
+def _column_with_slug(conn: sqlite3.Connection, board_id: int, slug: str) -> int:
+    for column in board.columns_of(conn, board_id):
+        if str(column["slug"]) == slug:
+            return int(column["id"])
+    return int(board.pick_column(conn, board_id, "queue")["id"])
+
+
+async def _feed_button(cb: CallbackQuery, bot: Bot, head: str, rest: str) -> None:
+    """Кнопки под лентой: чем её показывать и какой борд брать."""
+    feed_id, _, tail = rest.partition(":")
+    row = st().conn.execute("SELECT * FROM feeds WHERE id = ?", (int(feed_id),)).fetchone()
+    if row is None or cb.from_user is None:
+        await cb.answer("эту ленту уже сняли")
+        return
+    feed = dict(row)
+    old_board = int(feed["board_id"])
+    target = old_board
+    if head == "fv":
+        mode = tail if tail in ("column", "due", "status") else "column"
+        st().conn.execute(
+            "UPDATE feeds SET mode = ?, owner_id = ? WHERE id = ?",
+            (mode, int(cb.from_user.id), int(feed_id)),
+        )
+    else:
+        boards = board.list_boards(st().conn, board.area_for_board(st().conn, old_board))
+        here = next((i for i, item in enumerate(boards) if int(item["id"]) == old_board), 0)
+        if head == "fbd":
+            target = int(tail)
+        else:
+            step = int(tail or "1")
+            target = int(boards[max(0, min(len(boards) - 1, here + step))]["id"])
+        slug = str(board.column(st().conn, int(feed["column_id"]))["slug"])
+        st().conn.execute(
+            "UPDATE feeds SET board_id = ?, column_id = ? WHERE id = ?",
+            (target, _column_with_slug(st().conn, target, slug), int(feed_id)),
+        )
+    await push_feeds(bot, old_board)
+    if head != "fv":
+        await push_feeds(bot, target)
+    await cb.answer("готово")
+
+
+async def confirm_flood(message: Message, conn: sqlite3.Connection) -> None:
+    """Первое переспрашивание: что именно уйдёт в топку."""
+    stats = backup.counts(conn)
+    lines = [
+        "<b>🌊 Потоп</b>",
+        f"удалю всё: {stats['tasks']} задач, {stats['boards']} досок, {stats['areas']} областей, "
+        f"{stats['comments']} комментариев, {stats['labels']} ярлыков",
+        "люди останутся, чтобы не звать их заново",
+        "перед топкой сделаю копию в файлы",
+    ]
+    await message.answer(
+        "\n".join(lines),
+        reply_markup=_kb([[_btn("🌊 да, топить", "fl:yes"), _btn("✖ отмена", "fl:no")]]),
+    )
+
+
+async def _flood_button(cb: CallbackQuery, rest: str) -> None:
+    message = cb.message
+    if not isinstance(message, Message):
+        return
+    if rest != "yes":
+        await message.edit_text("отбой", reply_markup=menu_main())
+        await cb.answer()
+        return
+    flow_set(int(message.chat.id), FLOOD_FLOW)
+    await message.edit_text(FLOOD_HINT, reply_markup=_kb([[_btn("✖ отмена", "fl:no")]]))
+    await cb.answer()
+
+
+async def finish_flood(message: Message, bot: Bot, text: str) -> None:
+    """Второе переспрашивание: сошёл пароль — улетает всё."""
+    if text.strip().lower() != FLOOD_PASSWORD:
+        await message.answer("пароль не тот; ничего не удалено", reply_markup=menu_main())
+        return
+    manifest = backup.dump(st().conn, backup.BACKUP_DIR, tz=st().tz, why="потоп")
+    gone = backup.wipe(st().conn)
+    await message.answer(
+        f"⛈ потоп: удалено {gone['tasks']} задач, {gone['boards']} досок, {gone['areas']} областей\n"
+        f"копия: {manifest['path']}\nдальше — /start, и бот заведёт новую область",
+        reply_markup=menu_main(),
+    )
+
+
+@router.message(Command("backup"))
+async def cmd_backup(message: Message, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    try:
+        board.require(st().conn, int(ctx.who.id), ctx.area_id, "wip.set")
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    why = (command.args or "").strip() or "из чата"
+    manifest = backup.dump(st().conn, backup.BACKUP_DIR, tz=st().tz, why=why)
+    stats = manifest["counts"]
+    await message.answer(
+        f"копия в файлах: {manifest['path']}\n"
+        f"{stats['tasks']} задач, {stats['comments']} комментариев, {stats['areas']} областей"
+    )
+
+
+async def auto_backup(bot: Bot, state: State, ts: int) -> None:
+    """Раз в сутки в своё время: копия досок в файлы; время — настройка backup_at."""
+    local = datetime.fromtimestamp(ts, state.tz)
+    at = backup.get_setting(state.conn, backup.BACKUP_AT, "03:30")
+    today = local.strftime("%Y-%m-%d")
+    if local.strftime("%H:%M") != at or backup.get_setting(state.conn, backup.BACKUP_LAST) == today:
+        return
+    manifest = backup.dump(state.conn, backup.BACKUP_DIR, tz=state.tz, why="по расписанию")
+    backup.set_setting(state.conn, backup.BACKUP_LAST, today)
+    chat = state.conn.execute("SELECT chat_id FROM chat_board LIMIT 1").fetchone()
+    if chat is None:
+        return
+    try:
+        await bot.send_message(int(chat["chat_id"]), f"💾 копия досок: {manifest['path']}")
+    except (TelegramForbiddenError, TelegramBadRequest) as exc:
+        log.info("про копию не сообщил: %s", exc)
+
+
+async def send_board_pic(bot: Bot, chat_id: int, board_id: int) -> None:
+    """Картинка борда в чат: колонки, плитки задач, просрочки и блокировки."""
+    PIC_DIR.mkdir(parents=True, exist_ok=True)
+    path = boardpic.draw_board(st().conn, board_id, PIC_DIR / f"board-{board_id}.png", st().tz, now())
+    info = board.board_info(st().conn, board_id)
+    caption = f"{info['area_name']} / {info['name']} — {info['open_tasks']} открытых задач"
+    await bot.send_photo(chat_id, photo=FSInputFile(path), caption=caption)
+
+
+@router.message(Command("pic"))
+async def cmd_pic(message: Message, bot: Bot, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    ref = (command.args or "").strip()
+    try:
+        board_id = ctx.board_id if not ref else int(board.pick_board(st().conn, ctx.area_id, ref)["id"])
+    except (board.BoardError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    await send_board_pic(bot, int(message.chat.id), board_id)
+
+
+# --- темы и шаблон задачи ------------------------------------------
+
+
+def _draft(chat_id: int) -> dict[str, Any]:
+    """Черновик шаблона лежит в arg шага меню: переживает перезапуск бота."""
+    row = flow_get(chat_id)
+    if not row or not row["arg"]:
+        return {}
+    try:
+        data = json.loads(str(row["arg"]))
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+async def tpl_ask(message: Message, ctx: Ctx, step: str, draft: dict[str, Any]) -> None:
+    """Следующий шаг шаблона: вопрос текстом или кнопки выбора."""
+    chat_id = int(message.chat.id)
+    st().conn.execute(
+        "INSERT OR REPLACE INTO flows (chat_id, action, arg, updated_at) VALUES (?, ?, ?, ?)",
+        (chat_id, "tpl:" + step, json.dumps(draft, ensure_ascii=False), now()),
+    )
+    if step == "title":
+        await message.answer("🧩 шаблон задачи: как её назвать?")
+        return
+    if step == "desc":
+        await message.answer(
+            "опиши задачу: что сделать и как понять, что готово",
+            reply_markup=_kb([[_btn("пропустить", "tpl:desc:"), _btn("✖ отмена", "tpl:no")]]),
+        )
+        return
+    if step in ("as", "hp"):
+        people = board.members(st().conn, ctx.area_id)
+        chosen = {int(u) for u in draft.get("helpers", ())}
+        rows = []
+        for person in people[:16]:
+            user_id = int(person["user_id"])
+            name = render.plain(str(person.get("full_name") or person.get("username") or user_id))
+            mark = "✅ " if user_id in chosen else ""
+            rows.append([_btn(f"{mark}{name}", f"tpl:{step}:{user_id}")])
+        tail = [_btn("не назначать", "tpl:as:0")] if step == "as" else [_btn("✅ готово", "tpl:hp:done")]
+        ask = "кто ответственный?" if step == "as" else "кто помогает? жми людей, потом «готово»"
+        await message.answer(ask, reply_markup=_kb([*rows, tail]))
+        return
+    if step == "due":
+        await message.answer(
+            "срок? «15.12», «завтра 18:00», «через 3 дня»",
+            reply_markup=_kb([[_btn("без срока", "tpl:due:"), _btn("✖ отмена", "tpl:no")]]),
+        )
+        return
+    if step == "ch":
+        rows = [_btn(one, f"tpl:ch:{i}") for i, one in enumerate(board.CHANNELS)]
+        await message.answer(
+            "куда сдавать результат?",
+            reply_markup=_kb(
+                [rows[i : i + 2] for i in range(0, len(rows), 2)] + [[_btn("не важно", "tpl:ch:")]]
+            ),
+        )
+        return
+    if step == "th":
+        themes = board.list_themes(st().conn, ctx.area_id)
+        rows = [[_btn(f"🗂 {render.plain(str(t['title']))[:30]}", f"tpl:th:{t['id']}")] for t in themes[:8]]
+        rows.append([_btn("без темы", "tpl:th:0"), _btn("➕ новая тема", "tpl:thn")])
+        await message.answer("в какую тему задача?", reply_markup=_kb(rows))
+        return
+    if step == "theme":
+        await message.answer("как назвать тему?")
+        return
+    if step == "link":
+        tasks = board.board_tasks(st().conn, ctx.board_id)
+        rows = [
+            [_btn(f"#{t['id']} {render.plain(str(t['title']))[:30]}", f"tpl:lk:{t['id']}")]
+            for t in tasks[:14]
+        ]
+        rows.append([_btn("без связи", "tpl:lk:0")])
+        await message.answer("связать с другой задачей этой доски?", reply_markup=_kb(rows))
+        return
+    if step == "ld":
+        await message.answer(
+            f"эта задача блокирует #{draft['link']} или ждёт её?",
+            reply_markup=_kb([[_btn("блокирует её", "tpl:ld:blocks"), _btn("ждёт её", "tpl:ld:blocked_by")]]),
+        )
+        return
+    await message.answer(
+        tpl_summary(draft), reply_markup=_kb([[_btn("✅ создать", "tpl:go"), _btn("✖ отмена", "tpl:no")]])
+    )
+
+
+def tpl_summary(draft: dict[str, Any]) -> str:
+    def show(value: Any) -> str:
+        return render.esc(str(value)) if value not in (None, "") else "<i>не указан</i>"
+
+    return "\n".join(
+        [
+            "<b>🧩 шаблон задачи</b>",
+            f"название: {show(draft.get('title'))}",
+            f"описание: {show(draft.get('desc'))}",
+            f"ответственный: {show(draft.get('assignee'))}",
+            f"срок: {show(draft.get('due'))}",
+            f"куда сдавать: {show(draft.get('channel'))}",
+            f"тема: {show(draft.get('theme'))}",
+            f"помогают: {show(', '.join(draft.get('helper_names', [])) or None)}",
+            f"связь: {show(draft.get('link_note'))}",
+        ]
+    )
+
+
+async def _tpl_button(cb: CallbackQuery, bot: Bot, rest: str) -> None:
+    message = cb.message
+    if not isinstance(message, Message):
+        await cb.answer("сообщение недоступно")
+        return
+    ctx = await scope(message)
+    if ctx is None:
+        await cb.answer("этот шаг больше не актуален")
+        return
+    chat_id = int(message.chat.id)
+    step, _, arg = rest.partition(":")
+    draft = _draft(chat_id)
+    if step == "start":
+        await tpl_ask(message, ctx, "title", {})
+        await cb.answer()
+        return
+    if step == "no":
+        flow_clear(chat_id)
+        await message.edit_text("отменил шаблон", reply_markup=menu_main())
+        await cb.answer()
+        return
+    if step == "desc":
+        await tpl_ask(message, ctx, "as", draft)
+        await cb.answer()
+        return
+    if step in ("as", "hp"):
+        if step == "as":
+            if arg and int(arg) > 0:
+                draft["assignee_id"] = int(arg)
+                draft["assignee"] = board.display_name(st().conn, int(arg))
+            await tpl_ask(message, ctx, "due", draft)
+        else:
+            if arg == "done":
+                await tpl_ask(message, ctx, "link", draft)
+            else:
+                helpers = [int(u) for u in draft.get("helpers", ())]
+                if int(arg) in helpers:
+                    helpers.remove(int(arg))
+                else:
+                    helpers.append(int(arg))
+                draft["helpers"] = helpers
+                draft["helper_names"] = [board.display_name(st().conn, u) for u in helpers]
+                await tpl_ask(message, ctx, "hp", draft)
+        await cb.answer()
+        return
+    if step == "due":
+        await tpl_ask(message, ctx, "ch", draft)
+        await cb.answer()
+        return
+    if step == "ch":
+        draft["channel"] = (
+            board.CHANNELS[int(arg)] if arg.isdigit() and int(arg) < len(board.CHANNELS) else None
+        )
+        await tpl_ask(message, ctx, "th", draft)
+        await cb.answer()
+        return
+    if step in ("th", "thn"):
+        if step == "thn":
+            await tpl_ask(message, ctx, "theme", draft)
+            await cb.answer()
+            return
+        if arg and int(arg) > 0:
+            draft["theme_id"] = int(arg)
+            draft["theme"] = str(board.theme(st().conn, int(arg))["title"])
+        await tpl_ask(message, ctx, "hp", draft)
+        await cb.answer()
+        return
+    if step == "lk":
+        if arg and int(arg) > 0:
+            draft["link"] = int(arg)
+            await tpl_ask(message, ctx, "ld", draft)
+        else:
+            await tpl_ask(message, ctx, "preview", draft)
+        await cb.answer()
+        return
+    if step == "ld":
+        other = int(draft["link"])
+        title = render.plain(str(board.get_task(st().conn, other)["title"]))[:40]
+        draft["dir"] = arg
+        draft["link_note"] = f"#{other} {title} — {'блокирует' if arg == 'blocks' else 'ждёт'}"
+        await tpl_ask(message, ctx, "preview", draft)
+        await cb.answer()
+        return
+    if step == "go":
+        flow_clear(chat_id)
+        try:
+            with tx(st().conn):
+                task = board.create_from_template(
+                    st().conn,
+                    board_id=ctx.board_id,
+                    actor_id=int(ctx.who.id),
+                    title=str(draft.get("title") or ""),
+                    description=draft.get("desc"),
+                    assignee_id=draft.get("assignee_id"),
+                    due_at=draft.get("due_at"),
+                    result_channel=draft.get("channel"),
+                    theme_id=draft.get("theme_id"),
+                    helpers=tuple(int(u) for u in draft.get("helpers", ())),
+                    blocks=(int(draft["link"]),) if draft.get("dir") == "blocks" else (),
+                    blocked_by=(int(draft["link"]),) if draft.get("dir") == "blocked_by" else (),
+                )
+        except (board.BoardError, ValueError) as exc:
+            await message.answer(str(exc), reply_markup=menu_main())
+            await cb.answer()
+            return
+        await message.edit_text(tpl_summary(draft))
+        await send_card(bot, int(message.chat.id), int(task["id"]))
+        await message.answer("готово", reply_markup=menu_main())
+        await cb.answer("задача создана")
+        return
+    await cb.answer("не знаю такой шаг")
+
+
+async def _tpl_text_step(message: Message, chat_id: int, action: str, text: str) -> None:
+    """Шаг шаблона, на который человек ответил текстом."""
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        flow_clear(chat_id)
+        await message.answer("шаблон отменён", reply_markup=menu_main())
+        return
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    await _tpl_text(message, ctx, action.split(":", 1)[1], text)
+
+
+async def _tpl_text(message: Message, ctx: Ctx, step: str, text: str) -> None:
+    """Ответ текстом на шаг шаблона."""
+    chat_id = int(message.chat.id)
+    draft = _draft(chat_id)
+    if step == "title":
+        draft["title"] = text
+        await tpl_ask(message, ctx, "desc", draft)
+        return
+    if step == "desc":
+        if text.lower() not in ("пропустить", "нет"):
+            draft["desc"] = text
+        await tpl_ask(message, ctx, "as", draft)
+        return
+    if step == "due":
+        try:
+            draft["due_at"] = parse_due(text, st().tz)
+            draft["due"] = render.stamp(int(draft["due_at"]), st().tz) if draft["due_at"] else None
+        except ValueError as exc:
+            flow_set(chat_id, "")
+            st().conn.execute(
+                "INSERT OR REPLACE INTO flows (chat_id, action, arg, updated_at) VALUES (?, 'tpl:due', ?, ?)",
+                (chat_id, json.dumps(draft, ensure_ascii=False), now()),
+            )
+            await message.answer(f"{exc}\nнапиши срок ещё раз или нажми «без срока»")
+            return
+        await tpl_ask(message, ctx, "ch", draft)
+        return
+    if step == "theme":
+        made = board.create_theme(st().conn, area_id=ctx.area_id, actor_id=int(ctx.who.id), title=text)
+        draft["theme_id"] = int(made["id"])
+        draft["theme"] = str(made["title"])
+        await tpl_ask(message, ctx, "hp", draft)
+        return
+    flow_clear(chat_id)
+    await message.answer("шаблон сброшен", reply_markup=menu_main())
+
+
+@router.message(Command("themes"))
+async def cmd_themes(message: Message) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    items = board.list_themes(st().conn, ctx.area_id, None)
+    if not items:
+        await message.answer(
+            "тем пока нет: их создаёт шаблон задачи или /theme название", reply_markup=menu_main()
+        )
+        return
+    lines, rows = [], []
+    for item in items:
+        closed = item["status"] == "closed"
+        lines.append(
+            f"{'🔒' if closed else '🗂'} <b>{render.esc(str(item['title']))}</b>: "
+            f"{item['open']} в работе, {item['closed']} готово"
+        )
+        rows.append(
+            [
+                _btn(
+                    "🔓 открыть" if closed else "🔒 закрыть",
+                    f"th:{'open' if closed else 'close'}:{item['id']}",
+                )
+            ]
+        )
+    rows.append([_btn("➕ новая тема", "ask:theme")])
+    await message.answer("\n".join(lines), reply_markup=_kb(rows))
+
+
+@router.message(Command("theme"))
+async def cmd_theme(message: Message, bot: Bot, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    try:
+        with tx(st().conn):
+            made = board.create_theme(
+                st().conn, area_id=ctx.area_id, actor_id=int(ctx.who.id), title=(command.args or "").strip()
+            )
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(f"тема «{render.esc(str(made['title']))}» заведена", reply_markup=menu_main())
+
+
+async def _theme_button(cb: CallbackQuery, bot: Bot, head: str, rest: str, ctx: Ctx) -> None:
+    """Кнопки тем: закрыть/открыть из списка и ответы на вопрос о закрытой теме."""
+    action, _, raw = rest.partition(":")
+    theme_id = int(raw or "0")
+    who = int(ctx.who.id)
+    message = cb.message
+    if theme_id <= 0:
+        await cb.answer("нет такой темы")
+        return
+    if head == "th":
+        try:
+            with tx(st().conn):
+                item = (
+                    board.close_theme(st().conn, theme_id, who)
+                    if action == "close"
+                    else board.reopen_theme(st().conn, theme_id, who)
+                )
+        except board.BoardError as exc:
+            await cb.answer(str(exc), show_alert=True)
+            return
+        mark = "🔒" if item["status"] == "closed" else "🗂"
+        await cb.answer(f"{mark} тема «{str(item['title'])[:30]}» — {item['status']}")
+        return
+    if action == "close":
+        try:
+            with tx(st().conn):
+                item = board.close_theme(st().conn, theme_id, who)
+        except board.BoardError as exc:
+            await cb.answer(str(exc), show_alert=True)
+            return
+        if isinstance(message, Message):
+            await message.edit_text(f"🔒 тема «{render.esc(str(item['title']))}» закрыта")
+        await cb.answer("тему закрыл")
+        return
+    if action == "new":
+        item = board.theme(st().conn, theme_id)
+        if isinstance(message, Message):
+            await message.edit_text(f"🗂 тема «{render.esc(str(item['title']))}» — новая задача")
+            await tpl_ask(message, ctx, "title", {"theme_id": theme_id, "theme": str(item["title"])})
+        await cb.answer()
+        return
+    await cb.answer("ок, спрошу позже")
+
+
+async def ask_finished_themes(bot: Bot, area_id: int | None = None) -> None:
+    """Все задачи темы закрыты: бот спрашивает, закрыть тему или завести новую задачу."""
+    for item in board.themes_finished(st().conn):
+        if area_id is not None and int(item["area_id"]) != int(area_id):
+            continue
+        row = (
+            st()
+            .conn.execute(
+                "SELECT cb.chat_id FROM chat_board cb JOIN boards b ON b.id = cb.board_id "
+                "WHERE b.area_id = ? LIMIT 1",
+                (int(item["area_id"]),),
+            )
+            .fetchone()
+        )
+        if row is None:
+            continue
+        chat_id = int(row["chat_id"])
+        text = (
+            f"🗂 тема <b>{render.esc(str(item['title']))}</b>: все {item['closed']} задач закрыты.\n"
+            "закрыть её или добавить новую?"
+        )
+        keys = _kb(
+            [
+                [
+                    _btn("🔒 закрыть тему", f"thq:close:{item['id']}"),
+                    _btn("✏️ новую задачу в тему", f"thq:new:{item['id']}"),
+                ],
+                [_btn("⏰ спросить позже", f"thq:later:{item['id']}")],
+            ]
+        )
+        try:
+            await bot.send_message(int(chat_id), text, reply_markup=keys)
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            log.info("вопрос про тему %s не дошёл: %s", item["id"], exc)
+        board.mark_theme_asked(st().conn, int(item["id"]))
+
+
 HANDLERS: dict[str, Callable[..., Any]] = {
     "add": cmd_add,
+    "backup": cmd_backup,
+    "theme": cmd_theme,
+    "themes": cmd_themes,
+    "pic": cmd_pic,
     "show": cmd_show,
     "pin": cmd_pin,
     "next": cmd_next,
