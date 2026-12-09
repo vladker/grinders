@@ -232,7 +232,38 @@ CREATE TABLE reminders (
 );
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _V1),)
+# v2: приглашение по @username (человек мог ещё не писать боту),
+# ссылка на задачу вместо сырого номера и состояние «меню ждёт ввод».
+_V2 = """
+CREATE TABLE invites_new (
+    id               INTEGER PRIMARY KEY,
+    area_id          INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    team_id          INTEGER REFERENCES teams(id) ON DELETE CASCADE,
+    role             TEXT NOT NULL,
+    inviter_id       INTEGER NOT NULL REFERENCES users(tg_user_id),
+    invitee_id       INTEGER REFERENCES users(tg_user_id),
+    invitee_username TEXT,
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','declined')),
+    created_at       INTEGER NOT NULL,
+    answered_at      INTEGER,
+    UNIQUE (area_id, invitee_id),
+    UNIQUE (area_id, invitee_username)
+);
+INSERT INTO invites_new (id, area_id, team_id, role, inviter_id, invitee_id, status, created_at, answered_at)
+    SELECT id, area_id, team_id, role, inviter_id, invitee_id, status, created_at, answered_at FROM invites;
+DROP TABLE invites;
+ALTER TABLE invites_new RENAME TO invites;
+
+-- На какой вопрос меню отвечает человек текстом; живёт между сообщениями.
+CREATE TABLE flows (
+    chat_id    INTEGER PRIMARY KEY,
+    action     TEXT NOT NULL,
+    arg        TEXT,
+    updated_at INTEGER NOT NULL
+);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _V1), (2, _V2))
 
 
 def connect(path: str | os.PathLike[str] = DEFAULT_DB) -> sqlite3.Connection:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import inspect
 import io
 import json
 import logging
@@ -50,6 +51,10 @@ MY_COMMANDS = [
     BotCommand(command="due", description="срок задачи"),
     BotCommand(command="note", description="комментарий к задаче"),
     BotCommand(command="people", description="кто в области и с какой ролью"),
+    BotCommand(command="board", description="доски области: создать, перевести чат"),
+    BotCommand(command="share", description="задача в личку: /share 12 @anna"),
+    BotCommand(command="menu", description="меню со всеми действиями"),
+    BotCommand(command="link", description="ссылка на задачу"),
     BotCommand(command="help", description="справка"),
 ]
 ROLE_TO_KEY = {label: key for key, label in board.ROLE_LABEL.items() if key != "guest"}
@@ -58,29 +63,31 @@ DIGEST_LAST = "digest_last"
 
 
 class State:
-    """Один процесс — одно соединение и один часовой пояс команды."""
+    """Один процесс — одно соединение, один часовой пояс и имя бота для ссылок."""
 
-    def __init__(self, conn: sqlite3.Connection, tz_name: str) -> None:
+    def __init__(self, conn: sqlite3.Connection, tz_name: str, bot_username: str = "") -> None:
         self.conn = conn
         self.tz_name = tz_name
         self.tz: ZoneInfo = get_tz(tz_name)
+        self.bot_username = bot_username
 
 
 class Ctx(NamedTuple):
-    """Кто пишет, в какую область и в какой борд, и создали ли их сейчас."""
+    """Кто пишет, в какую область и борд, и что по ходу пришлось создать."""
 
     who: User
     area_id: int
     board_id: int
     created: bool
+    joined: bool = False
 
 
 _STATE: State | None = None
 
 
-def configure(conn: sqlite3.Connection, tz_name: str) -> State:
+def configure(conn: sqlite3.Connection, tz_name: str, bot_username: str = "") -> State:
     global _STATE
-    _STATE = State(conn, tz_name)
+    _STATE = State(conn, tz_name, bot_username)
     return _STATE
 
 
@@ -150,6 +157,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="👤 на себя", callback_data=f"me:{t['id']}"),
             InlineKeyboardButton(text="⏫ приоритет", callback_data=f"pr:{t['id']}"),
             InlineKeyboardButton(text="⏰ завтра", callback_data=f"du:{t['id']}:завтра"),
+            InlineKeyboardButton(text="🔗 ссылка", callback_data=f"lk:{t['id']}"),
         ]
     )
     rows.append(
@@ -161,6 +169,19 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def task_link(task_id: int) -> str:
+    """Ссылка, которую можно кинуть в любой чат: открывает карточку у бота."""
+    name = st().bot_username
+    if not name:
+        return ""
+    return f"https://t.me/{name}?start=task-{task_id}"
+
+
+def with_link(text: str, task_id: int) -> str:
+    link = task_link(task_id)
+    return f'{text}\n\n<a href="{link}">открыть задачу</a>' if link else text
 
 
 def card_view(t: dict[str, Any]) -> str:
@@ -182,6 +203,15 @@ def card_view(t: dict[str, Any]) -> str:
         tz=st().tz,
         ts=now(),
     )
+
+
+async def send_link(bot: Bot, chat_id: int, task_id: int) -> None:
+    """Ссылка на задачу отдельным сообщением — её удобно переслать сотруднику."""
+    t = board.get_task(st().conn, task_id)
+    title = render.esc(str(t["title"]))
+    link = task_link(task_id)
+    text = f'<a href="{link}">#{task_id}</a> {title}'
+    await bot.send_message(chat_id, text)
 
 
 def feed_view(column: dict[str, Any]) -> str:
@@ -262,11 +292,16 @@ async def send_card(bot: Bot, chat_id: int, task_id: int) -> None:
 
 
 async def _scope(chat: Chat, who: User) -> Ctx | None:
+    """Кто пишет, куда его это приводит, и надо ли впускать его в область."""
     with tx(st().conn):
         board.ensure_user(st().conn, int(who.id), who.username, who.full_name)
         title = chat.title or f"личный чат {who.id}"
         area_id, board_id, created = board.ensure_board_for_chat(st().conn, int(chat.id), title, int(who.id))
-    return Ctx(who, area_id, board_id, created)
+        # В групповом чате участник = человек, который в нём пишет: роль поднимут отдельно.
+        joined = False
+        if not created and str(chat.type) != "private":
+            joined = board.autojoin(st().conn, area_id, int(who.id))
+    return Ctx(who, area_id, board_id, created, joined)
 
 
 async def scope(message: Message) -> Ctx | None:
@@ -303,20 +338,33 @@ router = Router()
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, bot: Bot) -> None:
+async def cmd_start(message: Message, bot: Bot, command: CommandObject) -> None:
     ctx = await scope(message)
     if ctx is None:
         return
-    pending = [i for i in board.pending_invites(st().conn) if int(i["invitee_id"]) == int(ctx.who.id)]
-    if pending:
+    payload = (command.args or "").strip()
+    if payload.startswith("task-"):
+        await open_task_link(bot, message, int(payload[5:]), ctx)
+        return
+    if board.invites_for(st().conn, int(ctx.who.id)):
         await _ping_invites(bot, int(ctx.who.id))
         return
-    await message.answer(render.help_text())
+    if ctx.joined:
+        area = board.area(st().conn, ctx.area_id)
+        await message.answer(f"ты в области «{render.esc(str(area['name']))}», роль — участник")
+    await message.answer(render.help_text(), reply_markup=menu_main())
 
 
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
-    await message.answer(render.help_text())
+    await message.answer(render.help_text(), reply_markup=menu_main())
+
+
+@router.message(Command("menu"))
+async def cmd_menu(message: Message) -> None:
+    if await scope(message) is None:
+        return
+    await message.answer("что делаем?", reply_markup=menu_main())
 
 
 @router.message(Command("add"))
@@ -946,6 +994,13 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
     who = int(ctx.who.id)
     head, _, rest = data.partition(":")
     try:
+        if head in ("mn", "do", "ask"):
+            await _menu_action(cb, bot, head, rest)
+            return
+        if head == "lk":
+            await send_link(bot, chat_id, int(rest))
+            await cb.answer("ссылка в чате — перешли её коллеге")
+            return
         if head in ("ok", "no"):
             await _resolve_invite(cb, bot, int(rest), head == "ok")
             return
@@ -1109,6 +1164,7 @@ async def run_bot(token: str, state: State, ticker: bool = True) -> int:
     worker: asyncio.Task[None] | None = None
     try:
         me = await bot.get_me()
+        state.bot_username = str(me.username or "")
         log.info("вошёл как @%s", me.username)
         await bot.set_my_commands(MY_COMMANDS)
         if not ticker:
@@ -1121,3 +1177,286 @@ async def run_bot(token: str, state: State, ticker: bool = True) -> int:
             worker.cancel()
         await bot.session.close()
     return 0
+
+
+# --- меню: все действия кнопками -------------------------------------
+
+# шаг меню -> (о чём попросить, какую команду вызвать, префикс аргументов)
+ASKS: dict[str, tuple[str, str, str]] = {
+    "new": ("напиши текст задачи: можно @anna #ярлык приоритет высокий срок завтра", "add", ""),
+    "find": ("что искать в задачах?", "find", ""),
+    "note": ("комментарий: номер и текст, например «12 ждём доступ к тестам»", "note", ""),
+    "move": ("переместить: номер и колонка, например «12 в работе»", "move", ""),
+    "prio": ("приоритет: номер и уровень — низкий, обычный, высокий, критичный", "prio", ""),
+    "due": ("срок: номер и дата, например «12 завтра»", "due", ""),
+    "assign": ("исполнитель: номер и @username, например «12 @anna»", "assign", ""),
+    "block": ("блокировка: номер и причина, например «12 ждём сервер»", "block", ""),
+    "label": ("ярлык: номер и имя, например «12 hotfix»", "label", ""),
+    "check": ("пункт чек-листа: номер и текст, например «12 проверить на трёх машинах»", "check", "add"),
+    "limit": ("лимит колонки: колонка и число, например «doing 3»", "limit", ""),
+    "pin": ("какую колонку закрепить: очередь, в работе, ревью", "pin", ""),
+    "invite": ("кого зовём? напиши @username — роль выдам следующим шагом", "invite", ""),
+    "role": ("кому и какую роль: например «set @anna руководитель»", "role", ""),
+    "team": ("как назвать команду?", "team", "create"),
+    "area": ("как назвать проектную область?", "area", "create"),
+    "board": ("как назвать доску?", "board", "create"),
+    "use": ("на какую доску перевести этот чат? список — кнопкой «доски области»", "board", "use"),
+}
+
+
+def flow_set(chat_id: int, action: str) -> None:
+    """Меню задало вопрос — ждём ответ текстом от этого чата."""
+    st().conn.execute(
+        "INSERT OR REPLACE INTO flows (chat_id, action, arg, updated_at) VALUES (?, ?, '', ?)",
+        (chat_id, action, now()),
+    )
+
+
+def flow_get(chat_id: int) -> sqlite3.Row | None:
+    return st().conn.execute("SELECT * FROM flows WHERE chat_id = ?", (chat_id,)).fetchone()
+
+
+def flow_clear(chat_id: int) -> None:
+    st().conn.execute("DELETE FROM flows WHERE chat_id = ?", (chat_id,))
+
+
+def _btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def _kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def menu_main() -> InlineKeyboardMarkup:
+    return _kb(
+        [
+            [_btn("✏️ новая задача", "ask:new"), _btn("🎯 взять из очереди", "do:next")],
+            [_btn("📋 очередь", "do:show:queue"), _btn("👤 мои задачи", "do:mine")],
+            [_btn("🔎 поиск", "ask:find"), _btn("⏰ застрявшие", "do:stale:5")],
+            [_btn("👥 люди и роли", "mn:people"), _btn("🗂 доски и области", "mn:boards")],
+            [_btn("📊 сводка", "do:digest"), _btn("📤 выгрузить", "do:export:csv")],
+            [_btn("↩️ отменить шаг", "do:undo"), _btn("❓ справка", "mn:help")],
+        ]
+    )
+
+
+def menu_people() -> InlineKeyboardMarkup:
+    return _kb(
+        [
+            [_btn("➕ позвать человека", "ask:invite"), _btn("👥 состав области", "do:people")],
+            [_btn("🎭 выдать роль", "ask:role"), _btn("🏷 создать команду", "ask:team")],
+            [_btn("⬅ назад", "mn:root")],
+        ]
+    )
+
+
+def menu_boards() -> InlineKeyboardMarkup:
+    return _kb(
+        [
+            [_btn("🆕 доска в области", "ask:board"), _btn("🔗 перевести чат на доску", "ask:use")],
+            [_btn("🗂 доски области", "do:board:list"), _btn("📌 закрепить колонку", "ask:pin")],
+            [_btn("🏗 создать область", "ask:area"), _btn("📄 мои области", "do:area:list")],
+            [_btn("⬅ назад", "mn:root")],
+        ]
+    )
+
+
+async def run_command(target: Message, bot: Bot, name: str, args: str) -> None:
+    """Кнопка меню делает ровно то же, что команда: тот же обработчик, те же аргументы."""
+    fn = HANDLERS[name]
+    kwargs: dict[str, Any] = {}
+    params = inspect.signature(fn).parameters
+    if "command" in params:
+        kwargs["command"] = CommandObject(command=name, args=args)
+    if "bot" in params:
+        kwargs["bot"] = bot
+    await fn(target, **kwargs)
+
+
+async def _menu_action(cb: CallbackQuery, bot: Bot, head: str, rest: str) -> None:
+    message = cb.message
+    if not isinstance(message, Message):
+        return
+    if head == "do":
+        name, _, extra = rest.partition(":")
+        await run_command(message, bot, name, extra)
+        await cb.answer()
+        return
+    if head == "mn":
+        if rest == "people":
+            await message.edit_text("люди и роли", reply_markup=menu_people())
+        elif rest == "boards":
+            await message.edit_text("доски и области", reply_markup=menu_boards())
+        elif rest == "help":
+            await message.edit_text(render.help_text(), reply_markup=menu_main())
+        else:
+            await message.edit_text("что делаем?", reply_markup=menu_main())
+        await cb.answer()
+        return
+    prompt = ASKS.get(rest)
+    if prompt is None:
+        await cb.answer("не знаю такой шаг")
+        return
+    flow_set(int(message.chat.id), rest)
+    await message.answer(prompt[0], reply_markup=_kb([[_btn("✖ отмена", "do:menu")]]))
+    await cb.answer("ждём текст")
+
+
+@router.message(F.text)
+async def on_text(message: Message, bot: Bot) -> None:
+    """Текст после кнопки меню уходит в ту же команду, что и ручная команда."""
+    chat_id = int(message.chat.id)
+    row = flow_get(chat_id)
+    if row is None:
+        await message.answer("меню: /menu", reply_markup=menu_main())
+        return
+    prompt = ASKS.get(str(row["action"]))
+    flow_clear(chat_id)
+    text = (message.text or "").strip()
+    if prompt is None or text.lower() in ("отмена", "cancel", "/cancel"):
+        await message.answer("отменил", reply_markup=menu_main())
+        return
+    _, name, prefix = prompt
+    await run_command(message, bot, name, f"{prefix} {text}".strip())
+    await message.answer("готово", reply_markup=menu_main())
+
+
+@router.message(Command("board"))
+async def cmd_board(message: Message, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split(None, 1)
+    action = parts[0].lower() if parts else "list"
+    who = int(ctx.who.id)
+    try:
+        if action == "create" and len(parts) > 1:
+            with tx(st().conn):
+                made = board.create_board(st().conn, ctx.area_id, parts[1], who)
+            await message.answer(f"доска «{render.esc(str(made['name']))}» создана", reply_markup=menu_main())
+            return
+        if action == "use" and len(parts) > 1:
+            with tx(st().conn):
+                picked = board.pick_board(st().conn, ctx.area_id, parts[1])
+                board.rebind_chat(st().conn, int(message.chat.id), int(picked["id"]), who)
+            await message.answer(
+                f"этот чат ведёт доску «{render.esc(str(picked['name']))}»; закрепим заново: /pin очередь",
+                reply_markup=menu_main(),
+            )
+            return
+        found = board.list_boards(st().conn, ctx.area_id)
+    except (board.BoardError, ValueError) as exc:
+        await message.answer(str(exc), reply_markup=menu_main())
+        return
+    if not found:
+        await message.answer("досок нет", reply_markup=menu_main())
+        return
+    lines = []
+    for item in found:
+        bound = " · этот чат" if item["chat_id"] == int(message.chat.id) else ""
+        lines.append(f"<b>{render.esc(str(item['name']))}</b>: {item['open_tasks']} открытых{bound}")
+    keys = _kb([[_btn("🆕 доска", "ask:board"), _btn("🔗 перевести чат", "ask:use")]])
+    await message.answer("\n".join(lines), reply_markup=keys)
+
+
+@router.message(Command("link"))
+async def cmd_link(message: Message, bot: Bot, command: CommandObject) -> None:
+    if await scope(message) is None:
+        return
+    try:
+        task_id = _id_of(command.args or "")
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await send_link(bot, int(message.chat.id), task_id)
+
+
+@router.message(Command("share"))
+async def cmd_share(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Задача в личку человеку: он получает карточку со своими кнопками.
+
+    Если человек ещё не открывал бота, ссылка уходит в текущий чат — её можно
+    переслать, и по ней человек попадёт прямо в карточку.
+    """
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split()
+    if not parts:
+        await message.answer("/share 12 @anna — кинуть задачу в личку, /share 12 — просто ссылку")
+        return
+    try:
+        task_id = _id_of(parts[0])
+        task = board.get_task(st().conn, task_id)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    if len(parts) < 2:
+        await send_link(bot, int(message.chat.id), task_id)
+        return
+    handle = parts[1].lstrip("@")
+    person = board.user_by_username(st().conn, handle)
+    if person is None:
+        await message.answer(f"@{handle} ещё не открывал бота: перешли ссылку ниже")
+        await send_link(bot, int(message.chat.id), task_id)
+        return
+    area_id = board.area_for_board(st().conn, int(task["board_id"]))
+    with tx(st().conn):
+        board.autojoin(st().conn, area_id, int(person["tg_user_id"]))
+    await send_card(bot, int(person["tg_user_id"]), task_id)
+    to = board.display_name(st().conn, int(person["tg_user_id"]))
+    await message.answer(f"задача #{task_id} отправлена: {to}")
+
+
+async def open_task_link(bot: Bot, message: Message, task_id: int, ctx: Ctx) -> None:
+    """Человек пришёл по ссылке на задачу: пускаем в область и показываем карточку."""
+    try:
+        task = board.get_task(st().conn, task_id)
+    except board.NotFound:
+        await message.answer("такой задачи больше нет", reply_markup=menu_main())
+        return
+    area_id = board.area_for_board(st().conn, int(task["board_id"]))
+    with tx(st().conn):
+        joined = board.autojoin(st().conn, area_id, int(ctx.who.id))
+    if joined:
+        area = board.area(st().conn, area_id)
+        await message.answer(f"задача из области «{render.esc(str(area['name']))}» — ты в ней участник")
+    await send_card(bot, int(message.chat.id), task_id)
+
+
+HANDLERS: dict[str, Callable[..., Any]] = {
+    "add": cmd_add,
+    "show": cmd_show,
+    "pin": cmd_pin,
+    "next": cmd_next,
+    "mine": cmd_mine,
+    "find": cmd_find,
+    "stale": cmd_stale,
+    "move": cmd_move,
+    "prio": cmd_prio,
+    "due": cmd_due,
+    "assign": cmd_assign,
+    "block": cmd_block,
+    "unblock": cmd_unblock,
+    "depends": cmd_depends,
+    "note": cmd_note,
+    "check": cmd_check,
+    "label": cmd_label,
+    "limit": cmd_limit,
+    "undo": cmd_undo,
+    "export": cmd_export,
+    "digest": cmd_digest,
+    "area": cmd_area,
+    "team": cmd_team,
+    "board": cmd_board,
+    "people": cmd_people,
+    "role": cmd_role,
+    "invite": cmd_invite,
+    "history": cmd_history,
+    "id": cmd_id,
+    "link": cmd_link,
+    "share": cmd_share,
+    "menu": cmd_menu,
+    "help": cmd_help,
+}

@@ -173,8 +173,16 @@ def help_text() -> str:
         ("области", "/area create Название · /team create бэкенд · /invite @anna участник"),
         ("права", "/people · /role set @bob руководитель · /limit doing 3"),
         ("страховка", "/undo · /export · /digest"),
+        ("меню", "/menu — все действия кнопками: ничего печатать не нужно, бот сам спросит, что он хочет"),
+        (
+            "ссылки",
+            "/link 12 — ссылку можно переслать кому угодно · "
+            "/share 12 @anna — карточка уйдёт человеку в личку",
+        ),
+        ("доски", "/board list · /board create Общая · /board use Общая — этот чат ведёт другую доску"),
     ]
-    lines = ["<b>Канбан-бот: очередь задач команды</b>"]
+
+    lines = ["<b>Канбан-бот: очередь задач команды</b>", "нажми /menu — всё делается кнопками"]
     for title, body in blocks:
         lines.append(f"<b>{esc(title)}</b>\n<code>{esc(body)}</code>")
     return "\n\n".join(lines)

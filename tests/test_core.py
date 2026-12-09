@@ -64,7 +64,9 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 1
+    assert schema_version(conn) == 2
+    assert conn.execute("SELECT COUNT(*) FROM flows").fetchone()[0] == 0
+    assert "invitee_username" in [r[1] for r in conn.execute("PRAGMA table_info(invites)")]
     assert conn.execute("SELECT COUNT(*) FROM columns WHERE board_id = 1").fetchone()[0] == 6
 
 

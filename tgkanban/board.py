@@ -303,39 +303,67 @@ def require(conn: sqlite3.Connection, user_id: int, area_id: int, action: str) -
 def invite(
     conn: sqlite3.Connection,
     area_id: int,
-    invitee_id: int,
+    invitee_id: int | None,
     role: str,
     inviter_id: int,
     team_id: int | None = None,
+    username: str | None = None,
 ) -> dict[str, Any]:
+    """Звать можно и того, кто ещё не писал боту: тогда держим @username."""
     require(conn, inviter_id, area_id, "member.manage")
     if role not in ROLE_RANK or role == "owner":
         raise BadInput("роли: наблюдатель, участник, руководитель, админ")
-    if role_of(conn, invitee_id, area_id):
+    handle = (username or "").lstrip("@").strip().lower() or None
+    if invitee_id is not None:
+        known = conn.execute("SELECT username FROM users WHERE tg_user_id = ?", (invitee_id,)).fetchone()
+        if known is not None and not handle:
+            handle = str(known["username"] or "").lower() or None
+    if invitee_id is None and not handle:
+        raise BadInput("нужен @username: /invite @anna участник")
+    if handle is not None:
+        found = user_by_username(conn, handle)
+        if found is not None:
+            invitee_id = int(found["tg_user_id"])
+    if invitee_id is not None and role_of(conn, invitee_id, area_id):
         raise BadInput("человек уже в области; поменяй роль через /role")
-    if team_id is not None:
+    if team_id is not None and invitee_id is not None:
         conn.execute(
             "INSERT OR REPLACE INTO team_members (team_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
             (team_id, invitee_id, role, now()),
         )
     conn.execute(
-        "INSERT OR REPLACE INTO invites (area_id, team_id, role, inviter_id, invitee_id, status, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-        (area_id, team_id, role, inviter_id, invitee_id, now()),
+        "INSERT OR REPLACE INTO invites\n"
+        "    (area_id, team_id, role, inviter_id, invitee_id, invitee_username, status, created_at)\n"
+        "    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+        (area_id, team_id, role, inviter_id, invitee_id, handle, now()),
     )
-    return dict(
-        conn.execute(
+    if invitee_id is not None:
+        row = conn.execute(
             "SELECT * FROM invites WHERE area_id = ? AND invitee_id = ? AND status = 'pending'",
             (area_id, invitee_id),
         ).fetchone()
-    )
+    else:
+        row = conn.execute(
+            "SELECT * FROM invites WHERE area_id = ? AND invitee_username = ? AND status = 'pending'",
+            (area_id, handle),
+        ).fetchone()
+    return dict(row)
+
+
+def _invite_is_for(conn: sqlite3.Connection, row: sqlite3.Row, user_id: int) -> bool:
+    if row["invitee_id"] is not None:
+        return int(row["invitee_id"]) == user_id
+    mine = conn.execute("SELECT username FROM users WHERE tg_user_id = ?", (user_id,)).fetchone()
+    handle = str(mine["username"] or "").lower() if mine else ""
+    wanted = str(row["invitee_username"] or "").lower().lstrip("@")
+    return bool(handle) and bool(wanted) and handle == wanted
 
 
 def accept_invite(conn: sqlite3.Connection, invite_id: int, user_id: int) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM invites WHERE id = ?", (invite_id,)).fetchone()
     if row is None:
         raise NotFound("приглашение не найдено")
-    if row["invitee_id"] != user_id:
+    if not _invite_is_for(conn, row, user_id):
         raise Forbidden("это приглашение другого человека")
     if row["status"] != "pending":
         raise BadInput("приглашение уже обработано")
@@ -348,7 +376,10 @@ def accept_invite(conn: sqlite3.Connection, invite_id: int, user_id: int) -> dic
             "INSERT OR REPLACE INTO team_members (team_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
             (row["team_id"], user_id, row["role"], now()),
         )
-    conn.execute("UPDATE invites SET status = 'accepted', answered_at = ? WHERE id = ?", (now(), invite_id))
+    conn.execute(
+        "UPDATE invites SET invitee_id = ?, status = 'accepted', answered_at = ? WHERE id = ?",
+        (user_id, now(), invite_id),
+    )
     return dict(row)
 
 
@@ -356,7 +387,7 @@ def decline_invite(conn: sqlite3.Connection, invite_id: int, user_id: int) -> No
     row = conn.execute("SELECT * FROM invites WHERE id = ?", (invite_id,)).fetchone()
     if row is None:
         raise NotFound("приглашение не найдено")
-    if row["invitee_id"] != user_id:
+    if not _invite_is_for(conn, row, user_id):
         raise Forbidden("это приглашение другого человека")
     conn.execute("UPDATE invites SET status = 'declined', answered_at = ? WHERE id = ?", (now(), invite_id))
 
@@ -412,6 +443,30 @@ def pending_invites(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def invites_for(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
+    """Приглашения человека: и по id, и по @username, если он объявился только что."""
+    rows = conn.execute(
+        "SELECT i.*, a.name AS area_name, t.name AS team_name, u.username AS my_username FROM invites i "
+        "JOIN areas a ON a.id = i.area_id LEFT JOIN teams t ON t.id = i.team_id "
+        "JOIN users u ON u.tg_user_id = ? "
+        "WHERE i.status = 'pending' AND (i.invitee_id = ? OR lower(i.invitee_username) = lower(u.username)) "
+        "ORDER BY i.created_at",
+        (user_id, user_id),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def autojoin(conn: sqlite3.Connection, area_id: int, user_id: int, role: str = "member") -> bool:
+    """Кто пишет в чат с доской области — тот участник области (роль поднимут отдельно)."""
+    if role_of(conn, user_id, area_id) is not None:
+        return False
+    conn.execute(
+        "INSERT OR IGNORE INTO area_members (area_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
+        (area_id, user_id, role, now()),
+    )
+    return True
+
+
 # --- борд и колонки ---------------------------------------------------
 
 DEFAULT_COLUMNS = (
@@ -452,6 +507,66 @@ def add_default_columns(conn: sqlite3.Connection, board_id: int) -> None:
 def bind_chat(conn: sqlite3.Connection, chat_id: int, board_id: int, actor_id: int) -> None:
     require(conn, actor_id, area_for_board(conn, board_id), "board.create")
     conn.execute("INSERT OR REPLACE INTO chat_board (chat_id, board_id) VALUES (?, ?)", (chat_id, board_id))
+
+
+def board_info(conn: sqlite3.Connection, board_id: int) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT b.*, a.name AS area_name, a.slug AS area_slug FROM boards b JOIN areas a ON a.id = b.area_id "
+        "WHERE b.id = ?",
+        (board_id,),
+    ).fetchone()
+    if row is None:
+        raise NotFound("борда не найдено")
+    out = dict(row)
+    chat = conn.execute("SELECT chat_id FROM chat_board WHERE board_id = ?", (board_id,)).fetchone()
+    out["chat_id"] = int(chat["chat_id"]) if chat else None
+    out["open_tasks"] = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE board_id = ? AND closed_at IS NULL", (board_id,)
+        ).fetchone()[0]
+    )
+    return out
+
+
+def create_board(
+    conn: sqlite3.Connection, area_id: int, name: str, actor_id: int, chat_id: int | None = None
+) -> dict[str, Any]:
+    """Новая доска области: проектная или общая, к чату привязывается сразу."""
+    require(conn, actor_id, area_id, "board.create")
+    cur = conn.execute("INSERT INTO boards (area_id, name) VALUES (?, ?)", (area_id, name.strip()))
+    board_id = _last_id(cur)
+    add_default_columns(conn, board_id)
+    if chat_id is not None:
+        conn.execute(
+            "INSERT OR REPLACE INTO chat_board (chat_id, board_id) VALUES (?, ?)", (chat_id, board_id)
+        )
+    return board_info(conn, board_id)
+
+
+def list_boards(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT id FROM boards WHERE area_id = ? ORDER BY id", (area_id,)).fetchall()
+    return [board_info(conn, int(r["id"])) for r in rows]
+
+
+def pick_board(conn: sqlite3.Connection, area_id: int, ref: str) -> dict[str, Any]:
+    needle = ref.strip().lower()
+    found = list_boards(conn, area_id)
+    for item in found:
+        if needle in (str(item["id"]), str(item["name"]).lower()):
+            return item
+    for item in found:
+        if str(item["name"]).lower().startswith(needle):
+            return item
+    raise NotFound("нет такой доски; есть: " + ", ".join(str(i["name"]) for i in found))
+
+
+def rebind_chat(conn: sqlite3.Connection, chat_id: int, board_id: int, actor_id: int) -> dict[str, Any]:
+    """Чат начинает жить другой доской; старые закреплённые ленты снимаем."""
+    require(conn, actor_id, area_for_board(conn, board_id), "board.create")
+    conn.execute("DELETE FROM chat_board WHERE chat_id = ?", (chat_id,))
+    conn.execute("INSERT INTO chat_board (chat_id, board_id) VALUES (?, ?)", (chat_id, board_id))
+    conn.execute("DELETE FROM feeds WHERE chat_id = ?", (chat_id,))
+    return board_info(conn, board_id)
 
 
 def board_for_chat(conn: sqlite3.Connection, chat_id: int) -> dict[str, Any] | None:
