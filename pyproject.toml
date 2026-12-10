@@ -5,12 +5,13 @@ description = "Telegram-бот: канбан задач команды (обла
 requires-python = ">=3.12"
 dependencies = [
     "aiogram>=3.15",
+    "pillow>=11",
     "python-dotenv>=1.0",
     "tzdata>=2026.6",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.9"]
+dev = ["pytest>=8", "pyright>=1.1", "ruff>=0.9"]
 
 [project.scripts]
 tgkanban = "tgkanban.cli:main"
@@ -46,7 +47,8 @@ strict = ["tgkanban/times.py"]
 
 [dependency-groups]
 dev = [
-    "pillow>=13.0.0",
-    "pyright>=1.1.414",
+    "pytest>=8",
     "pytest-asyncio>=1.5.0",
+    "pyright>=1.1.414",
+    "ruff>=0.9",
 ]

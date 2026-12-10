@@ -72,6 +72,14 @@ TRANSLIT = {
 }
 
 
+def font_path() -> str:
+    """Какой TTF с кириллицей реально найден (для диагностики в check)."""
+    for path in FONT_FILES:
+        if Path(path).exists():
+            return path
+    return ""
+
+
 def _font(size: int) -> Any:
     """TTF с кириллицей, если есть; иначе bitmap-шрифт Pillow."""
     for path in FONT_FILES:

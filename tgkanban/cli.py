@@ -13,7 +13,7 @@ from contextlib import contextmanager
 
 from dotenv import load_dotenv
 
-from . import board, db
+from . import backup, board, boardpic, db, tgnet
 from . import bot as bot_layer
 from .times import get_tz
 
@@ -50,6 +50,52 @@ def command_run(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         return 0
 
 
+def command_check(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    """Что видно с этого компьютера: схема, данные, шрифт и путь до Telegram."""
+    import socket
+
+    print(f"база: {args.database} · схема v{db.schema_version(conn)}")
+    for table, label in (("areas", "области"), ("boards", "доски"), ("tasks", "задачи"), ("users", "люди")):
+        count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        print(f"  {label}: {count}")
+    chats = conn.execute("SELECT COUNT(*) FROM chat_board").fetchone()[0]
+    print(f"  чатов с доской: {chats}")
+    print(f"шрифт для картинки борда: {boardpic.font_path() or 'не найден - подписи будут транслитом'}")
+    try:
+        answers = ", ".join(socket.gethostbyname_ex(tgnet.HOST)[2])
+    except OSError as exc:
+        answers = f"днс не отвечает: {exc}"
+    print(f"днс {tgnet.HOST}: {answers}")
+    print(f"прокси: {os.environ.get('TGKANBAN_PROXY') or 'нет'}")
+    token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    if not token:
+        print("TG_BOT_TOKEN нет - запускать будет нельзя", file=sys.stderr)
+        return 2
+    for ip, result in asyncio.run(tgnet.probe()):
+        print(f"  {ip}: {result}")
+    return 0
+
+
+def command_backup(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    made = backup.dump(conn, args.dir or backup.BACKUP_DIR, tz=get_tz(args.tz), why="из консоли")
+    print(f"копия: {made['path']}")
+    for name, count in sorted(made["counts"].items()):
+        print(f"  {name}: {count}")
+    if made.get("removed"):
+        print(f"удалено старых копий: {len(made['removed'])}")
+    return 0
+
+
+def command_restore(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    try:
+        made = backup.restore(conn, args.dir)
+    except (OSError, ValueError) as exc:
+        print(f"не удалось восстановить: {exc}", file=sys.stderr)
+        return 2
+    print("восстановлено: " + ", ".join(f"{name}: {count}" for name, count in sorted(made.items())))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tgkanban", description="канбан команды в telegram")
     parser.add_argument("--database", default=os.environ.get("TGKANBAN_DB", "tgkanban.db"))
@@ -60,6 +106,15 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="слушать чаты")
     run.add_argument("--once", action="store_true", help="один фоновый проход и выход")
     run.set_defaults(fn=command_run)
+    sub.add_parser(
+        "check", help="что видно с этого ПК: данные, шрифт картинок, путь до Telegram"
+    ).set_defaults(fn=command_check)
+    bk = sub.add_parser("backup", help="копия досок и задач в файлы")
+    bk.add_argument("dir", nargs="?", default="", help="куда класть, по умолчанию TGKANBAN_BACKUP_DIR")
+    bk.set_defaults(fn=command_backup)
+    rs = sub.add_parser("restore", help="заменить данные из копии (папка снимка или dump.json)")
+    rs.add_argument("dir")
+    rs.set_defaults(fn=command_restore)
     return parser
 
 

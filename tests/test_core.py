@@ -303,6 +303,34 @@ def test_link_tasks_directions(conn):
         link_tasks(conn, int(right["id"]), int(left["id"]), ROOT, "blocked_by")
 
 
+def test_cli_backup_and_restore(tmp_path):
+    from tgkanban import cli
+
+    first = str(tmp_path / "cli.sqlite")
+    assert cli.main(["--database", first, "init"]) == 0
+    live = connect(first)
+    with tx(live):
+        ensure_user(live, ROOT, "root", "Root")
+        area = create_area(live, "Перенос", ROOT)
+        live.execute("INSERT INTO boards (area_id, name) VALUES (?, 'Основной')", (area["id"],))
+        made = int(live.execute("SELECT id FROM boards WHERE area_id = ?", (area["id"],)).fetchone()["id"])
+        from tgkanban.board import add_default_columns
+
+        add_default_columns(live, made)
+        create_task(live, board_id=made, actor_id=ROOT, title="должна переехать")
+    live.close()
+
+    assert cli.main(["--database", first, "backup", str(tmp_path / "bk")]) == 0
+    snapshot = sorted((tmp_path / "bk").iterdir())[-1]
+
+    fresh = str(tmp_path / "fresh.sqlite")
+    assert cli.main(["--database", fresh, "init"]) == 0
+    assert cli.main(["--database", fresh, "restore", str(snapshot)]) == 0
+    conn = connect(fresh)
+    assert [t["title"] for t in board_tasks(conn, 1)] == ["должна переехать"]
+    conn.close()
+
+
 def test_backup_snapshot_roundtrip_and_picture(conn, tmp_path):
     from tgkanban import backup, boardpic
 

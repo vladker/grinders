@@ -19,6 +19,10 @@ uv run python -m tgkanban init
 | `TG_BOT_TOKEN` | токен от @BotFather |
 | `TGKANBAN_DB` | путь к SQLite, по умолчанию `tgkanban.db` |
 | `TGKANBAN_TZ` | часовой пояс борда, по умолчанию `Europe/Moscow` |
+| `TGKANBAN_BACKUP_DIR`, `TGKANBAN_KEEP` | куда складывать копии досок и сколько снимать держать |
+| `TGKANBAN_PIC_DIR` | где сохранять картинку борда (`/pic`) |
+| `TG_PIN_IPS` | адреса API Telegram, если DNS отдаёт недостижимый адрес |
+| `TGKANBAN_PROXY` | выход в Telegram через прокси (тогда подмена адресов не нужна) |
 
 Запуск (флаг `-v` — до подкоманды):
 
@@ -26,6 +30,52 @@ uv run python -m tgkanban init
 uv run python -m tgkanban run          # слушает чаты, фон: напоминания и сводки
 uv run python -m tgkanban -v run       # с отладочным логом
 uv run python -m tgkanban run --once   # один фоновый проход и выход
+uv run python -m tgkanban check        # что видно с этого ПК: схема, данные, шрифт, путь до Telegram
+uv run python -m tgkanban backup       # копия досок и задач в файлы
+uv run python -m tgkanban restore backups/2026-12-09-0330   # заменить данные из копии
+```
+
+## Перенос на другой компьютер
+
+Боту нужны только Python 3.12+, `uv` и один файл базы. Порядок:
+
+```bash
+git clone https://github.com/vladker/grinders && cd grinders
+cp .env.example .env          # в .env - TG_BOT_TOKEN и пояс
+uv sync
+uv run python -m tgkanban check
+uv run python -m tgkanban run
+```
+
+- `check` показывает версию схемы, сколько областей/досок/задач в базе, найден ли шрифт
+  с кириллицей для `/pic` и отвечает ли `api.telegram.org` с этого компьютера. Если
+  адреса API молчат, а интернет есть — нужен `TGKANBAN_PROXY` или нормальный путь
+  до Telegram: бот сам перебирает DNS-ответ и публичные адреса Telegram.
+- **Один токен — один поллер.** Прежде чем запускать бота на втором ПК, сними его с
+  первого, иначе оба начнут спорить за long-polling (`409 Conflict`).
+- Данные сами не переезжают: это SQLite-файл. Либо скопируй `tgkanban.db*`, либо
+  на старом ПК `uv run python -m tgkanban backup`, перенеси папку копии и на новом
+  `uv run python -m tgkanban restore backups/<снимок>`.
+- Для картинки борда нужен TTF с кириллицей: на Windows это `arial.ttf`, на Linux —
+  `DejaVuSans.ttf` (оба пути уже в списке). Без такого шрифта подписи на картинке
+  будут транслитом.
+
+Пример автозапуска в systemd (`/etc/systemd/system/tgkanban.service`):
+
+```ini
+[Unit]
+Description=kanban bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/srv/grinders
+ExecStart=/usr/local/bin/uv run python -m tgkanban run
+Restart=always
+RestartSec=5
+User=bot
+
+[Install]
+WantedBy=multi-user.target
 ```
 
 ## Как это устроено
