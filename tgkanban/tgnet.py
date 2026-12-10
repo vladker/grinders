@@ -1,6 +1,7 @@
 # ДНС api.telegram.org то отдаёт адрес, до которого нет пути (127.0.0.53), то живые
 # адреса, до которых пути нет из-за провайдера. Резолвер ниже ставит в очередь всё:
 # сначала то, что отдал ДНС (если это не 127.x), потом публичные IP Telegram.
+# Если трафик до Telegram ведёт VPN, подмену адресов выключают: TGKANBAN_NO_PIN=1.
 """Транспорт до сервера Telegram с запасными адресами домена."""
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ from collections.abc import Sequence
 
 import aiohttp
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.client.session.base import BaseSession
 from aiohttp.abc import ResolveResult
 from aiohttp.resolver import ThreadedResolver
 
@@ -30,7 +30,15 @@ FALLBACK_IPS: tuple[str, ...] = (
 )
 
 
+def no_pin() -> bool:
+    """True, когда до Telegram должен доезжать обычный ДНС (VPN-интерфейс, прокси)."""
+    return os.environ.get("TGKANBAN_NO_PIN", "").strip().lower() in ("1", "true", "yes", "on", "да")
+
+
 def pinned_ips(raw: str | None = None) -> tuple[str, ...]:
+    """Адреса-подмены; пусто, если подмену выключили (TGKANBAN_NO_PIN=1)."""
+    if no_pin():
+        return ()
     value = raw if raw is not None else os.environ.get("TG_PIN_IPS", "")
     parts = tuple(p.strip() for p in value.replace(",", " ").split() if p.strip())
     if not parts and os.environ.get("TG_PIN_IP"):
@@ -66,21 +74,21 @@ class PinResolver(ThreadedResolver):
         return [*good, *pinned]
 
 
-def session(pins: Sequence[str] | None = None) -> BaseSession:
-    """Сессия aiogram, у которой коннектор перебирает адреса Telegram по очереди."""
-    chain = tuple(pins) if pins else pinned_ips()
-    if not chain:
-        raise ValueError("не задан ни один адрес для подмены")
+def session(pins: Sequence[str] | None = None) -> AiohttpSession:
+    """Сессия aiogram: прокси, очередь адресов Telegram или обычный ДНС."""
+    chain = tuple(pins) if pins is not None else pinned_ips()
     proxy = os.environ.get("TGKANBAN_PROXY", "").strip()
     aio_session = AiohttpSession(proxy=proxy or None)
-    if not proxy:
+    if not proxy and chain:
         aio_session._connector_init["resolver"] = PinResolver(chain)
     aio_session._connector_init.pop("ttl_dns_cache", None)
     aio_session._should_reset_connector = True
     if proxy:
         log.info("telegram через прокси %s", proxy)
-    else:
+    elif chain:
         log.info("api.telegram.org: кроме ДНС пробуем %s", ", ".join(chain))
+    else:
+        log.info("telegram по обычному ДНС: подмена адресов выключена (TGKANBAN_NO_PIN)")
     return aio_session
 
 

@@ -55,11 +55,14 @@ def command_check(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     import socket
 
     print(f"база: {args.database} · схема v{db.schema_version(conn)}")
-    for table, label in (("areas", "области"), ("boards", "доски"), ("tasks", "задачи"), ("users", "люди")):
-        count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        print(f"  {label}: {count}")
+    areas = conn.execute("SELECT COUNT(*) FROM areas").fetchone()[0]
+    boards = conn.execute("SELECT COUNT(*) FROM boards").fetchone()[0]
+    tasks = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+    people = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     chats = conn.execute("SELECT COUNT(*) FROM chat_board").fetchone()[0]
-    print(f"  чатов с доской: {chats}")
+    print(
+        f"  области: {areas} · доски: {boards} · задачи: {tasks} · люди: {people} · чатов с доской: {chats}"
+    )
     print(f"шрифт для картинки борда: {boardpic.font_path() or 'не найден - подписи будут транслитом'}")
     try:
         answers = ", ".join(socket.gethostbyname_ex(tgnet.HOST)[2])
@@ -141,4 +144,5 @@ def main(argv: list[str] | None = None) -> int:
         print(f"неизвестный часовой пояс {args.tz}", file=sys.stderr)
         return 2
     with database(args.database) as conn:
-        return int(args.fn(conn, args))
+        result = args.fn(conn, args)
+        return result if isinstance(result, int) else 0
