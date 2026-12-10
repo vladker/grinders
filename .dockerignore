@@ -1,0 +1,13 @@
+.venv/
+.git/
+.tmp/
+data/
+backups/
+tests/
+__pycache__/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

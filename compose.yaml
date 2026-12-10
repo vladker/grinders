@@ -1,0 +1,17 @@
+services:
+  tgkanban:
+    build: .
+    env_file: .env
+    environment:
+      TGKANBAN_DB: /data/tgkanban.db
+      TGKANBAN_BACKUP_DIR: /data/backups
+      TGKANBAN_PIC_DIR: /data/pic
+    volumes:
+      - ./data:/data
+    # входящих портов нет: бот только выходит к api.telegram.org
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "tgkanban", "run", "--once"]
+      interval: 5m
+      timeout: 30s
+      start_period: 10s

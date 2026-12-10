@@ -71,9 +71,12 @@ def command_check(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     if not token:
         print("TG_BOT_TOKEN нет - запускать будет нельзя", file=sys.stderr)
         return 2
-    for ip, result in asyncio.run(tgnet.probe()):
-        print(f"  {ip}: {result}")
-    return 0
+    ok, detail = asyncio.run(tgnet.api_check(token))
+    print(f"путь до telegram: {'есть' if ok else 'нет'} - {detail}")
+    if not os.environ.get("TGKANBAN_PROXY", "").strip():
+        for ip, result in asyncio.run(tgnet.probe()):
+            print(f"  {ip}: {result}")
+    return 0 if ok else 2
 
 
 def command_backup(conn: sqlite3.Connection, args: argparse.Namespace) -> int:

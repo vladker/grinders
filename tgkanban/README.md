@@ -78,6 +78,27 @@ User=bot
 WantedBy=multi-user.target
 ```
 
+## Docker, если так удобнее
+
+В репозитории есть `Dockerfile` (python:3.12-slim + DejaVu для `/pic`) и `compose.yaml`:
+
+```bash
+docker compose up -d --build
+docker compose exec tgkanban python -m tgkanban check
+```
+
+Входящих портов нет — бот только выходит к `api.telegram.org`. Вся база и копии живут
+в томе `./data` (`TGKANBAN_DB=/data/tgkanban.db`). Если из контейнера надо в Telegram
+через прокси на хосте:
+
+```yaml
+services:
+  tgkanban:
+    extra_hosts: ["host.docker.internal:host-gateway"]
+```
+
+и в `.env`: `TGKANBAN_PROXY=http://host.docker.internal:3128` (или `socks5://...`).
+
 ## Как это устроено
 
 Первый `/start` в чате создаёт **область** (проект) с одноимённой доской.

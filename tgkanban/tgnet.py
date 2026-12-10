@@ -84,6 +84,21 @@ def session(pins: Sequence[str] | None = None) -> BaseSession:
     return aio_session
 
 
+async def api_check(token: str) -> tuple[bool, str]:
+    """Вопрос к API через ту же сессию, что у бота: есть ли путь (с прокси или без)."""
+    from aiogram import Bot
+
+    client = session()
+    bot = Bot(token, session=client)
+    try:
+        me = await bot.get_me()
+        return True, f"@{me.username} (id {me.id})"
+    except Exception as exc:  # сеть бывает разная, важен вывод в check
+        return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        await client.close()
+
+
 async def probe(pins: Sequence[str] | None = None) -> list[tuple[str, str]]:
     """Проверяет цепочку адресов руками: для диагностики в --check."""
     out: list[tuple[str, str]] = []
