@@ -263,7 +263,7 @@ def help_text() -> str:
         ("детали", "/note 12 комментарий · /check 12 add пункт · /block 12 причина"),
         ("сроки", "/due 12 завтра · /prio 12 высокий · /label 12 hotfix"),
         ("связи", "/depends 12 8 · /stale 5 · /find отчёт"),
-        ("области", "/area create Название · /team create бэкенд · /invite @anna участник"),
+        ("области", "/area create Название · /team create бэкенд [все] · /invite @anna участник"),
         ("права", "/people · /role set @bob руководитель · /limit doing 3"),
         ("страховка", "/undo · /export · /digest"),
         ("меню", "/menu — все действия кнопками: ничего печатать не нужно, бот сам спросит, что он хочет"),

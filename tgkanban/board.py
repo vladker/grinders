@@ -271,6 +271,22 @@ def list_teams(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
     return out
 
 
+def add_all_members(conn: sqlite3.Connection, team_id: int, area_id: int) -> int:
+    """Поставить в команду всех участников области; вернуть число добавленных.
+
+    В команде роль владельца не нужна (CHECK в team_members): владелец
+    области входит в команду с ролью администратора.
+    """
+    rows = conn.execute("SELECT user_id, role FROM area_members WHERE area_id = ?", (area_id,)).fetchall()
+    for r in rows:
+        role = "admin" if r["role"] == "owner" else str(r["role"])
+        conn.execute(
+            "INSERT OR REPLACE INTO team_members (team_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
+            (team_id, int(r["user_id"]), role, now()),
+        )
+    return len(rows)
+
+
 def role_of(conn: sqlite3.Connection, user_id: int, area_id: int) -> str | None:
     """Лучшая роль человека в области: личная роль в области или роль в её команде."""
     roles = [

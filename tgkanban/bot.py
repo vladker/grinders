@@ -908,6 +908,10 @@ async def cmd_area(message: Message, command: CommandObject) -> None:
         await message.answer(str(exc))
 
 
+# хвостовое слово «/team create <имя> все» — команда из всех участников чата
+TEAM_ALL_WORDS = frozenset({"все", "всех", "all", "@all"})
+
+
 @router.message(Command("team"))
 async def cmd_team(message: Message, command: CommandObject) -> None:
     ctx = await scope(message)
@@ -917,9 +921,22 @@ async def cmd_team(message: Message, command: CommandObject) -> None:
     who = int(ctx.who.id)
     try:
         if parts and parts[0].lower() == "create" and len(parts) > 1:
+            rest = parts[1].strip()
+            words = rest.split()
+            all_flag = bool(words) and words[-1].lower() in TEAM_ALL_WORDS
+            if all_flag:
+                rest = " ".join(words[:-1]).strip()
+            if not rest:
+                await message.answer("нужно название: /team create бэкенд [все]")
+                return
             with tx(st().conn):
-                team = board.create_team(st().conn, ctx.area_id, parts[1], who)
-            hint = f"команда «{team['name']}» создана; зови: /invite @user участник {team['name']}"
+                team = board.create_team(st().conn, ctx.area_id, rest, who)
+                added = board.add_all_members(st().conn, int(team["id"]), ctx.area_id) if all_flag else 0
+            name = render.esc(str(team["name"]))
+            if all_flag:
+                hint = f"команда «{name}» создана; в ней все участники чата: {added}"
+            else:
+                hint = f"команда «{name}» создана; зови: /invite @user участник {name}"
             await message.answer(hint)
             return
         rows = board.list_teams(st().conn, ctx.area_id)
@@ -1335,11 +1352,15 @@ ASKS: dict[str, tuple[str, str, str]] = {
     "invite": ("кого зовём? напиши @username — роль выдам следующим шагом", "invite", ""),
     "role": ("кому и какую роль: например «set @anna руководитель»", "role", ""),
     "team": ("как назвать команду?", "team", "create"),
+    "teamall": ("как назвать команду для всех участников чата?", "team", "create"),
     "area": ("как назвать проектную область?", "area", "create"),
     "board": ("как назвать доску?", "board", "create"),
     "use": ("на какую доску перевести этот чат? список — кнопкой «доски области»", "board", "use"),
     "theme": ("как назвать тему?", "theme", ""),
 }
+
+# хвост аргументов для шагов меню, где команде нужен ключ (все участники сразу)
+ASKS_TAIL: dict[str, str] = {"teamall": "все"}
 
 
 def flow_set(chat_id: int, action: str) -> None:
@@ -1386,7 +1407,7 @@ def menu_people() -> InlineKeyboardMarkup:
         [
             [_btn("➕ позвать человека", "ask:invite"), _btn("👥 состав области", "do:people")],
             [_btn("🎭 выдать роль", "ask:role"), _btn("🏷 создать команду", "ask:team")],
-            [_btn("⬅ назад", "mn:root")],
+            [_btn("👥 команда для всех", "ask:teamall"), _btn("⬅ назад", "mn:root")],
         ]
     )
 
@@ -1471,7 +1492,11 @@ async def on_text(message: Message, bot: Bot) -> None:
         await message.answer("отменил", reply_markup=menu_main())
         return
     _, name, prefix = prompt
-    await run_command(message, bot, name, f"{prefix} {text}".strip())
+    args = f"{prefix} {text}".strip()
+    tail = ASKS_TAIL.get(str(row["action"]))
+    if tail:
+        args = f"{args} {tail}"
+    await run_command(message, bot, name, args)
     await message.answer("готово", reply_markup=menu_main())
 
 
