@@ -12,6 +12,7 @@
 - области, команды, роли, приглашения по @username, общие доски в группах.
 
 Установка, команды и разбор устройства — в [tgkanban/README.md](tgkanban/README.md).
+Перенос на другой ПК и запуск через Docker — в [DEPLOY.md](DEPLOY.md).
 
 ```bash
 uv sync
