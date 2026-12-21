@@ -14,7 +14,8 @@
          бота не тронута и продолжает работать);
       6. остановка процессов бота (cmd/python со строкой "tgkanban" или
          "start-hidden" в командной строке) и запуск через
-         data\start-hidden.vbs (создаст его, если файла нет);
+         data\start-hidden.vbs (создаст его, если файла нет); запуск через
+         WMI — процесс переживает разрыв SSH-сессии;
       7. проверка, что процесс бота появился, и хвост data\run.log.
 
     Ключ -DryRun: шаги 1-2 и осмотр (git status, fetch, список процессов)
@@ -153,7 +154,13 @@ sh.Run "cmd /c """"$py"" -m tgkanban run >> ""$runLog"" 2>&1""", 0, False
 }
 Write-Host "  запущу: wscript.exe `"$vbs`" (скрытое окно, лог в $runLog)"
 if (-not $DryRun) {
-    Start-Process wscript.exe -ArgumentList "`"$vbs`""
+    # запуск через WMI, а не Start-Process: процесс станет дочерним службы WMI,
+    # а не SSH-сессии, и переживёт разрыв соединения (OpenSSH убивает всё
+    # дерево процессов сессии при отключении)
+    $null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine      = "wscript.exe `"$vbs`""
+        CurrentDirectory = $repo
+    }
     Start-Sleep -Seconds 3
     $new = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "tgkanban" })
     if ($new.Count -eq 0) { Fail "после запуска процесс бота не появился — смотри $runLog" }
