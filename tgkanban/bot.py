@@ -55,6 +55,8 @@ MY_COMMANDS = [
     BotCommand(command="prio", description="приоритет задачи"),
     BotCommand(command="due", description="срок задачи"),
     BotCommand(command="note", description="комментарий к задаче"),
+    BotCommand(command="theme", description="тема задачи: /theme 12 Название"),
+    BotCommand(command="themes", description="темы области: список с прогрессом"),
     BotCommand(command="people", description="кто в области и с какой ролью"),
     BotCommand(command="board", description="доски области: создать, перевести чат"),
     BotCommand(command="share", description="задача в личку: /share 12 @anna"),
@@ -163,6 +165,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="👤 на себя", callback_data=f"me:{t['id']}"),
             InlineKeyboardButton(text="⏫ приоритет", callback_data=f"pr:{t['id']}"),
+            InlineKeyboardButton(text="🗂 тема", callback_data=f"thb:{t['id']}"),
             InlineKeyboardButton(text="⏰ завтра", callback_data=f"du:{t['id']}:завтра"),
             InlineKeyboardButton(text="🔗 ссылка", callback_data=f"lk:{t['id']}"),
         ]
@@ -1307,6 +1310,9 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
         if head in ("th", "thq"):
             await _theme_button(cb, bot, head, rest, ctx)
             return
+        if head in ("thb", "ths", "thn", "thx"):
+            await _theme_task_button(cb, bot, head, rest, ctx, chat_id)
+            return
         if head == "lk":
             await send_link(bot, chat_id, int(rest))
             await cb.answer("ссылка в чате — перешли её коллеге")
@@ -1651,6 +1657,9 @@ async def on_text(message: Message, bot: Bot) -> None:
         return
     if str(row["action"]).startswith("tpl:"):
         await _tpl_text_step(message, chat_id, str(row["action"]), text)
+        return
+    if str(row["action"]).startswith("thnew:"):
+        await _theme_new_text(message, bot, chat_id, str(row["action"]), text)
         return
     prompt = ASKS.get(str(row["action"]))
     flow_clear(chat_id)
@@ -2228,18 +2237,130 @@ async def cmd_themes(message: Message) -> None:
 
 @router.message(Command("theme"))
 async def cmd_theme(message: Message, bot: Bot, command: CommandObject) -> None:
+    """/theme название — создать тему; /theme 12 название — создать и привязать;
+    /theme 12 - — снять тему с задачи; /theme 12 — список тем кнопками."""
     ctx = await scope(message)
     if ctx is None:
+        return
+    parts = (command.args or "").split(None, 1)
+    head = parts[0] if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    who = int(ctx.who.id)
+    if head.isdigit():
+        task_id = int(head)
+        try:
+            if not rest:
+                board.get_task(st().conn, task_id)
+                await message.answer(
+                    f"#{task_id}: в какую тему?", reply_markup=_theme_rows(ctx.area_id, task_id)
+                )
+                return
+            with tx(st().conn):
+                if rest == "-":
+                    board.set_task_theme(st().conn, task_id, who, None)
+                    made = None
+                else:
+                    made = board.create_theme(
+                        st().conn, area_id=ctx.area_id, actor_id=who, title=rest
+                    )
+                    board.set_task_theme(st().conn, task_id, who, int(made["id"]))
+        except board.BoardError as exc:
+            await message.answer(str(exc))
+            return
+        await after_change(bot, task_id)
+        if made is None:
+            await message.answer(f"#{task_id}: тему снял")
+        else:
+            await message.answer(
+                f"тема «{render.esc(str(made['title']))}» заведена и повешена на #{task_id}",
+                reply_markup=menu_main(),
+            )
         return
     try:
         with tx(st().conn):
             made = board.create_theme(
-                st().conn, area_id=ctx.area_id, actor_id=int(ctx.who.id), title=(command.args or "").strip()
+                st().conn, area_id=ctx.area_id, actor_id=who, title=(command.args or "").strip()
             )
     except board.BoardError as exc:
         await message.answer(str(exc))
         return
     await message.answer(f"тема «{render.esc(str(made['title']))}» заведена", reply_markup=menu_main())
+
+
+def _theme_rows(area_id: int, task_id: int) -> InlineKeyboardMarkup:
+    """Список тем области кнопками для привязки к задаче."""
+    themes = board.list_themes(st().conn, area_id)
+    rows = [
+        [_btn(f"🗂 {render.plain(str(t['title']))[:30]}", f"ths:{task_id}:{t['id']}")] for t in themes[:8]
+    ]
+    rows.append([_btn("➕ новая тема", f"thn:{task_id}"), _btn("✖ снять тему", f"thx:{task_id}")])
+    return _kb(rows)
+
+
+async def _theme_task_button(
+    cb: CallbackQuery, bot: Bot, head: str, rest: str, ctx: Ctx, chat_id: int
+) -> None:
+    """Кнопка темы на карточке задачи: выбрать тему, завести новую или снять."""
+    task_id, _, tail = rest.partition(":")
+    task_id = int(task_id or "0")
+    who = int(ctx.who.id)
+    if head == "thb":
+        await bot.send_message(
+            chat_id, f"#{task_id}: в какую тему?", reply_markup=_theme_rows(ctx.area_id, task_id)
+        )
+        await cb.answer()
+        return
+    if head == "thn":
+        flow_set(chat_id, f"thnew:{task_id}")
+        await bot.send_message(chat_id, f"как назвать тему для #{task_id}? или «отмена»")
+        await cb.answer("ждём название темы")
+        return
+    if head == "thx":
+        if board.get_task(st().conn, task_id)["theme_id"] is None:
+            await cb.answer(f"у задачи #{task_id} темы нет", show_alert=True)
+            return
+        try:
+            with tx(st().conn):
+                board.set_task_theme(st().conn, task_id, who, None)
+        except board.BoardError as exc:
+            await cb.answer(str(exc), show_alert=True)
+            return
+        await after_change(bot, task_id)
+        await cb.answer(f"#{task_id}: тему снял")
+        return
+    theme_id = int(tail or "0")
+    try:
+        with tx(st().conn):
+            board.set_task_theme(st().conn, task_id, who, theme_id)
+    except board.BoardError as exc:
+        await cb.answer(str(exc), show_alert=True)
+        return
+    await after_change(bot, task_id)
+    name = str(board.theme(st().conn, theme_id)["title"])
+    await cb.answer(f"#{task_id} → тема «{name[:30]}»")
+
+
+async def _theme_new_text(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
+    """Ответ на вопрос «как назвать тему» для задачи: создать тему и привязать."""
+    task_id = int(action.split(":", 1)[1])
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        flow_clear(chat_id)
+        await message.answer("отменил", reply_markup=menu_main())
+        return
+    ctx = await scope(message)
+    if ctx is None:
+        flow_clear(chat_id)
+        return
+    try:
+        with tx(st().conn):
+            made = board.create_theme(st().conn, area_id=ctx.area_id, actor_id=int(ctx.who.id), title=text)
+            board.set_task_theme(st().conn, task_id, int(ctx.who.id), int(made["id"]))
+    except board.BoardError as exc:
+        await message.answer(f"{exc}\nнапиши название ещё раз или «отмена»")
+        return
+    flow_clear(chat_id)
+    await after_change(bot, task_id)
+    await message.answer(f"тема «{render.esc(str(made['title']))}» создана, задача #{task_id} теперь в теме")
 
 
 async def _theme_button(cb: CallbackQuery, bot: Bot, head: str, rest: str, ctx: Ctx) -> None:

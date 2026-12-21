@@ -393,3 +393,34 @@ def test_theme_question_when_its_tasks_are_done(conn):
     assert closed["closed"] == 2
     assert list_themes(conn, area_id_of(conn)) == []
     assert [x["title"] for x in list_themes(conn, area_id_of(conn), "closed")] == ["Отчёт за год"]
+
+
+def test_theme_color_is_deterministic_and_from_palette():
+    from tgkanban import boardpic
+
+    assert boardpic.theme_color(0) == boardpic.THEME_PALETTE[0]
+    assert boardpic.theme_color(len(boardpic.THEME_PALETTE)) == boardpic.THEME_PALETTE[0]
+    for theme_id in range(50):
+        color = boardpic.theme_color(theme_id)
+        assert color in boardpic.THEME_PALETTE
+        assert color == boardpic.theme_color(theme_id)
+
+
+def test_board_picture_theme_outline(conn, tmp_path):
+    from tgkanban import boardpic
+
+    with tx(conn):
+        topic = create_theme(conn, area_id=area_id_of(conn), actor_id=ROOT, title="Релиз 2.0")
+        themed = create_task(conn, board_id=BOARD, actor_id=ROOT, title="в тему")
+        set_task_theme(conn, int(themed["id"]), ROOT, int(topic["id"]))
+        plain = create_task(conn, board_id=BOARD, actor_id=ROOT, title="без темы")
+        move_task(conn, int(plain["id"]), ROOT, to="doing")
+
+    picture = boardpic.draw_board(conn, BOARD, tmp_path / "board.png", UTC, NOW)
+    image = Image.open(picture).convert("RGB")
+    # верхняя кромка карточки строки 0: колонка queue — индекс 1, doing — индекс 2
+    top = boardpic.PAD + boardpic.HEAD_H + 10 + 1
+    queue_x = boardpic.PAD + 1 * (boardpic.COL_W + boardpic.GAP) + boardpic.COL_W // 2
+    doing_x = boardpic.PAD + 2 * (boardpic.COL_W + boardpic.GAP) + boardpic.COL_W // 2
+    assert image.getpixel((queue_x, top)) == boardpic.theme_color(int(topic["id"]))
+    assert image.getpixel((doing_x, top)) == boardpic.INK

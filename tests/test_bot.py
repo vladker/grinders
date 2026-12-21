@@ -279,6 +279,49 @@ async def test_theme_menu_lists_progress():
     assert any("Отчёт за год" in t and "1 в работе" in t for t in sent_texts(session))
 
 
+async def test_theme_button_binds_theme_to_task():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    area_id = int(board.board_for_chat(conn, -100042)["area_id"])
+    topic = board.create_theme(conn, area_id=area_id, actor_id=1, title="Релиз")
+    await layer.on_callback(callback(bot, "thb:1"), bot)
+    assert any("в какую тему" in t for t in sent_texts(session))
+    await layer.on_callback(callback(bot, f"ths:1:{topic['id']}"), bot)
+    assert board.get_task(conn, 1)["theme_id"] == int(topic["id"])
+    assert any("Релиз" in t for t in edited_texts(session))
+
+
+async def test_theme_button_unbind_and_new_theme_flow():
+    conn, bot, _session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    area_id = int(board.board_for_chat(conn, -100042)["area_id"])
+    topic = board.create_theme(conn, area_id=area_id, actor_id=1, title="Релиз")
+    board.set_task_theme(conn, 1, 1, int(topic["id"]))
+    await layer.on_callback(callback(bot, "thx:1"), bot)
+    assert board.get_task(conn, 1)["theme_id"] is None
+    await layer.on_callback(callback(bot, "thn:1"), bot)
+    await layer.on_text(msg(bot, "Новый релиз"), bot)
+    made = conn.execute("SELECT id FROM themes WHERE title = 'Новый релиз'").fetchone()
+    assert made is not None
+    assert board.get_task(conn, 1)["theme_id"] == int(made["id"])
+    await layer.on_callback(callback(bot, "thn:1"), bot)
+    await layer.on_text(msg(bot, "отмена"), bot)
+    assert int(conn.execute("SELECT COUNT(*) FROM themes").fetchone()[0]) == 2
+
+
+async def test_theme_command_binds_and_unbinds():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    await layer.cmd_theme(msg(bot, "/theme"), bot, args("1 Релиз 2.0"))
+    made = conn.execute("SELECT id FROM themes WHERE title = 'Релиз 2.0'").fetchone()
+    assert made is not None
+    assert board.get_task(conn, 1)["theme_id"] == int(made["id"])
+    await layer.cmd_theme(msg(bot, "/theme"), bot, args("1"))
+    assert any("в какую тему" in t for t in sent_texts(session))
+    await layer.cmd_theme(msg(bot, "/theme"), bot, args("1 -"))
+    assert board.get_task(conn, 1)["theme_id"] is None
+
+
 async def test_board_picture_is_sent(tmp_path, monkeypatch):
     _, bot, session = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))

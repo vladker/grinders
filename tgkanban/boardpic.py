@@ -30,6 +30,26 @@ MUTED = (120, 128, 140)
 LATE = (226, 76, 66)
 PRIO_COLOR = {0: (86, 132, 208), 1: (172, 172, 172), 2: (240, 158, 58), 3: (226, 76, 66)}
 
+# Рамка карточки в цвет темы: приглушённая палитра, цвет детерминирован по id
+# темы (id % len), ручной выбор не нужен — все задачи темы получают один цвет.
+THEME_PALETTE = (
+    (196, 96, 96),
+    (96, 132, 196),
+    (108, 158, 100),
+    (198, 148, 78),
+    (150, 110, 180),
+    (86, 160, 160),
+    (180, 110, 150),
+    (120, 140, 100),
+    (110, 120, 160),
+    (170, 130, 90),
+)
+
+
+def theme_color(theme_id: int) -> tuple[int, int, int]:
+    """Цвет рамки карточки темы: одна тема — один цвет, детерминированно по id."""
+    return THEME_PALETTE[int(theme_id) % len(THEME_PALETTE)]
+
 FONT_FILES = (
     "C:/Windows/Fonts/arial.ttf",
     "C:/Windows/Fonts/segoeui.ttf",
@@ -177,7 +197,18 @@ def _card(
     ts: int,
     cyrillic: bool,
 ) -> None:
-    d.rounded_rectangle([x, y, x + COL_W, y + CARD_H], radius=10, fill=CARD_BG, outline=INK, width=2)
+    # Рамка: тема — цвет темы (шире), без темы — обычный цвет чернил.
+    theme_id = task["theme_id"]
+    if theme_id is None:
+        d.rounded_rectangle([x, y, x + COL_W, y + CARD_H], radius=10, fill=CARD_BG, outline=INK, width=2)
+    else:
+        d.rounded_rectangle(
+            [x, y, x + COL_W, y + CARD_H],
+            radius=10,
+            fill=CARD_BG,
+            outline=theme_color(int(theme_id)),
+            width=3,
+        )
     color = PRIO_COLOR[int(task["priority"] or 1)]
     d.rounded_rectangle([x, y, x + 10, y + CARD_H], radius=5, fill=color)
     who = board.display_name(conn, task["assignee_id"])
