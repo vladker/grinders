@@ -10,7 +10,7 @@ from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.filters import CommandObject
 from aiogram.methods import EditMessageText, SendMessage
-from aiogram.types import CallbackQuery, Chat, Message, User
+from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, PhotoSize, User
 
 from tgkanban import board
 from tgkanban import bot as layer
@@ -58,10 +58,21 @@ def fresh() -> tuple[sqlite3.Connection, Bot, SpySession]:
     return conn, Bot("123456:TEST", session=session), session
 
 
-def msg(bot: Bot, text: str, user_id: int = 1, reply_to: int | None = None) -> Message:
+def msg(
+    bot: Bot,
+    text: str,
+    user_id: int = 1,
+    reply_to: int | None = None,
+    reply_text: str | None = None,
+    reply_user: User | None = None,
+    forward: bool = False,
+) -> Message:
     reply = None
     if reply_to is not None:
-        reply = Message.model_construct(message_id=reply_to, date=None, chat=CHAT, from_user=None, text=None)
+        reply = Message.model_construct(
+            message_id=reply_to, date=None, chat=CHAT, from_user=reply_user, text=reply_text
+        )
+    extra: dict[str, Any] = {"forward_date": 1700000000} if forward else {}
     return Message.model_construct(
         message_id=7,
         date=None,
@@ -69,6 +80,7 @@ def msg(bot: Bot, text: str, user_id: int = 1, reply_to: int | None = None) -> M
         from_user=User.model_construct(id=user_id, username="ann", full_name="Анна Петрова"),
         text=text,
         reply_to_message=reply,
+        **extra,
     ).as_(bot)
 
 
@@ -91,6 +103,16 @@ def sent_texts(session: SpySession) -> list[str]:
 
 def edited_texts(session: SpySession) -> list[str]:
     return [str(m.text) for m in session.calls if isinstance(m, EditMessageText)]
+
+
+def proposal_token(session: SpySession) -> str:
+    """Токен из кнопок предложения (callback_data вида tp:ok:<token>)."""
+    for m in reversed(session.calls):
+        if isinstance(m, SendMessage) and "создать задачу" in str(m.text):
+            markup = m.reply_markup
+            assert isinstance(markup, InlineKeyboardMarkup)
+            return str(markup.inline_keyboard[0][0].callback_data).rsplit(":", 1)[-1]
+    raise AssertionError("предложения не было")
 
 
 def slug_of(conn: sqlite3.Connection, task_id: int) -> str:
@@ -283,3 +305,152 @@ async def test_export_sends_a_file():
     await layer.cmd_export(msg(bot, "/export"), args("csv"))
     captions = [str(m.caption) for m in session.calls if type(m).__name__ == "SendDocument"]
     assert captions == ["задач: 1"]
+
+
+# --- задачи из чата: /add из ответа, предложения кнопками, пересылки -----
+
+
+async def test_add_reply_to_card_points_to_note():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    card_id = int(conn.execute("SELECT message_id FROM cards WHERE task_id = 1").fetchone()["message_id"])
+    await layer.cmd_add(msg(bot, "/add", reply_to=card_id), bot, args(""))
+    assert any("/note 1" in t for t in sent_texts(session))
+    assert int(conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]) == 1
+
+
+async def test_add_takes_text_from_quoted_message():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(
+        msg(bot, "/add", reply_to=100, reply_text="починить экспорт @ivan #отчётность"), bot, args("")
+    )
+    task = board.get_task(conn, 1)
+    assert task["title"] == "починить экспорт"
+    assert task["assignee_id"] == 2
+    assert board.labels_of(conn, 1) == ["отчётность"]
+
+
+async def test_clean_reply_offers_task_with_buttons():
+    layer._PROPOSALS.clear()
+    conn, bot, session = fresh()
+    await layer.on_reply(msg(bot, "", reply_to=100, reply_text="настроить почтовый сервер"), bot)
+    assert any("создать задачу" in t for t in sent_texts(session))
+    token = proposal_token(session)
+    assert layer._PROPOSALS[token] == ("настроить почтовый сервер", CHAT.id)
+    assert int(conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]) == 0
+
+
+async def test_proposal_ok_creates_task():
+    layer._PROPOSALS.clear()
+    conn, bot, session = fresh()
+    await layer.on_reply(msg(bot, "", reply_to=100, reply_text="настроить сервер приоритет высокий"), bot)
+    token = proposal_token(session)
+    await layer.on_callback(callback(bot, f"tp:ok:{token}"), bot)
+    task = board.get_task(conn, 1)
+    assert task["title"] == "настроить сервер"
+    assert task["priority"] == 2
+    assert any("создано #1" in t for t in edited_texts(session))
+    assert token not in layer._PROPOSALS
+
+
+async def test_proposal_no_cancels():
+    layer._PROPOSALS.clear()
+    conn, bot, session = fresh()
+    await layer.on_reply(msg(bot, "", reply_to=100, reply_text="настроить сервер"), bot)
+    token = proposal_token(session)
+    await layer.on_callback(callback(bot, f"tp:no:{token}"), bot)
+    assert int(conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]) == 0
+    assert any("не создавал" in t for t in edited_texts(session))
+    assert token not in layer._PROPOSALS
+
+
+async def test_stale_proposal_token():
+    layer._PROPOSALS.clear()
+    _, bot, session = fresh()
+    await layer.on_callback(callback(bot, "tp:ok:deadbeef"), bot)
+    assert any("устарело" in t for t in edited_texts(session))
+
+
+async def test_forward_offers_task():
+    layer._PROPOSALS.clear()
+    _, bot, session = fresh()
+    await layer.on_forward(msg(bot, "перенести релиз на пятницу", forward=True))
+    assert any("создать задачу" in t for t in sent_texts(session))
+    assert len(layer._PROPOSALS) == 1
+
+
+def test_forward_detection_rules():
+    plain = Message.model_construct(message_id=1, date=None, chat=CHAT, from_user=None, text="a")
+    forwarded = Message.model_construct(
+        message_id=2, date=None, chat=CHAT, from_user=None, text="a", forward_date=1700000000
+    )
+    attach = Message.model_construct(
+        message_id=3,
+        date=None,
+        chat=CHAT,
+        from_user=None,
+        caption="/attach 1 фото",
+        forward_date=1700000000,
+    )
+    assert layer._is_forward(plain) is False
+    assert layer._is_forward(forwarded) is True
+    assert layer._is_forward(attach) is False
+
+
+async def test_media_reply_without_caption_offers_task():
+    layer._PROPOSALS.clear()
+    _, bot, session = fresh()
+    quoted = Message.model_construct(
+        message_id=100,
+        date=None,
+        chat=CHAT,
+        from_user=User.model_construct(id=2, username="ivan", full_name="Иван Сидоров"),
+        text="сними видео с упавшим сервером",
+    )
+    media = Message.model_construct(
+        message_id=7,
+        date=None,
+        chat=CHAT,
+        from_user=User.model_construct(id=1, username="ann", full_name="Анна Петрова"),
+        caption=None,
+        reply_to_message=quoted,
+        photo=[PhotoSize.model_construct(file_id="f1", file_unique_id="u1", width=900, height=600)],
+    ).as_(bot)
+    await layer.on_media(media, bot)
+    assert any("создать задачу" in t for t in sent_texts(session))
+
+
+async def test_reply_with_text_follows_menu_flow():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    layer.flow_set(CHAT.id, "note")
+    await layer.on_reply(msg(bot, "1 ждём доступ к тестам", reply_to=100, reply_text="как там сервер?"), bot)
+    notes = board.notes_of(conn, 1)
+    assert len(notes) == 1
+    assert notes[0]["body"] == "ждём доступ к тестам"
+    assert layer.flow_get(CHAT.id) is None
+
+
+async def test_reply_with_text_without_flow_is_silent():
+    _conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    before = len(session.calls)
+    await layer.on_reply(msg(bot, "просто текст", reply_to=100, reply_text="цитата"), bot)
+    assert len(session.calls) == before
+
+
+async def test_reply_to_bot_message_is_skipped():
+    layer._PROPOSALS.clear()
+    _, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    bot_user = User.model_construct(id=bot.id, username="kanban_grinders_bot", full_name="Перемалыватель")
+    await layer.on_reply(msg(bot, "", reply_to=100, reply_text="вот сводка", reply_user=bot_user), bot)
+    assert not any("создать задачу" in t for t in sent_texts(session))
+    assert not layer._PROPOSALS
+
+
+async def test_on_text_runs_shadowed_command():
+    _, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    await layer.on_text(msg(bot, "/board list"), bot)
+    assert any("Основной" in t and "открытых" in t for t in sent_texts(session))

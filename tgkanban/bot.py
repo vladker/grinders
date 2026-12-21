@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import csv
 import inspect
 import io
@@ -12,6 +13,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime
@@ -461,8 +463,27 @@ async def cmd_add(message: Message, bot: Bot, command: CommandObject) -> None:
         await message.answer("здесь появилась своя область и доска; пригласи людей через /invite")
     parsed = parse_add(command.args or "")
     if not parsed["title"]:
-        await message.answer("нужен текст задачи: /add починить экспорт")
-        return
+        # /add без текста в ответе на сообщение берёт название из процитированного
+        reply = message.reply_to_message
+        if reply is not None:
+            row = (
+                st()
+                .conn.execute(
+                    "SELECT task_id FROM cards WHERE chat_id = ? AND message_id = ?",
+                    (int(message.chat.id), int(reply.message_id)),
+                )
+                .fetchone()
+            )
+            if row is not None:
+                card_id = int(row["task_id"])
+                await message.answer(
+                    f"это карточка #{card_id}: /note {card_id} текст — комментарий к задаче"
+                )
+                return
+            parsed = parse_add(str(reply.text or reply.caption or ""))
+        if not parsed["title"]:
+            await message.answer("нужен текст задачи: /add починить экспорт")
+            return
     assignee_id = None
     if parsed["mention"]:
         person = board.user_by_username(st().conn, str(parsed["mention"]))
@@ -1062,10 +1083,132 @@ async def cmd_id(message: Message, bot: Bot, command: CommandObject) -> None:
     await send_card(bot, int(message.chat.id), task_id)
 
 
+# --- задача из ответа или пересланного сообщения -------------------------
+
+# предложения создать задачу живут в памяти: в кнопке — токен, а не текст
+# (callback_data ограничен ~64 байтами); после рестарта бота кнопка протухает.
+_PROPOSALS: dict[str, tuple[str, int]] = {}
+_PROPOSAL_LIMIT = 500
+
+
+def _propose_store(source: str, chat_id: int) -> str:
+    if len(_PROPOSALS) >= _PROPOSAL_LIMIT:
+        for old in list(_PROPOSALS)[: _PROPOSAL_LIMIT // 2]:
+            del _PROPOSALS[old]
+    token = secrets.token_hex(4)
+    _PROPOSALS[token] = (source, chat_id)
+    return token
+
+
+def _proposal_keyboard(token: str) -> InlineKeyboardMarkup:
+    return _kb([[_btn("✅ создать", f"tp:ok:{token}"), _btn("✖️ не сейчас", f"tp:no:{token}")]])
+
+
+async def _propose_task(message: Message, source: str) -> None:
+    """Предложить создать задачу из текста: подтверждение кнопками, не автосоздание."""
+    source = re.sub(r"\s+", " ", source).strip()
+    if not source:
+        return
+    token = _propose_store(source, int(message.chat.id))
+    preview = source if len(source) <= 160 else f"{source[:157]}…"
+    await message.answer(
+        f"📝 создать задачу из сообщения?\n<b>{render.esc(preview)}</b>",
+        reply_markup=_proposal_keyboard(token),
+    )
+
+
+def _is_from_bot(reply: Message, bot: Bot) -> bool:
+    """Цитата — сообщение самого бота: предлагать задачу из него не нужно."""
+    return reply.from_user is not None and int(reply.from_user.id) == int(bot.id)
+
+
+def _is_forward(message: Message) -> bool:
+    """Пересланное сообщение; /attach-подписи уходят в on_media (вложения к задаче)."""
+    if message.forward_origin is None and message.forward_date is None:
+        return False
+    return not (message.caption or "").startswith("/attach")
+
+
+@router.message(_is_forward)
+async def on_forward(message: Message) -> None:
+    """Пересылка текста или подписи — предложение создать задачу из неё."""
+    source = str(message.text or message.caption or "")
+    if not source.strip():
+        return
+    await _propose_task(message, source)
+
+
+async def _drop_markup(message: Message, text: str) -> None:
+    """Заменить текст предложения и снять кнопки."""
+    with contextlib.suppress(TelegramBadRequest):
+        await message.edit_text(text, reply_markup=_kb([]))
+
+
+async def _task_proposal(cb: CallbackQuery, bot: Bot, rest: str, ctx: Ctx) -> None:
+    """Кнопка под предложением: создать задачу из сохранённого текста или отменить."""
+    action, _, token = rest.partition(":")
+    message = cb.message
+    if not isinstance(message, Message):
+        await cb.answer()
+        return
+    entry = _PROPOSALS.get(token)
+    if entry is None or int(entry[1]) != int(message.chat.id):
+        await cb.answer("это предложение устарело")
+        await _drop_markup(message, "предложение устарело — /add заново")
+        return
+    source = str(entry[0])
+    if action != "ok":
+        _PROPOSALS.pop(token, None)
+        await cb.answer("отменил")
+        await _drop_markup(message, "не создавал — /add когда понадобится")
+        return
+    parsed = parse_add(source)
+    if not parsed["title"]:
+        await cb.answer("в сообщении не осталось названия", show_alert=True)
+        return
+    assignee_id = None
+    if parsed["mention"]:
+        person = board.user_by_username(st().conn, str(parsed["mention"]))
+        if person is None:
+            await cb.answer(f"не знаю @{parsed['mention']}: позови его через /invite", show_alert=True)
+            return
+        assignee_id = int(person["tg_user_id"])
+    try:
+        due_at = parse_due(parsed["due_raw"] or None, st().tz)
+    except ValueError as exc:
+        await cb.answer(str(exc), show_alert=True)
+        return
+    try:
+        with tx(st().conn):
+            task = board.create_task(
+                st().conn,
+                board_id=ctx.board_id,
+                actor_id=int(ctx.who.id),
+                title=str(parsed["title"]),
+                priority=int(parsed["priority"]),
+                assignee_id=assignee_id,
+                due_at=due_at,
+                labels=tuple(parsed["labels"]),
+            )
+    except board.BoardError as exc:
+        await cb.answer(str(exc), show_alert=True)
+        return
+    _PROPOSALS.pop(token, None)
+    await send_card(bot, int(message.chat.id), int(task["id"]))
+    await push_feeds(bot, ctx.board_id)
+    title = render.esc(str(task["title"])[:100])
+    await _drop_markup(message, f"✅ создано #{task['id']}: <b>{title}</b>")
+    await cb.answer(f"создано #{task['id']}")
+
+
 @router.message(F.content_type.in_({"photo", "document", "video", "voice", "audio", "video_note"}))
 async def on_media(message: Message, bot: Bot) -> None:
     caption = message.caption or ""
     if not caption.startswith("/attach"):
+        # ответ на сообщение без своей подписи — предложение задачи из процитированного
+        quoted = message.reply_to_message
+        if quoted is not None and not caption:
+            await _propose_task(message, str(quoted.text or quoted.caption or ""))
         return
     ctx = await scope(message)
     if ctx is None:
@@ -1090,9 +1233,9 @@ async def on_media(message: Message, bot: Bot) -> None:
 
 @router.message(F.reply_to_message)
 async def on_reply(message: Message, bot: Bot) -> None:
-    """Ответ на карточку = комментарий к задаче, без всякой команды."""
+    """Ответ на карточку = комментарий к задаче; чистый ответ = предложить задачу."""
     reply = message.reply_to_message
-    if reply is None or not message.text:
+    if reply is None:
         return
     row = (
         st()
@@ -1102,19 +1245,31 @@ async def on_reply(message: Message, bot: Bot) -> None:
         )
         .fetchone()
     )
-    if row is None:
+    if row is not None:
+        if not message.text:
+            return
+        ctx = await scope(message)
+        if ctx is None:
+            return
+        task_id = int(row["task_id"])
+        try:
+            with tx(st().conn):
+                board.add_note(st().conn, task_id, int(ctx.who.id), message.text)
+        except board.BoardError as exc:
+            await message.answer(str(exc))
+            return
+        await after_change(bot, task_id)
         return
-    ctx = await scope(message)
-    if ctx is None:
+    # процитированное — не карточка
+    own = str(message.text or message.caption or "").strip()
+    if own:
+        # свой текст: если идёт меню — отдать текст меню, иначе молчим
+        if flow_get(int(message.chat.id)) is not None:
+            await on_text(message, bot)
         return
-    task_id = int(row["task_id"])
-    try:
-        with tx(st().conn):
-            board.add_note(st().conn, task_id, int(ctx.who.id), message.text)
-    except board.BoardError as exc:
-        await message.answer(str(exc))
+    if _is_from_bot(reply, bot):
         return
-    await after_change(bot, task_id)
+    await _propose_task(message, str(reply.text or reply.caption or ""))
 
 
 # --- кнопки -----------------------------------------------------------
@@ -1135,6 +1290,9 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             return
         if head == "fl":
             await _flood_button(cb, rest)
+            return
+        if head == "tp":
+            await _task_proposal(cb, bot, rest, ctx)
             return
         if head in ("fv", "fb", "fbd"):
             await _feed_button(cb, bot, head, rest)
@@ -1474,11 +1632,19 @@ async def _menu_action(cb: CallbackQuery, bot: Bot, head: str, rest: str) -> Non
 async def on_text(message: Message, bot: Bot) -> None:
     """Текст после кнопки меню уходит в ту же команду, что и ручная команда."""
     chat_id = int(message.chat.id)
+    text = (message.text or "").strip()
+    # команды, зарегистрированные после on_text, вручную тоже сюда: aiogram
+    # пропускает первое совпавшее окно, поэтому раскладываем их сами
+    if text.startswith("/"):
+        head, _, tail = text[1:].partition(" ")
+        name = head.split("@", 1)[0].lower()
+        if name in HANDLERS:
+            await run_command(message, bot, name, tail.strip())
+            return
     row = flow_get(chat_id)
     if row is None:
         await message.answer("меню: /menu", reply_markup=menu_main())
         return
-    text = (message.text or "").strip()
     if str(row["action"]) == FLOOD_FLOW:
         flow_clear(chat_id)
         await finish_flood(message, bot, text)
