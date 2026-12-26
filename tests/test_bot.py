@@ -861,3 +861,13 @@ async def test_apikey_command_and_check():
     assert board.check_api_key(conn, plain + "х") is None
     await layer.cmd_apikey(msg(bot, "/apikey"), bot, args(f"del {int(key['id'])}"))
     assert board.check_api_key(conn, plain) is None
+
+
+async def test_help_by_domain():
+    _, bot, session = fresh()
+    await layer.cmd_help(msg(bot, "/help"), args("сроки"))
+    text = sent_texts(session)[-1]
+    assert "/due 12" in text
+    assert "/add @anna" not in text
+    await layer.cmd_help(msg(bot, "/help"), args("чепуха"))
+    assert "нет такой темы" in sent_texts(session)[-1]

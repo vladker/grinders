@@ -576,8 +576,19 @@ async def cmd_start(message: Message, bot: Bot, command: CommandObject) -> None:
 
 
 @router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
-    await message.answer(render.help_text(), reply_markup=menu_main())
+async def cmd_help(message: Message, command: CommandObject) -> None:
+    topic = (command.args or "").strip().lower()
+    full = render.help_text()
+    if not topic:
+        await message.answer(full, reply_markup=menu_main())
+        return
+    blocks = render.help_blocks()
+    hits = {name: text for name, text in blocks.items() if topic in name}
+    if not hits:
+        names = " · ".join(blocks)
+        await message.answer(f"нет такой темы справки. Домены: {names}", reply_markup=menu_main())
+        return
+    await message.answer("\n\n".join(f"<b>{n}</b>\n{t}" for n, t in hits.items()), reply_markup=menu_main())
 
 
 @router.message(Command("menu"))
@@ -3421,12 +3432,28 @@ async def cmd_pic(message: Message, bot: Bot, command: CommandObject) -> None:
     if ctx is None:
         return
     ref = (command.args or "").strip()
+    heat = ref.lower().startswith("heat")
+    if heat:
+        ref = ref[4:].strip()
     try:
         board_id = ctx.board_id if not ref else int(board.pick_board(st().conn, ctx.area_id, ref)["id"])
     except (board.BoardError, ValueError) as exc:
         await message.answer(str(exc))
         return
+    if heat:
+        await send_heat_pic(bot, int(message.chat.id), board_id)
+        return
     await send_board_pic(bot, int(message.chat.id), board_id)
+
+
+async def send_heat_pic(bot: Bot, chat_id: int, board_id: int) -> None:
+    """Тепловая карта закрытых задач: 12 недель, клетка — день."""
+    PIC_DIR.mkdir(parents=True, exist_ok=True)
+    path = boardpic.draw_heatmap(st().conn, board_id, PIC_DIR / f"heat-{board_id}.png", st().tz, now())
+    info = board.board_info(st().conn, board_id)
+    await bot.send_photo(
+        chat_id, photo=FSInputFile(path), caption=f"{info['name']} — heatmap за 12 недель"
+    )
 
 
 # --- темы и шаблон задачи ------------------------------------------

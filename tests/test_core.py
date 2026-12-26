@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -510,6 +510,26 @@ def test_board_picture_theme_outline(conn, tmp_path):
     doing_x = boardpic.PAD + 2 * (boardpic.COL_W + boardpic.GAP) + boardpic.COL_W // 2
     assert image.getpixel((queue_x, top)) == boardpic.theme_color(int(topic["id"]))
     assert image.getpixel((doing_x, top)) == boardpic.INK
+
+
+def test_heatmap_picture(conn, tmp_path):
+    from tgkanban import boardpic
+
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="сделано")["id"]
+        close_task(conn, int(t), ROOT)
+    with tx(conn):
+        conn.execute("UPDATE tasks SET closed_at = ? WHERE id = ?", (NOW - 3600, int(t)))
+
+    picture = boardpic.draw_heatmap(conn, BOARD, tmp_path / "heat.png", UTC, NOW)
+    image = Image.open(picture).convert("RGB")
+    assert image.width == boardpic.PAD * 2 + boardpic.HEAT_WEEKS * (boardpic.HEAT_CELL + boardpic.HEAT_GAP)
+    today = datetime.fromtimestamp(NOW, UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = today - timedelta(days=today.weekday() + 7 * (boardpic.HEAT_WEEKS - 1))
+    week = (today - monday).days // 7
+    x = boardpic.PAD + week * (boardpic.HEAT_CELL + boardpic.HEAT_GAP)
+    y = boardpic.PAD + 44 + today.weekday() * (boardpic.HEAT_CELL + boardpic.HEAT_GAP)
+    assert image.getpixel((x + 4, y + boardpic.HEAT_CELL - 4)) == boardpic.heat_color(1.0)
 
 
 # --- v5: жизненный цикл задачи и её спутников --------------------------

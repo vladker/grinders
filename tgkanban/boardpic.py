@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -223,3 +224,70 @@ def _card(
         d.text((x + 20, y + CARD_H - 22), mark, font=small, fill=LATE if late else MUTED)
     if task["blocked_reason"]:
         d.text((x + COL_W - 30, y + CARD_H - 24), "!", font=big, fill=LATE)
+
+
+# --- тепловая карта ---------------------------------------------------------
+
+HEAT_WEEKS = 12
+HEAT_CELL = 30
+HEAT_GAP = 6
+HEAT_EMPTY = (228, 214, 184)
+HEAT_FILL = (70, 140, 80)
+
+
+def heat_color(ratio: float) -> tuple[int, int, int]:
+    """Пустая клетка — песочная, дальше зелёный густеет к максимальному дню."""
+    if ratio <= 0:
+        return HEAT_EMPTY
+    k = min(ratio, 1.0)
+    base = HEAT_EMPTY
+    target = HEAT_FILL
+    return tuple(int(base[i] + (target[i] - base[i]) * k) for i in range(3))
+
+
+def draw_heatmap(conn: sqlite3.Connection, board_id: int, path: str | Path, tz: ZoneInfo, ts: int) -> str:
+    """PNG с закрытыми задачами по дням за последние HEAT_WEEKS недель."""
+    today = datetime.fromtimestamp(ts, tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = today - timedelta(days=today.weekday() + 7 * (HEAT_WEEKS - 1))
+    counts: dict[str, int] = {}
+    rows = conn.execute(
+        "SELECT closed_at FROM tasks WHERE board_id = ? AND closed_at IS NOT NULL", (int(board_id),)
+    ).fetchall()
+    for r in rows:
+        day = datetime.fromtimestamp(int(r["closed_at"]), tz).date().isoformat()
+        counts[day] = counts.get(day, 0) + 1
+    peak = max(counts.values(), default=0)
+
+    width = PAD * 2 + HEAT_WEEKS * (HEAT_CELL + HEAT_GAP)
+    height = PAD * 2 + 44 + 7 * (HEAT_CELL + HEAT_GAP) + 26
+    img = Image.new("RGB", (width, height), BG)
+    d = ImageDraw.Draw(img)
+    big, small = _font(17), _font(13)
+    cyrillic = _has_cyrillic(big)
+    total = sum(v for day, v in counts.items() if day >= monday.date().isoformat())
+    title = f"закрыто за {HEAT_WEEKS} недель: {total}"
+    d.text((PAD, PAD), title if cyrillic else _latin(title), font=big, fill=INK)
+
+    top = PAD + 44
+    done_days = 0
+    for week in range(HEAT_WEEKS):
+        for dow in range(7):
+            day = monday + timedelta(days=week * 7 + dow)
+            if day > today:
+                continue
+            n = counts.get(day.date().isoformat(), 0)
+            x = PAD + week * (HEAT_CELL + HEAT_GAP)
+            y = top + dow * (HEAT_CELL + HEAT_GAP)
+            d.rounded_rectangle(
+                [x, y, x + HEAT_CELL, y + HEAT_CELL], radius=6, fill=heat_color(n / peak if peak else 0)
+            )
+            if n:
+                d.text((x + 9, y + 7), str(n), font=small, fill=(255, 255, 255) if n / peak > 0.5 else INK)
+                done_days += 1
+    hint = f"дней с закрытыми задачами: {done_days}"
+    hx = PAD
+    hy = top + 7 * (HEAT_CELL + HEAT_GAP) + 6
+    d.text((hx, hy), hint if cyrillic else _latin(hint), font=small, fill=MUTED)
+
+    img.save(path)
+    return str(path)

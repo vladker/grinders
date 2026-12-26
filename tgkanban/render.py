@@ -402,7 +402,19 @@ def notice_text(kind: str, payload: dict[str, Any]) -> str:
 
 def help_text() -> str:
     """Справка: команды латиницей, пояснения по-русски."""
-    blocks = [
+    lines = ["<b>Канбан-бот: очередь задач команды</b>", "нажми /menu — всё делается кнопками"]
+    lines.append("/help борд — справка только по теме (домены: борд, сроки, права…)")
+    for title, body in _HELP_BLOCKS:
+        lines.append(f"<b>{esc(title)}</b>\n<code>{esc(body)}</code>")
+    return "\n\n".join(lines)
+
+
+def help_blocks() -> dict[str, str]:
+    """Справка по доменам для /help <домен>: имя блока -> текст."""
+    return {str(title): str(body) for title, body in _HELP_BLOCKS}
+
+
+_HELP_BLOCKS: list[tuple[str, str]] = [
         ("борд", "/show очередь · /pin очередь · /pin off · /next · /mine · /id 12"),
         ("создать", "/add @anna починить экспорт #bug приоритет высокий срок 12.12"),
         (
@@ -512,14 +524,13 @@ def help_text() -> str:
             "/share 12 @anna — карточка уйдёт человеку в личку",
         ),
         (
+            "картинки",
+            "/pic — картинка борда в чат · /pic heat [Доска] — heatmap закрытых задач за 12 недель",
+        ),
+        (
             "доски",
             "/board list · /board create Общая · /board use Общая — этот чат ведёт другую доску · "
             "/board rename старое новое · /board archive Общая · /board unarchive Общая · "
             "/board delete Общая (спросит)",
         ),
     ]
-
-    lines = ["<b>Канбан-бот: очередь задач команды</b>", "нажми /menu — всё делается кнопками"]
-    for title, body in blocks:
-        lines.append(f"<b>{esc(title)}</b>\n<code>{esc(body)}</code>")
-    return "\n\n".join(lines)
