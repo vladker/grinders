@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import pytest
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.filters import CommandObject
@@ -583,3 +584,66 @@ async def test_labels_dictionary_via_commands():
     assert "критичное" in [
         r["name"] for r in conn.execute("SELECT name FROM labels").fetchall()
     ]
+
+
+# --- фаза 1: архив задач, сохранённые фильтры, выбор отмены ------------
+
+
+async def test_archive_command_hides_and_returns():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("спрятать"))
+    await layer.cmd_archive(msg(bot, "/archive"), bot, args("1"))
+    assert board.get_task(conn, 1)["archived_at"] is not None
+    assert any("в архиве" in t for t in sent_texts(session))
+    assert any("🗄" in t for t in edited_texts(session))
+    await layer.cmd_show(msg(bot, "/show"), args(""))
+    assert "спрятать" not in sent_texts(session)[-1]
+    await layer.cmd_archive(msg(bot, "/archive"), bot, args(""))
+    assert "спрятать" in sent_texts(session)[-1]
+    await layer.cmd_archive(msg(bot, "/archive"), bot, args("off 1"))
+    assert board.get_task(conn, 1)["archived_at"] is None
+
+
+async def test_archive_buttons_on_card():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("кнопочная"))
+    await layer.on_callback(callback(bot, "ar:1"), bot)
+    assert board.get_task(conn, 1)["archived_at"] is not None
+    await layer.on_callback(callback(bot, "au:1"), bot)
+    assert board.get_task(conn, 1)["archived_at"] is None
+
+
+async def test_view_create_run_share_delete():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("иванова задача @ivan"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("моя задача"))
+    await layer.cmd_view(msg(bot, "/view"), args("create ивановские для @ivan"))
+    made = conn.execute("SELECT id FROM task_views").fetchone()
+    assert made is not None
+    view_id = int(made[0])
+    await layer.cmd_view(msg(bot, "/view"), args(f"run {view_id}"))
+    shown = sent_texts(session)[-1]
+    assert "#1" in shown
+    assert "#2" not in shown
+    await layer.cmd_views(msg(bot, "/views"))
+    assert "ивановские" in sent_texts(session)[-1]
+    conn.execute("INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (1, 2, 'member', 0)")
+    await layer.cmd_view(msg(bot, "/view"), args(f"share {view_id} @ivan"))
+    assert conn.execute("SELECT COUNT(*) FROM view_shares").fetchone()[0] == 1
+    await layer.cmd_view(msg(bot, "/view"), args(f"del {view_id}"))
+    assert int(conn.execute("SELECT COUNT(*) FROM task_views").fetchone()[0]) == 0
+
+
+async def test_undo_list_button_chooses_step():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("первая"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("вторая"))
+    await layer.cmd_undo(msg(bot, "/undo"), bot, args("list"))
+    shown = sent_texts(session)[-1]
+    assert "#2" in shown
+    assert "#1" in shown
+    step = conn.execute("SELECT id FROM undo ORDER BY id DESC LIMIT 1").fetchone()[0]
+    await layer.on_callback(callback(bot, f"ud:{int(step)}"), bot)
+    with pytest.raises(board.NotFound):
+        board.get_task(conn, 2)
+    assert board.get_task(conn, 1)["title"] == "первая"

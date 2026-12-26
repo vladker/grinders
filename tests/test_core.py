@@ -20,6 +20,8 @@ from tgkanban.board import (
     add_participant,
     archive_area,
     archive_board,
+    archive_task,
+    archived_tasks,
     area_counts,
     assign,
     block_task,
@@ -97,6 +99,9 @@ from tgkanban.board import (
     transfer_owner,
     unarchive_area,
     unarchive_board,
+    unarchive_task,
+    undo_entry,
+    undo_history,
     undo_last,
     unlink,
 )
@@ -728,3 +733,57 @@ def test_saved_view_share_and_run(conn):
     with tx(conn):
         delete_view(conn, int(made["id"]), ROOT)
     assert list_views(conn, area, ROOT) == []
+
+
+# --- фаза 1: архив задач и выбор отмены ---------------------------------
+
+
+def test_task_archive_hides_it_everywhere(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="утомила", assignee_id=ROOT)["id"]
+        queue_col = int(get_task(conn, t)["column_id"])
+        archive_task(conn, t, ROOT)
+    assert get_task(conn, t)["archived_at"] is not None
+    assert column_tasks(conn, queue_col) == []
+    assert board_tasks(conn, BOARD) == []
+    assert mine(conn, ROOT) == []
+    assert search(conn, BOARD, "утомила") == []
+    assert next_task(conn, BOARD, ANNA) is None
+    assert due_reminders(conn, NOW) == []
+    assert [int(x["id"]) for x in archived_tasks(conn, BOARD)] == [t]
+    with pytest.raises(BadInput), tx(conn):
+        archive_task(conn, t, ROOT)
+    with tx(conn):
+        unarchive_task(conn, t, ROOT)
+    assert [int(x["id"]) for x in board_tasks(conn, BOARD)] == [t]
+
+
+def test_undo_history_and_specific_entry(conn):
+    with tx(conn):
+        first = create_task(conn, board_id=BOARD, actor_id=ROOT, title="раз")["id"]
+        second = create_task(conn, board_id=BOARD, actor_id=ROOT, title="два")["id"]
+    steps = undo_history(conn, ROOT)
+    assert [s["task_id"] for s in steps] == [second, first]
+    assert {s["title"] for s in steps} == {"раз", "два"}
+    with tx(conn):
+        note = undo_entry(conn, ROOT, steps[1]["id"])  # откат самого старого create
+    assert "удалена" in note
+    with pytest.raises(NotFound):
+        get_task(conn, first)
+    assert get_task(conn, second)["title"] == "два"
+    with pytest.raises(BadInput):
+        undo_entry(conn, ROOT, steps[1]["id"])  # шаг уже отменён
+    with pytest.raises(NotFound):
+        undo_entry(conn, ANNA, steps[0]["id"])  # чужой шаг не отменяют
+
+
+def test_view_archived_filter(conn):
+    area = area_id_of(conn)
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="архивная", assignee_id=ROOT)["id"]
+        plain = create_view(conn, area, ROOT, "мои", {"assignee_id": ROOT})
+        archive_task(conn, t, ROOT)
+    assert run_view(conn, int(plain["id"]), ROOT) == []
+    with tx(conn):
+        deep = create_view(conn, area, ROOT, "глубокий", {"assignee_id": ROOT, "archived": True})
+    assert [int(x["id"]) for x in run_view(conn, int(deep["id"]), ROOT)] == [t]

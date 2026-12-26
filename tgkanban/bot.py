@@ -58,6 +58,9 @@ MY_COMMANDS = [
     BotCommand(command="theme", description="тема задачи: /theme 12 Название"),
     BotCommand(command="themes", description="темы области: список с прогрессом"),
     BotCommand(command="labels", description="ярлыки области: словарь и цвета"),
+    BotCommand(command="archive", description="архив задач: /archive, /archive 12"),
+    BotCommand(command="views", description="сохранённые фильтры: список"),
+    BotCommand(command="view", description="фильтр: создать, запустить, share"),
     BotCommand(command="people", description="кто в области и с какой ролью"),
     BotCommand(command="board", description="доски области: создать, перевести чат"),
     BotCommand(command="share", description="задача в личку: /share 12 @anna"),
@@ -176,6 +179,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="⬆", callback_data=f"ro:{t['id']}:-1"),
             InlineKeyboardButton(text="⬇", callback_data=f"ro:{t['id']}:1"),
             InlineKeyboardButton(text="🏷 ярлык", callback_data=f"lb:{t['id']}"),
+            InlineKeyboardButton(text="🗄 архив", callback_data=f"ar:{t['id']}"),
             InlineKeyboardButton(text="🗑", callback_data=f"rm:{t['id']}"),
         ]
     )
@@ -419,6 +423,32 @@ def card_rows_of(task_id: int) -> list[tuple[int, int]]:
         (int(r["chat_id"]), int(r["message_id"]))
         for r in st().conn.execute("SELECT chat_id, message_id FROM cards WHERE task_id = ?", (task_id,))
     ]
+
+
+async def _archived_cards(
+    bot: Bot, card_rows: list[tuple[int, int]], task: dict[str, Any], archived: bool
+) -> None:
+    """Карточка уехавшей в архив задачи гаснет до кнопки «вернуть»; возврат оживляет её."""
+    task_id = int(task["id"])
+    for chat_id, message_id in card_rows:
+        with contextlib.suppress(TelegramBadRequest):
+            if archived:
+                await bot.edit_message_text(
+                    f"🗄 #{task_id} {task['title']}\nв архиве: /archive off {task_id}",
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    reply_markup=_kb(
+                        [[InlineKeyboardButton(text="↩ вернуть", callback_data=f"au:{task_id}")]]
+                    ),
+                )
+            else:
+                fresh = board.get_task(st().conn, task_id)
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=card_view(fresh),
+                    reply_markup=keyboard(fresh),
+                )
 
 
 # --- общий вход в команду --------------------------------------------
@@ -1006,9 +1036,23 @@ async def cmd_limit(message: Message, command: CommandObject) -> None:
 
 
 @router.message(Command("undo"))
-async def cmd_undo(message: Message, bot: Bot) -> None:
+async def cmd_undo(message: Message, bot: Bot, command: CommandObject) -> None:
     ctx = await scope(message)
     if ctx is None:
+        return
+    if (command.args or "").strip().lower() in ("list", "список"):
+        steps = board.undo_history(st().conn, int(ctx.who.id))
+        if not steps:
+            await message.answer("нечего отменять")
+            return
+        lines = [
+            f"{s['id']} · {s['kind']} · #{s['task_id']} {s['title'][:40]}" for s in steps[:10]
+        ]
+        rows = [[InlineKeyboardButton(text=f"↩ {s['id']}", callback_data=f"ud:{s['id']}")] for s in steps[:8]]
+        await message.answer(
+            "что можно отменить (жми или /undo без выбора):\n" + "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
         return
     try:
         with tx(st().conn):
@@ -1018,6 +1062,172 @@ async def cmd_undo(message: Message, bot: Bot) -> None:
         return
     await message.answer(note)
     await push_feeds(bot, ctx.board_id)
+
+
+@router.message(Command("archive"))
+async def cmd_archive(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Архив доски: список, прятание задачи и возврат."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split()
+    who = int(ctx.who.id)
+    conn = st().conn
+    if not parts:
+        rows = board.archived_tasks(conn, ctx.board_id)
+        if not rows:
+            await message.answer("архив пуст")
+            return
+        lines = [f"🗄 #{t['id']} {t['title'][:50]}" for t in rows[:20]]
+        kb_rows = [
+            [InlineKeyboardButton(text=f"↩ #{t['id']}", callback_data=f"au:{int(t['id'])}")] for t in rows[:8]
+        ]
+        await message.answer(
+            "архив доски:\n" + "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows)
+        )
+        return
+    try:
+        card_rows: list[tuple[int, int]] = []
+        with tx(conn):
+            if parts[0].lower() in ("off", "верни", "вернуть"):
+                if len(parts) < 2:
+                    raise board.BadInput("вернуть из архива: /archive off 12")
+                task = board.unarchive_task(conn, int(parts[1]), who)
+                card_rows = card_rows_of(int(task["id"]))
+                note = f"вернул из архива: #{task['id']} {task['title']}"
+            else:
+                task = board.archive_task(conn, int(parts[0]), who)
+                card_rows = card_rows_of(int(task["id"]))
+                note = f"🗄 в архиве: #{task['id']} {task['title']}"
+        await _archived_cards(bot, card_rows, task, task["archived_at"] is not None)
+    except (board.BoardError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(note)
+    await push_feeds(bot, ctx.board_id)
+
+
+@router.message(Command("views"))
+async def cmd_views(message: Message) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    rows = board.list_views(st().conn, ctx.area_id, int(ctx.who.id))
+    if not rows:
+        await message.answer(
+            "сохранённых фильтров нет: /view create имя [колонка очередь ярлык #важное "
+            "приоритет высокий для @anna все архив текст]"
+        )
+        return
+    lines = [f"{v['id']} · {v['name']} · {_view_line(v)}" for v in rows]
+    await message.answer("фильтры:\n" + "\n".join(lines))
+
+
+def _view_line(view_row: dict[str, Any]) -> str:
+    """Описание фильтров одной строкой."""
+    filters = json.loads(str(view_row["filters"] or "{}"))
+    bits = []
+    if filters.get("column"):
+        bits.append(f"колонка {filters['column']}")
+    if filters.get("label"):
+        bits.append(f"ярлык #{filters['label']}")
+    if filters.get("priority") is not None:
+        bits.append(f"приоритет {board.PRIO_LABEL[int(filters['priority'])]}")
+    if filters.get("assignee_id") is not None:
+        bits.append(f"для {board.display_name(st().conn, int(filters['assignee_id']))}")
+    if filters.get("q"):
+        bits.append(f"текст «{filters['q']}»")
+    if not filters.get("only_open", True):
+        bits.append("все")
+    if filters.get("archived"):
+        bits.append("архив")
+    return ", ".join(bits) or "без условий"
+
+
+def _view_filters_from_text(text: str, who: int) -> dict[str, Any]:
+    """Фильтры из человеческой строки: колонка/ярлык/приоритет/для/все/архив + остаток как текст."""
+    filters: dict[str, Any] = {}
+    free: list[str] = []
+    words = text.split()
+    i = 0
+    while i < len(words):
+        word = words[i].lower()
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        if word in ("колонка", "колонке") and nxt:
+            filters["column"] = nxt.lower()
+            i += 2
+        elif word in ("ярлык", "ярлыку", "метка", "метку") and nxt:
+            filters["label"] = nxt.lstrip("#").lower()
+            i += 2
+        elif word == "приоритет" and nxt.lower() in board.PRIO_ALIASES:
+            filters["priority"] = board.PRIO_ALIASES[nxt.lower()]
+            i += 2
+        elif word in ("для", "исполнитель") and nxt:
+            handle = nxt.lstrip("@").lower()
+            if handle in ("мне", "меня", "себе"):
+                filters["assignee_id"] = who
+            else:
+                person = board.user_by_username(st().conn, handle)
+                if person is None:
+                    raise board.BadInput(f"не знаю человека @{handle}")
+                filters["assignee_id"] = int(person["tg_user_id"])
+            i += 2
+        elif word in ("все", "закрытые"):
+            filters["only_open"] = False
+            i += 1
+        elif word in ("архив", "архивные"):
+            filters["archived"] = True
+            i += 1
+        else:
+            free.append(words[i])
+            i += 1
+    if free:
+        filters["q"] = " ".join(free)
+    return filters
+
+
+@router.message(Command("view"))
+async def cmd_view(message: Message, command: CommandObject) -> None:
+    """Сохранённый фильтр: создать, запустить, поделиться, удалить."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split()
+    who = int(ctx.who.id)
+    conn = st().conn
+    action = parts[0].lower() if parts else "run"
+    try:
+        if action in ("create", "создать"):
+            if len(parts) < 2:
+                raise board.BadInput("название фильтра: /view create имя [условия]")
+            filters = _view_filters_from_text(" ".join(parts[2:]), who)
+            made = board.create_view(conn, ctx.area_id, who, parts[1], filters)
+            await message.answer(
+                f"фильтр {made['id']}: {made['name']} · {_view_line(made)} — /view run {made['id']}"
+            )
+            return
+        if action in ("share", "поделиться") and len(parts) > 2:
+            person = board.user_by_username(conn, parts[2].lstrip("@"))
+            if person is None:
+                raise board.BadInput(f"не знаю человека @{parts[2].lstrip('@')}")
+            role = "edit" if len(parts) > 3 and parts[3].lower() in ("правка", "edit") else "view"
+            board.share_view(conn, int(parts[1]), who, int(person["tg_user_id"]), role)
+            await message.answer(f"фильтр {parts[1]} открыт для @{person['username']}")
+            return
+        if action in ("del", "delete", "удалить") and len(parts) > 1:
+            gone = board.delete_view(conn, int(parts[1]), who)
+            await message.answer(f"фильтр удалён: {gone['name']}")
+            return
+        view_id = int(parts[1]) if action in ("run", "запуск") and len(parts) > 1 else int(action)
+        tasks = board.run_view(conn, view_id, who)
+    except (board.BoardError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    if not tasks:
+        await message.answer("фильтр не дал задач")
+        return
+    lines = [f"#{t['id']} [{t['column_name']}] {str(t['title'])[:50]}" for t in tasks]
+    await message.answer("\n".join(lines))
 
 
 @router.message(Command("export"))
@@ -1610,6 +1820,24 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             return
         if head in ("ok", "no"):
             await _resolve_invite(cb, bot, int(rest), head == "ok")
+            return
+        if head == "ud":
+            with tx(st().conn):
+                note = board.undo_entry(st().conn, who, int(rest))
+            await cb.answer(note[:60])
+            await push_feeds(bot, ctx.board_id)
+            return
+        if head in ("ar", "au"):
+            task_id, _ = _split_tail(rest)
+            card_rows = card_rows_of(task_id)
+            with tx(st().conn):
+                if head == "ar":
+                    task = board.archive_task(st().conn, task_id, who)
+                else:
+                    task = board.unarchive_task(st().conn, task_id, who)
+            await _archived_cards(bot, card_rows, task, head == "ar")
+            await push_feeds(bot, ctx.board_id)
+            await cb.answer("задача в архиве" if head == "ar" else "вернул из архива")
             return
         task_id, tail = _split_tail(rest)
         if head == "mv":
@@ -2937,6 +3165,9 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "labels": cmd_labels,
     "limit": cmd_limit,
     "undo": cmd_undo,
+    "archive": cmd_archive,
+    "view": cmd_view,
+    "views": cmd_views,
     "export": cmd_export,
     "digest": cmd_digest,
     "usage": cmd_usage,

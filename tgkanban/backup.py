@@ -105,7 +105,7 @@ def board_structure(conn: sqlite3.Connection, board_id: int) -> dict[str, Any]:
     info = board.board_info(conn, board_id)
     columns = []
     for column in board.columns_of(conn, board_id):
-        tasks = board.column_tasks(conn, int(column["id"]), only_open=False)
+        tasks = board.column_tasks(conn, int(column["id"]), only_open=False, include_archived=True)
         for task in tasks:
             task["labels"] = board.labels_of(conn, int(task["id"]))
             task["assignee"] = board.display_name(conn, task["assignee_id"])

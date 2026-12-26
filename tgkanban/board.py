@@ -1050,7 +1050,9 @@ def board_info(conn: sqlite3.Connection, board_id: int) -> dict[str, Any]:
     out["chat_id"] = int(chat["chat_id"]) if chat else None
     out["open_tasks"] = int(
         conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE board_id = ? AND closed_at IS NULL", (board_id,)
+            "SELECT COUNT(*) FROM tasks WHERE board_id = ? AND closed_at IS NULL "
+            "AND archived_at IS NULL",
+            (board_id,),
         ).fetchone()[0]
     )
     return out
@@ -1240,7 +1242,9 @@ def set_wip(
 def active_count(conn: sqlite3.Connection, column_id: int) -> int:
     return int(
         conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE column_id = ? AND closed_at IS NULL", (column_id,)
+            "SELECT COUNT(*) FROM tasks WHERE column_id = ? AND closed_at IS NULL "
+            "AND archived_at IS NULL",
+            (column_id,),
         ).fetchone()[0]
     )
 
@@ -1429,8 +1433,8 @@ def create_task(
     for name in labels:
         add_label(conn, task_id, name, actor_id)
     conn.execute(
-        "INSERT INTO undo (user_id, task_id, kind, before, created_at) VALUES (?, ?, 'create', '', ?)",
-        (actor_id, task_id, now()),
+        "INSERT INTO undo (user_id, task_id, kind, before, created_at) VALUES (?, ?, 'create', ?, ?)",
+        (actor_id, task_id, _snapshot(conn, get_task(conn, task_id)), now()),
     )
     _event(conn, task_id, actor_id, "create", title)
     return get_task(conn, task_id)
@@ -1757,6 +1761,58 @@ def delete_task(conn: sqlite3.Connection, task_id: int, actor_id: int) -> str:
     return t["title"]
 
 
+def archive_task(conn: sqlite3.Connection, task_id: int, actor_id: int) -> dict[str, Any]:
+    """Задача уходит в архив: живёт в базе, но не светится ни в каких лентах."""
+    t = _guard_edit(conn, task_id, actor_id)
+    if t["archived_at"] is not None:
+        raise BadInput("задача уже в архиве")
+    conn.execute("UPDATE tasks SET archived_at = ? WHERE id = ?", (now(), int(task_id)))
+    _event(conn, int(task_id), actor_id, "archive", None)
+    return get_task(conn, task_id)
+
+
+def unarchive_task(conn: sqlite3.Connection, task_id: int, actor_id: int) -> dict[str, Any]:
+    """Возврат из архива: задача снова в своей колонке."""
+    t = _guard_edit(conn, task_id, actor_id)
+    if t["archived_at"] is None:
+        raise BadInput("задача и так не в архиве")
+    conn.execute("UPDATE tasks SET archived_at = NULL WHERE id = ?", (int(task_id),))
+    _event(conn, int(task_id), actor_id, "unarchive", None)
+    return get_task(conn, task_id)
+
+
+def archived_tasks(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]:
+    """Архив доски: свежие сверху."""
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE board_id = ? AND archived_at IS NOT NULL ORDER BY archived_at DESC",
+        (int(board_id),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def undo_history(
+    conn: sqlite3.Connection, user_id: int, limit: int = 10
+) -> list[dict[str, Any]]:
+    """Отменяемые шаги пользователя — список для `/undo list`."""
+    rows = conn.execute(
+        "SELECT * FROM undo WHERE user_id = ? AND undone = 0 ORDER BY id DESC LIMIT ?",
+        (int(user_id), int(limit)),
+    ).fetchall()
+    out = []
+    for r in rows:
+        snap = _read_snapshot(r["before"])
+        out.append(
+            {
+                "id": int(r["id"]),
+                "task_id": int(r["task_id"]),
+                "kind": str(r["kind"]),
+                "title": str(snap["task"].get("title") or f"задача {r['task_id']}"),
+                "created_at": int(r["created_at"]),
+            }
+        )
+    return out
+
+
 def undo_last(conn: sqlite3.Connection, user_id: int) -> str:
     """Отменяет последнее изменение пользователя: поля задачи и её спутники."""
     row = conn.execute(
@@ -1764,6 +1820,21 @@ def undo_last(conn: sqlite3.Connection, user_id: int) -> str:
     ).fetchone()
     if row is None:
         raise NotFound("нечего отменять")
+    return _undo_row(conn, user_id, dict(row))
+
+
+def undo_entry(conn: sqlite3.Connection, user_id: int, undo_id: int) -> str:
+    """Отменяет конкретный шаг из истории: только свой и только живой."""
+    row = conn.execute("SELECT * FROM undo WHERE id = ?", (int(undo_id),)).fetchone()
+    if row is None or int(row["user_id"]) != int(user_id):
+        raise NotFound("такого шага нет")
+    if int(row["undone"]):
+        raise BadInput("этот шаг уже отменён")
+    return _undo_row(conn, user_id, dict(row))
+
+
+def _undo_row(conn: sqlite3.Connection, user_id: int, row: dict[str, Any]) -> str:
+    """Тело отмены: снимок строки undo в дело."""
     snap = _read_snapshot(row["before"])
     before = snap["task"]
     t = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["task_id"],)).fetchone()
@@ -2115,7 +2186,8 @@ def theme(conn: sqlite3.Connection, theme_id: int) -> dict[str, Any]:
 
 def theme_counts(conn: sqlite3.Connection, theme_id: int) -> tuple[int, int]:
     row = conn.execute(
-        "SELECT SUM(closed_at IS NULL), SUM(closed_at IS NOT NULL) FROM tasks WHERE theme_id = ?",
+        "SELECT SUM(closed_at IS NULL AND archived_at IS NULL), SUM(closed_at IS NOT NULL) "
+        "FROM tasks WHERE theme_id = ?",
         (theme_id,),
     ).fetchone()
     return int(row[0] or 0), int(row[1] or 0)
@@ -2212,7 +2284,8 @@ def themes_finished(conn: sqlite3.Connection, cooldown: int = 7 * 86400) -> list
         "SELECT * FROM themes WHERE status = 'open' "
         "AND (asked_at IS NULL OR asked_at <= ?) "
         "AND EXISTS (SELECT 1 FROM tasks WHERE theme_id = themes.id) "
-        "AND NOT EXISTS (SELECT 1 FROM tasks WHERE theme_id = themes.id AND closed_at IS NULL) "
+        "AND NOT EXISTS (SELECT 1 FROM tasks WHERE theme_id = themes.id AND closed_at IS NULL "
+        "AND archived_at IS NULL) "
         "ORDER BY id",
         (now() - cooldown,),
     ).fetchall()
@@ -2422,29 +2495,47 @@ def create_from_template(
 # --- выборки: очередь, поиск, просрочка, дайджест ---------------------
 
 
-def column_tasks(conn: sqlite3.Connection, column_id: int, *, only_open: bool = True) -> list[dict[str, Any]]:
+def column_tasks(
+    conn: sqlite3.Connection,
+    column_id: int,
+    *,
+    only_open: bool = True,
+    include_archived: bool = False,
+) -> list[dict[str, Any]]:
+    alive = " AND archived_at IS NULL" if not include_archived else ""
     if only_open:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE column_id = ? AND closed_at IS NULL ORDER BY position, id",
+            "SELECT * FROM tasks WHERE column_id = ? AND closed_at IS NULL"
+            + alive
+            + " ORDER BY position, id",
             (column_id,),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE column_id = ? ORDER BY position, id",
+            "SELECT * FROM tasks WHERE column_id = ?" + alive + " ORDER BY position, id",
             (column_id,),
         ).fetchall()
     return [dict(r) for r in rows]
 
 
-def board_tasks(conn: sqlite3.Connection, board_id: int, *, only_open: bool = True) -> list[dict[str, Any]]:
+def board_tasks(
+    conn: sqlite3.Connection,
+    board_id: int,
+    *,
+    only_open: bool = True,
+    include_archived: bool = False,
+) -> list[dict[str, Any]]:
+    alive = " AND archived_at IS NULL" if not include_archived else ""
     if only_open:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE board_id = ? AND closed_at IS NULL ORDER BY id",
+            "SELECT * FROM tasks WHERE board_id = ? AND closed_at IS NULL"
+            + alive
+            + " ORDER BY id",
             (board_id,),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE board_id = ? ORDER BY id",
+            "SELECT * FROM tasks WHERE board_id = ?" + alive + " ORDER BY id",
             (board_id,),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -2453,7 +2544,8 @@ def board_tasks(conn: sqlite3.Connection, board_id: int, *, only_open: bool = Tr
 def next_task(conn: sqlite3.Connection, board_id: int, user_id: int) -> dict[str, Any] | None:
     row = conn.execute(
         "SELECT t.* FROM tasks t JOIN columns c ON c.id = t.column_id "
-        "WHERE t.board_id = ? AND t.closed_at IS NULL AND c.kind IN ('backlog','queue') "
+        "WHERE t.board_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
+        "AND c.kind IN ('backlog','queue') "
         "AND (t.assignee_id IS NULL OR t.assignee_id = ?) "
         "ORDER BY (t.assignee_id IS NOT NULL) DESC, t.priority DESC, "
         "(t.due_at IS NULL), t.due_at, t.position LIMIT 1",
@@ -2466,7 +2558,7 @@ def mine(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT t.*, c.name AS column_name, c.kind AS column_kind "
         "FROM tasks t JOIN columns c ON c.id = t.column_id "
-        "WHERE t.assignee_id = ? AND t.closed_at IS NULL "
+        "WHERE t.assignee_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
         "ORDER BY t.priority DESC, (t.due_at IS NULL), t.due_at",
         (user_id,),
     ).fetchall()
@@ -2479,7 +2571,8 @@ def search(conn: sqlite3.Connection, board_id: int, text: str) -> list[dict[str,
         "SELECT DISTINCT t.*, c.name AS column_name FROM tasks t JOIN columns c ON c.id = t.column_id "
         "LEFT JOIN comments m ON m.task_id = t.id LEFT JOIN labels l ON l.id IN "
         "(SELECT label_id FROM task_labels WHERE task_id = t.id) "
-        "WHERE t.board_id = ? AND (lower(t.title) LIKE ? OR lower(COALESCE(t.notes,'')) LIKE ? "
+        "WHERE t.board_id = ? AND t.archived_at IS NULL "
+        "AND (lower(t.title) LIKE ? OR lower(COALESCE(t.notes,'')) LIKE ? "
         "OR lower(m.body) LIKE ? OR lower(l.name) LIKE ?) ORDER BY t.id DESC LIMIT 30",
         (board_id, like, like, like, like),
     ).fetchall()
@@ -2492,7 +2585,7 @@ def stale_tasks(
     ts = ts or now()
     rows = conn.execute(
         "SELECT t.*, c.name AS column_name, c.wip_limit FROM tasks t JOIN columns c ON c.id = t.column_id "
-        "WHERE t.board_id = ? AND t.closed_at IS NULL AND c.kind != 'done'",
+        "WHERE t.board_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL AND c.kind != 'done'",
         (board_id,),
     ).fetchall()
     out = []
@@ -2507,7 +2600,7 @@ def stale_tasks(
 
 def export_rows(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]:
     out = []
-    for t in board_tasks(conn, board_id, only_open=False):
+    for t in board_tasks(conn, board_id, only_open=False, include_archived=True):
         d = dict(t)
         d["column"] = column(conn, int(t["column_id"]))["name"]
         d["assignee"] = display_name(conn, t["assignee_id"])
@@ -2570,7 +2663,7 @@ def digest(conn: sqlite3.Connection, board_id: int, ts: int | None = None) -> di
 
 # --- сохранённые фильтры (view) ---------------------------------------
 
-VIEW_FILTER_KEYS = ("board_id", "column", "assignee_id", "label", "priority", "q", "only_open")
+VIEW_FILTER_KEYS = ("board_id", "column", "assignee_id", "label", "priority", "q", "only_open", "archived")
 VIEW_SORTS = ("position", "priority", "due", "updated", "id")
 VIEW_SHARE_ROLES = ("view", "edit")
 
@@ -2610,7 +2703,8 @@ def view(conn: sqlite3.Connection, view_id: int, actor_id: int) -> dict[str, Any
         raise NotFound("фильтр не найден")
     view_row = dict(row)
     if int(row["owner_id"]) == int(actor_id):
-        return dict(row)
+        view_row["share_role"] = "owner"
+        return view_row
     share = conn.execute(
         "SELECT role FROM view_shares WHERE view_id = ? AND user_id = ?",
         (int(view_id), int(actor_id)),
@@ -2782,6 +2876,10 @@ def run_view(
         params.extend([like, like])
     if filters.get("only_open", True):
         sql += " AND t.closed_at IS NULL"
+    if filters.get("archived"):
+        sql += " AND t.archived_at IS NOT NULL"
+    else:
+        sql += " AND t.archived_at IS NULL"
     order = {
         "position": "t.position, t.id",
         "priority": "t.priority DESC, t.position",
@@ -2828,7 +2926,8 @@ def due_reminders(
 ) -> list[tuple[dict[str, Any], str]]:
     rows = conn.execute(
         "SELECT t.*, c.name AS column_name FROM tasks t JOIN columns c ON c.id = t.column_id "
-        "WHERE t.closed_at IS NULL AND t.due_at IS NOT NULL AND t.due_at <= ? ORDER BY t.due_at",
+        "WHERE t.closed_at IS NULL AND t.archived_at IS NULL AND t.due_at IS NOT NULL AND t.due_at <= ? "
+        "ORDER BY t.due_at",
         (ts + horizon,),
     ).fetchall()
     out: list[tuple[dict[str, Any], str]] = []

@@ -288,6 +288,17 @@ def help_text() -> str:
         ),
         ("связи", "/depends 12 8 · /depends 12 -8 — снять зависимость · /stale 5 · /find отчёт"),
         (
+            "архив",
+            "/archive — список архива доски · /archive 12 — спрятать задачу · "
+            "/archive off 12 — вернуть · кнопка «🗄 архив» на карточке",
+        ),
+        (
+            "фильтры",
+            "/views — список · /view create имя [колонка очередь · ярлык #важное · "
+            "приоритет высокий · для @anna · все · архив · текст] · /view run 3 · "
+            "/view share 3 @anna · /view del 3",
+        ),
+        (
             "области",
             "/area create Название · /area rename Новое имя · /area archive · /area unarchive · "
             "/area delete (спросит) · /area transfer @anna",
@@ -302,7 +313,10 @@ def help_text() -> str:
             "/people · /people leave · /people remove @bob · /role set @bob руководитель · "
             "/role transfer @anna · /limit doing 3",
         ),
-        ("страховка", "/undo · /export · /digest · /usage — журнал области"),
+        (
+            "страховка",
+            "/undo · /undo list — выбрать, что отменять · /export · /digest · /usage — журнал области",
+        ),
         ("меню", "/menu — все действия кнопками: ничего печатать не нужно, бот сам спросит, что он хочет"),
         (
             "ссылки",
