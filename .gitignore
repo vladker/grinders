@@ -8,6 +8,7 @@ __pycache__/
 .tmp/
 *.tmp
 data/
+backups/
 .coverage
 .pytest_cache/
 .ruff_cache/
