@@ -57,7 +57,8 @@ def enqueue(
     """Ставит уведомление в очередь; подписка проверяется при постановке."""
     if task_id is not None:
         task = board.get_task(conn, int(task_id))
-        if not wants_notice(conn, user_id, task, str(payload.get("role", "") or None) or None):
+        role = payload.get("role") or None
+        if not wants_notice(conn, user_id, task, str(role) if role is not None else None):
             return None
     cur = conn.execute(
         "INSERT INTO notifications (user_id, task_id, kind, payload, status, created_at) "
@@ -229,8 +230,8 @@ def calendar_of(conn: sqlite3.Connection, board_id: int, ts: int | None = None) 
     soon: list[dict[str, Any]] = []
     done: list[dict[str, Any]] = []
     rows = conn.execute(
-        "SELECT t.*, tt.name AS type_name FROM tasks t "
-        "JOIN task_types tt ON tt.id = t.type_id WHERE t.board_id = ? AND t.due_at IS NOT NULL",
+        "SELECT t.*, COALESCE(tt.name, 'задача') AS type_name FROM tasks t "
+        "LEFT JOIN task_types tt ON tt.id = t.type_id WHERE t.board_id = ? AND t.due_at IS NOT NULL",
         (board_id,),
     ).fetchall()
     for r in rows:

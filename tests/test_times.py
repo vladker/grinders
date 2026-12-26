@@ -46,6 +46,19 @@ def test_clearing_due(spec: str | None) -> None:
     assert parse_due(spec, TZ, base=BASE) is None
 
 
+@pytest.mark.parametrize(
+    ("spec", "want"),
+    [
+        ("3 рабочих дня", "2026-12-14 18:00"),  # ср -> чт, пт, пн
+        ("через 10 рабочих дней", "2026-12-23 18:00"),  # две полные недели без выходных
+    ],
+)
+def test_working_days_skip_weekends(spec: str, want: str) -> None:
+    ts = parse_due(spec, TZ, base=BASE)
+    assert ts is not None
+    assert _date(ts) == want
+
+
 def test_bad_input_raises_human_error() -> None:
     with pytest.raises(ValueError, match="не понял срок"):
         parse_due("через неделю", TZ, base=BASE)

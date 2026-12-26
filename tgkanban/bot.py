@@ -59,6 +59,10 @@ MY_COMMANDS = [
     BotCommand(command="themes", description="темы области: список с прогрессом"),
     BotCommand(command="labels", description="ярлыки области: словарь и цвета"),
     BotCommand(command="repeat", description="повтор задачи: /repeat 12 каждый пн"),
+    BotCommand(command="focus", description="где борд сейчас: лимиты и застои"),
+    BotCommand(command="load", description="загрузка людей борда"),
+    BotCommand(command="calendar", description="сроки и вехи тем: что горит"),
+    BotCommand(command="notify", description="личные уведомления и стендап"),
     BotCommand(command="archive", description="архив задач: /archive, /archive 12"),
     BotCommand(command="views", description="сохранённые фильтры: список"),
     BotCommand(command="view", description="фильтр: создать, запустить, share"),
@@ -487,6 +491,20 @@ def _freed(result: Any) -> list[dict[str, Any]]:
     return list(result[1]) if isinstance(result, tuple) else []
 
 
+def _mention_notices(who: int, task_id: int, text: str) -> None:
+    """@упоминания в заметке уходят человеку в личку (если он не отказался)."""
+    task = board.get_task(st().conn, task_id)
+    actor = board.display_name(st().conn, who)
+    for handle in sorted(set(re.findall(r"@([a-z0-9_]{3,32})", text.lower()))):
+        person = board.user_by_username(st().conn, handle)
+        if person is None or int(person["tg_user_id"]) == who:
+            continue
+        lifecycle.enqueue(
+            st().conn, int(person["tg_user_id"]), "mention",
+            {"task": task_id, "title": task["title"], "actor": actor}, task_id,
+        )
+
+
 async def mutate(message: Message, bot: Bot, action: Callable[[], Any], task_id: int) -> None:
     """Один шаг правки: одна транзакция, один перерисованный борд."""
     try:
@@ -805,9 +823,18 @@ async def cmd_assign(message: Message, bot: Bot, command: CommandObject) -> None
     if person is None:
         await message.answer(f"не знаю {target}: сначала /invite {target}")
         return
-    await mutate(
-        message, bot, lambda: board.assign(st().conn, task_id, who, int(person["tg_user_id"])), task_id
-    )
+
+    def _assign_and_notice() -> None:
+        board.assign(st().conn, task_id, who, int(person["tg_user_id"]))
+        if int(person["tg_user_id"]) != who:
+            task = board.get_task(st().conn, task_id)
+            lifecycle.enqueue(
+                st().conn, int(person["tg_user_id"]), "assign",
+                {"task": task_id, "title": task["title"], "actor": board.display_name(st().conn, who)},
+                task_id,
+            )
+
+    await mutate(message, bot, _assign_and_notice, task_id)
 
 
 @router.message(Command("block"))
@@ -897,6 +924,7 @@ async def cmd_note(message: Message, bot: Bot, command: CommandObject) -> None:
     try:
         with tx(st().conn):
             board.add_note(st().conn, task_id, who, args[1])
+            _mention_notices(who, task_id, args[1])
     except board.BoardError as exc:
         await message.answer(str(exc))
         return
@@ -1312,6 +1340,115 @@ async def cmd_digest(message: Message) -> None:
     area = board.area(st().conn, ctx.area_id)
     text = render.digest_text(str(area["name"]), str(current.get("name", "")), summary, st().tz, now())
     await message.answer(text)
+
+
+@router.message(Command("focus"))
+async def cmd_focus(message: Message) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    current = board.board_for_chat(st().conn, int(message.chat.id)) or {}
+    data = lifecycle.focus(st().conn, ctx.board_id, now())
+    stuck = lifecycle.aging(st().conn, ctx.board_id, now())[:6]
+    await message.answer(
+        render.focus_text(
+            str(current.get("name", "")),
+            data,
+            stuck,
+            st().tz,
+            now(),
+            lifecycle.block_reasons(st().conn, ctx.board_id, now()),
+        )
+    )
+
+
+@router.message(Command("load"))
+async def cmd_load(message: Message) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    ts = now()
+    holders = st().conn.execute(
+        "SELECT DISTINCT assignee_id FROM tasks "
+        "WHERE board_id = ? AND closed_at IS NULL AND archived_at IS NULL AND assignee_id IS NOT NULL",
+        (ctx.board_id,),
+    ).fetchall()
+    people = []
+    for row in holders:
+        person = lifecycle.workload(st().conn, int(row["assignee_id"]), 5, ts)
+        person["name"] = board.display_name(st().conn, int(row["assignee_id"]))
+        people.append(person)
+    people.sort(key=lambda p: (-int(p["open"]), -int(p["late"])))
+    current = board.board_for_chat(st().conn, int(message.chat.id)) or {}
+    await message.answer(render.load_text(str(current.get("name", "")), people, st().tz, ts))
+
+
+@router.message(Command("calendar"))
+async def cmd_calendar(message: Message, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    ts = now()
+    horizon = 14
+    ref = (command.args or "").strip()
+    if ref.isdigit():
+        horizon = max(int(ref), 1)
+    cal = lifecycle.calendar_of(st().conn, ctx.board_id, ts)
+    for bucket in ("late", "soon", "done"):
+        cal[bucket] = [x for x in cal[bucket] if bucket == "late" or int(x["due_at"]) <= ts + horizon * 86400]
+    themes = [
+        dict(r)
+        for r in st().conn.execute(
+            "SELECT title, due_at FROM themes "
+            "WHERE area_id = ? AND due_at IS NOT NULL AND closed_at IS NULL "
+            "AND due_at <= ? ORDER BY due_at",
+            (ctx.area_id, ts + horizon * 86400),
+        )
+    ]
+    current = board.board_for_chat(st().conn, int(message.chat.id)) or {}
+    await message.answer(render.calendar_text(str(current.get("name", "")), cal, themes, st().tz, ts))
+
+
+@router.message(Command("notify"))
+async def cmd_notify(message: Message, command: CommandObject) -> None:
+    """Личные уведомления: /notify off · /notify standup 09:30."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    who = int(ctx.who.id)
+    args = (command.args or "").strip().lower()
+    if args in ("on", "всё"):
+        board.set_setting(st().conn, "notify", {"kinds": "*"}, scope="user", scope_id=who)
+        await message.answer("личные уведомления включены")
+        return
+    if args in ("off", "никто"):
+        board.set_setting(st().conn, "notify", {"kinds": "off"}, scope="user", scope_id=who)
+        await message.answer("личные уведомления выключены")
+        return
+    if args.startswith("standup"):
+        tail = args[len("standup"):].strip()
+        if tail in ("", "off", "нет"):
+            at = ""
+        elif re.fullmatch(r"\d{1,2}:\d{2}", tail):
+            at = f"{int(tail.split(':')[0]):02d}:{tail.split(':')[1]}"
+        else:
+            await message.answer("время ЧЧ:ММ: /notify standup 09:30 · /notify standup off")
+            return
+        board.set_setting(st().conn, "standup", {"at": at}, scope="user", scope_id=who)
+        await message.answer(
+            f"стендап в личку каждый день в {at}" if at else "стендап выключен"
+        )
+        return
+    notify = board.settings_for(st().conn, "notify", who)
+    standup = board.settings_for(st().conn, "standup", who)
+    kinds = str(notify.get("kinds", "*"))
+    state_on = "выключены" if kinds in ("", "off", "none") else "включены"
+    at = str(standup.get("at", ""))
+    await message.answer(
+        f"личные уведомления: {state_on} · стендап: {at or 'не задан'}\n"
+        "/notify on · /notify off · /notify standup 09:30 · /notify standup off",
+        reply_markup=menu_main(),
+    )
 
 
 @router.message(Command("area"))
@@ -2016,6 +2153,8 @@ async def tick(bot: Bot, state: State) -> None:
         except (TelegramForbiddenError, TelegramBadRequest) as exc:
             log.info("напоминание %s не дошло: %s", task["id"], exc)
         board.mark_reminder(state.conn, int(task["id"]), kind, ts)
+    await flush_notifications(bot, state)
+    await send_standups(bot, state, ts)
     await send_digests(bot, state, ts)
     await auto_backup(bot, state, ts)
     keep_house(state, ts)
@@ -2061,6 +2200,69 @@ async def send_digests(bot: Bot, state: State, ts: int) -> None:
             "INSERT OR REPLACE INTO board_settings (board_id, key, value) VALUES (?, ?, ?)",
             (int(row["board_id"]), DIGEST_LAST, today),
         )
+
+
+async def flush_notifications(bot: Bot, state: State) -> None:
+    """Личные уведомления очереди (назначили, упомянули) уходят в личку."""
+    for note in lifecycle.pending(state.conn):
+        try:
+            await bot.send_message(
+                int(note["user_id"]), render.notice_text(str(note["kind"]), note["payload"])
+            )
+            lifecycle.mark_sent(state.conn, int(note["id"]))
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            log.info("уведомление %s не дошло: %s", note["id"], exc)
+            lifecycle.mark_sent(state.conn, int(note["id"]), failed=True)
+
+
+STANDUP_LAST = "standup_last"
+
+
+async def send_standups(bot: Bot, state: State, ts: int) -> None:
+    """Утренний стендап в личку тем, кто поставил /notify standup ЧЧ:ММ."""
+    local = datetime.fromtimestamp(ts, state.tz)
+    today = local.strftime("%Y-%m-%d")
+    people = state.conn.execute(
+        "SELECT DISTINCT am.user_id FROM area_members am "
+        "JOIN users u ON u.tg_user_id = am.user_id"
+    ).fetchall()
+    for row in people:
+        uid = int(row["user_id"])
+        prefs = board.settings_for(state.conn, "standup", uid)
+        at = str(prefs.get("at", ""))
+        if not at or at != local.strftime("%H:%M"):
+            continue
+        last = board.settings_for(state.conn, STANDUP_LAST, uid)
+        if str(last.get("day", "")) == today:
+            continue
+        doing = state.conn.execute(
+            "SELECT t.*, c.name AS column_name FROM tasks t JOIN columns c ON c.id = t.column_id "
+            "WHERE t.assignee_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
+            "ORDER BY t.due_at IS NULL, t.due_at LIMIT 8",
+            (uid,),
+        ).fetchall()
+        closed = state.conn.execute(
+            "SELECT id, title FROM tasks WHERE assignee_id = ? AND closed_at >= ? "
+            "AND archived_at IS NULL ORDER BY closed_at DESC LIMIT 8",
+            (uid, ts - 86400),
+        ).fetchall()
+        late = [t for t in doing if t["due_at"] is not None and int(t["due_at"]) < ts]
+        name = board.display_name(state.conn, uid)
+        try:
+            await bot.send_message(
+                uid,
+                render.standup_text(
+                    name,
+                    [dict(x) for x in closed],
+                    [dict(x) for x in doing],
+                    [dict(x) for x in late],
+                    state.tz,
+                    ts,
+                ),
+            )
+            board.set_setting(state.conn, STANDUP_LAST, {"day": today}, scope="user", scope_id=uid)
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            log.info("стендап для %s не дошёл: %s", uid, exc)
 
 
 async def _loop(bot: Bot, state: State) -> None:
@@ -3255,6 +3457,10 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "views": cmd_views,
     "export": cmd_export,
     "digest": cmd_digest,
+    "focus": cmd_focus,
+    "load": cmd_load,
+    "calendar": cmd_calendar,
+    "notify": cmd_notify,
     "usage": cmd_usage,
     "area": cmd_area,
     "team": cmd_team,

@@ -262,6 +262,135 @@ def digest_text(area_name: str, board_name: str, data: dict[str, Any], tz: ZoneI
     return "\n".join(lines)
 
 
+def load_text(board_name: str, people: list[dict[str, Any]], tz: ZoneInfo, ts: int) -> str:
+    """Загрузка людей: полоска из задач, просрочки красным."""
+    head = f"<b>Загрузка · {esc(board_name)}</b>"
+    if not people:
+        return head + "\n<i>ни на ком задач нет</i>"
+    lines = [head, ""]
+    for person in people:
+        bar = "█" * min(int(person["open"]), 12)
+        late = f" · 🔴 {person['late']} просрочено" if person["late"] else ""
+        soon = f" · ⏰ {person['due_within_days']} до срока" if person.get("due_within_days") else ""
+        lines.append(f"{esc(person['name'])} — {person['open']} {bar}{late}{soon}")
+    lines.append("")
+    lines.append(f"<i>срез на {stamp(ts, tz, '%d.%m %H:%M')}</i>")
+    return "\n".join(lines)
+
+
+def focus_text(
+    board_name: str,
+    data: dict[str, Any],
+    stuck: list[dict[str, Any]],
+    tz: ZoneInfo,
+    ts: int,
+    blocked: dict[str, int] | None = None,
+) -> str:
+    """Где борд сейчас: колонки с лимитами и главное застоявшееся."""
+    lines = [f"<b>Где борд сейчас · {esc(board_name)}</b>", ""]
+    parts = []
+    for name, count in data["by_status"].items():
+        limit = data["limits"].get(name)
+        if limit and count > int(limit):
+            parts.append(f"⚠️ {esc(name)}: {count}/{limit}")
+        else:
+            parts.append(f"{esc(name)}: {count}")
+    lines.append(" · ".join(parts))
+    if stuck:
+        lines.append("")
+        lines.append("<b>застоялось</b>")
+        for t in stuck[:6]:
+            lines.append(
+                f"⌛ #{t['id']} {esc(str(t['title'])[:50])} — {t['days_in_column']} дн. в "
+                f"«{esc(str(t['column_name']))}»"
+            )
+    if blocked:
+        lines.append("")
+        reasons = " · ".join(f"{esc(name)} ×{count}" for name, count in blocked.items())
+        lines.append(f"<b>🚫 блокировки:</b> {reasons}")
+    lines.append("")
+    lines.append(f"<i>срез на {stamp(ts, tz, '%d.%m %H:%M')}</i>")
+    return "\n".join(lines)
+
+
+def calendar_text(
+    board_name: str,
+    cal: dict[str, Any],
+    themes: list[dict[str, Any]],
+    tz: ZoneInfo,
+    ts: int,
+) -> str:
+    """Календарь сроков: просрочено, ближайшие две недели, вехи тем."""
+    lines = [f"<b>Сроки · {esc(board_name)}</b>", ""]
+    if cal["late"]:
+        lines.append("<b>🔴 просрочено</b>")
+        for item in cal["late"][:10]:
+            lines.append(
+                f"#{item['id']} {esc(str(item['title'])[:50])} · {stamp(item['due_at'], tz, '%d.%m')} "
+                f"({abs(item['days_left']):.0f} дн. назад)"
+            )
+        lines.append("")
+    if cal["soon"]:
+        lines.append("<b>⏰ ближайшие две недели</b>")
+        for item in cal["soon"][:10]:
+            lines.append(
+                f"#{item['id']} {esc(str(item['title'])[:50])} · {stamp(item['due_at'], tz, '%d.%m')} "
+                f"(через {item['days_left']:.0f} дн.)"
+            )
+        lines.append("")
+    if themes:
+        lines.append("<b>📅 вехи тем</b>")
+        for item in themes:
+            mark = "🔴" if int(item["due_at"]) < ts else "🗂"
+            lines.append(f"{mark} {esc(str(item['title']))} · до {stamp(int(item['due_at']), tz, '%d.%m')}")
+    if not (cal["late"] or cal["soon"] or themes):
+        lines.append("<i>в ближайшие две недели сроков нет</i>")
+    return "\n".join(lines).rstrip()
+
+
+def standup_text(
+    person: str,
+    closed: list[dict[str, Any]],
+    doing: list[dict[str, Any]],
+    late: list[dict[str, Any]],
+    tz: ZoneInfo,
+    ts: int,
+) -> str:
+    """Стендап в личку: что закрыто, что на тебе, что горит."""
+    lines = [f"<b>Стендап · {esc(person)}</b>", ""]
+    if closed:
+        lines.append("<b>закрыто за сутки</b>")
+        for t in closed[:8]:
+            lines.append(f"✅ #{t['id']} {esc(str(t['title'])[:50])}")
+        lines.append("")
+    if doing:
+        lines.append("<b>на тебе</b>")
+        for t in doing[:8]:
+            lines.append(f"· #{t['id']} {esc(str(t['title'])[:50])} — {esc(str(t['column_name']))}")
+        lines.append("")
+    if late:
+        lines.append("<b>🔴 горит</b>")
+        for t in late[:8]:
+            when = stamp(int(t["due_at"]), tz, "%d.%m")
+            lines.append(f"#{t['id']} {esc(str(t['title'])[:50])} · срок {when}")
+        lines.append("")
+    if not (closed or doing or late):
+        lines.append("<i>на тебе пусто</i>")
+    lines.append(f"<i>{stamp(ts, tz, '%d.%m %H:%M')}</i>")
+    return "\n".join(lines).rstrip()
+
+
+def notice_text(kind: str, payload: dict[str, Any]) -> str:
+    """Личное уведомление: назначили, упомянули."""
+    title = esc(str(payload.get("title", ""))[:60])
+    task = payload.get("task")
+    if kind == "assign":
+        return f"👤 тебя назначил на #{task} «{title}» {esc(str(payload.get('actor', '')))}"
+    if kind == "mention":
+        return f"💬 тебя упомянул в #{task} «{title}» {esc(str(payload.get('actor', '')))}"
+    return f"🔔 #{task} «{title}»"
+
+
 def help_text() -> str:
     """Справка: команды латиницей, пояснения по-русски."""
     blocks = [
@@ -296,6 +425,16 @@ def help_text() -> str:
             "повторы",
             "/repeat 12 каждый день · по будням · каждый пн · каждые 3 дня · каждый месяц · "
             "нет — снять · закрыл экземпляр — следующий завод сам",
+        ),
+        (
+            "наблюдение",
+            "/focus — где борд: лимиты и застоявшиеся задачи · /load — загрузка людей · "
+            "/calendar 30 — сроки и вехи тем на N дней · /digest — сводка сейчас",
+        ),
+        (
+            "уведомления",
+            "/notify on|off — лички «тебя назначили» и «тебя упомянули» · "
+            "/notify standup 09:30 — утренний стендап в личку · /notify standup off",
         ),
         ("связи", "/depends 12 8 · /depends 12 -8 — снять зависимость · /stale 5 · /find отчёт"),
         (

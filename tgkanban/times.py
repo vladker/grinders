@@ -15,7 +15,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 NONE_WORDS = {"none", "нет", "убрать", "снять", "-"}
 DAY_WORDS = {"today": 0, "сегодня": 0, "tomorrow": 1, "завтра": 1, "послезавтра": 2}
-_REL = re.compile(r"^(?P<n>\d+)\s*(?P<unit>[hdвч]|дн|д|days?|hours?|час[аов]?)$")
+_REL = re.compile(
+    r"^(?:через\s+)?(?P<n>\d+)\s*(?P<unit>[hdвч]|дн[а-яё]*|д|days?|hours?|час[аов]?)$"
+)
+_WORK = re.compile(r"рабоч[а-яё]*\s*")
 _DATE = re.compile(r"^(?P<d>\d{1,2})[./](?P<m>\d{1,2})(?:[./](?P<y>\d{2,4}))?$")
 
 DAY_END = time(18, 0)  # конец рабочего дня: на него и ставим дедлайн
@@ -38,12 +41,25 @@ def parse_due(spec: str | None, tz: ZoneInfo, base: datetime | None = None) -> i
     if s in NONE_WORDS:
         return None
     base = base or datetime.now(tz)
+    work = bool(_WORK.search(s))
+    if work:
+        s = _WORK.sub("", s).strip()
     if s in DAY_WORDS:
         target = base.astimezone(tz).date() + timedelta(days=DAY_WORDS[s])
     elif rel := _REL.match(s):
         n = int(rel.group("n"))
         unit = rel.group("unit")
         hours = unit in {"h", "ч", "в", "час", "часа", "часов", "hours", "hour"}
+        if work and not hours:
+            # рабочие дни: считаем только по будням, выходные пропускаем
+            day = base.astimezone(tz).date()
+            left = n
+            while left:
+                day += timedelta(days=1)
+                if day.weekday() < 5:
+                    left -= 1
+            naive = datetime.combine(day, DAY_END)
+            return int(naive.replace(tzinfo=tz).timestamp())
         delta = timedelta(hours=n) if hours else timedelta(days=n)
         return int((base + delta).timestamp())
     elif d := _DATE.match(s):

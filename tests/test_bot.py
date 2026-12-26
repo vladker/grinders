@@ -13,7 +13,7 @@ from aiogram.filters import CommandObject
 from aiogram.methods import EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, PhotoSize, User
 
-from tgkanban import board
+from tgkanban import board, lifecycle
 from tgkanban import bot as layer
 from tgkanban.db import connect, migrate, now, tx
 
@@ -682,3 +682,38 @@ async def test_theme_due_command():
     assert conn.execute("SELECT due_at FROM themes").fetchone()[0] is not None
     await layer.cmd_themes(msg(bot, "/themes"), args(""))
     assert "📅" in sent_texts(session)[-1]
+
+
+# --- фаза 3: наблюдаемость и личные уведомления --------------------------
+
+
+async def test_focus_load_calendar_answer():
+    _, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сделать"))
+    await layer.cmd_due(msg(bot, "/due"), bot, args("1 завтра"))
+    await layer.cmd_focus(msg(bot, "/focus"))
+    assert "Где борд сейчас" in sent_texts(session)[-1]
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("1 @ivan"))
+    await layer.cmd_load(msg(bot, "/load"))
+    assert "Загрузка" in sent_texts(session)[-1]
+    await layer.cmd_calendar(msg(bot, "/calendar"), args(""))
+    assert "Сроки" in sent_texts(session)[-1]
+
+
+async def test_assign_and_mention_queue_notices():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("отчёт"))
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("1 @ivan"))
+    await layer.cmd_note(msg(bot, "/note"), bot, args("1 глянь @ivan"))
+    kinds = sorted(r["kind"] for r in conn.execute("SELECT kind FROM notifications").fetchall())
+    assert kinds == ["assign", "mention"]
+    assert all(int(r["user_id"]) == 2 for r in conn.execute("SELECT user_id FROM notifications"))
+
+
+async def test_notify_command_switches_pref():
+    conn, bot, session = fresh()
+    await layer.cmd_notify(msg(bot, "/notify"), args("standup 09:30"))
+    assert "09:30" in sent_texts(session)[-1]
+    await layer.cmd_notify(msg(bot, "/notify"), args("off"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    assert lifecycle.enqueue(conn, 1, "assign", {"task": 1, "title": "дело"}, 1) is None
