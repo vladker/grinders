@@ -90,6 +90,7 @@ from tgkanban.board import (
     next_task,
     notes_of,
     on_vacation,
+    open_tasks_by,
     participants_of,
     rebind_chat,
     recurrence_catchup,
@@ -985,6 +986,21 @@ def test_return_task_third_party_needs_power(conn):
         assign(conn, int(t), ROOT, ANNA)
     with pytest.raises(Forbidden), tx(conn):
         return_task(conn, int(t), BOB)
+
+
+def test_open_tasks_by_member(conn):
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+        hers = create_task(conn, board_id=BOARD, actor_id=ROOT, title="её")["id"]
+        also = create_task(conn, board_id=BOARD, actor_id=ROOT, title="тоже её")["id"]
+        his = create_task(conn, board_id=BOARD, actor_id=ROOT, title="моё")["id"]
+        assign(conn, int(hers), ROOT, ANNA)
+        assign(conn, int(also), ROOT, ANNA)
+        assign(conn, int(his), ROOT, ROOT)
+        close_task(conn, int(also), ROOT)
+    ids = [int(t["id"]) for t in open_tasks_by(conn, 1, ANNA)]
+    assert ids == [int(hers)]
 
 
 # --- фаза 4: приёмка, время, отпуск, передача ----------------------------

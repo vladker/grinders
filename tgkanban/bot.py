@@ -913,6 +913,97 @@ async def cmd_back(message: Message, bot: Bot, command: CommandObject) -> None:
     await mutate(message, bot, _back_and_notice, task_id)
 
 
+@router.message(Command("ask"))
+async def cmd_ask(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Запрос статуса у исполнителя: /ask @ivan [о чём спросить].
+
+    Человеку в личку уходит список его открытых задач с кнопками; ответ по
+    каждой сохраняется заметкой на задаче и прилетает заказчику.
+    """
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split(None, 1)
+    if not parts:
+        await message.answer("/ask @ivan нужен статус — спрошу его в личке по всем его задачам")
+        return
+    who = int(ctx.who.id)
+    handle = parts[0].lstrip("@")
+    person = board.user_by_username(st().conn, handle)
+    if person is None:
+        await message.answer(f"я ещё не видел @{handle}: пусть человек напишет мне /start")
+        return
+    target = int(person["tg_user_id"])
+    try:
+        with tx(st().conn):
+            board.require(st().conn, who, ctx.area_id, "task.update.any")
+            tasks = board.open_tasks_by(st().conn, ctx.area_id, target)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    if not tasks:
+        await message.answer(f"на {render.esc(board.display_name(st().conn, target))} открытых задач нет")
+        return
+    intro = parts[1].strip() if len(parts) > 1 else "как продвигается?"
+    lines = [
+        f"❓ {render.esc(board.display_name(st().conn, who))} спрашивает про задачи\n"
+        f"{render.esc(intro)}",
+    ]
+    for t in tasks[:10]:
+        line = f"#{t['id']} {render.esc(str(t['title']))} · {render.esc(str(t['column_name']))}"
+        if t["due_at"] is not None:
+            line += f" · срок {render.stamp(int(t['due_at']), st().tz, '%d.%m')}"
+        lines.append(line)
+    lines.append("нажми на задачу и напиши короткий ответ — он попадёт на задачу "
+                 "и в ответ заказчику")
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"#{t['id']} {str(t['title'])[:24]}", callback_data=f"aq:{int(t['id'])}:{who}"
+            )
+        ]
+        for t in tasks[:10]
+    ]
+    try:
+        await bot.send_message(
+            target, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+        )
+    except (TelegramForbiddenError, TelegramBadRequest):
+        await message.answer(f"{board.display_name(st().conn, target)} не отвечает боту — запрос не дойдёт")
+        return
+    await message.answer(
+        f"спросил {render.esc(board.display_name(st().conn, target))} "
+        f"по {len(tasks)} задачам — он ответит в личке"
+    )
+
+
+async def _status_answer(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
+    """Ответ исполнителя на запрос статуса: комментарий → задача + заказчику."""
+    _, asker, task_id = action.split(":")
+    flow_clear(chat_id)
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        await message.answer("отменил")
+        return
+    who = int(message.from_user.id) if message.from_user else chat_id
+    try:
+        with tx(st().conn):
+            board.add_note(st().conn, int(task_id), who, text)
+            task = board.get_task(st().conn, int(task_id))
+            lifecycle.enqueue(
+                st().conn, int(asker), "status",
+                {"task": int(task_id), "title": task["title"],
+                 "actor": board.display_name(st().conn, who), "text": text},
+                int(task_id),
+            )
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(
+        "отправил: комментарий лежит на задаче, заказчик уведомлён.\n"
+        "по остальным задачам — жми кнопки в сообщении выше"
+    )
+
+
 @router.message(Command("block"))
 async def cmd_block(message: Message, bot: Bot, command: CommandObject) -> None:
     ctx = await scope(message)
@@ -2615,6 +2706,17 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             )
             await cb.answer("ждём причину возврата")
             return
+        if head == "aq":
+            task_id, _, asker = rest.partition(":")
+            flow_set(chat_id, f"aqa:{asker or who}:{int(task_id)}")
+            task = board.get_task(st().conn, int(task_id))
+            await bot.send_message(
+                chat_id,
+                f"что с задачей #{task_id} «{render.esc(str(task['title']))}»?\n"
+                "напиши короткий ответ — он попадёт на задачу и заказчику (или «отмена»)",
+            )
+            await cb.answer("ждём ответ по задаче")
+            return
         task_id, tail = _split_tail(rest)
         if head == "mv":
             await _cb_action(cb, bot, lambda: board.move_task(st().conn, task_id, who, step=int(tail or "1")))
@@ -2922,6 +3024,7 @@ ASKS: dict[str, tuple[str, str, str]] = {
     "due": ("срок: номер и дата, например «12 завтра»", "due", ""),
     "assign": ("исполнитель: номер и @username, например «12 @anna»", "assign", ""),
     "block": ("блокировка: номер и причина, например «12 ждём сервер»", "block", ""),
+    "status": ("о ком спрашиваем? напиши @username — например @ivan", "ask", ""),
     "label": ("ярлык: номер и имя, например «12 hotfix»", "label", ""),
     "check": ("пункт чек-листа: номер и текст, например «12 проверить на трёх машинах»", "check", "add"),
     "limit": ("лимит колонки: колонка и число, например «doing 3»", "limit", ""),
@@ -2996,6 +3099,7 @@ def menu_people() -> InlineKeyboardMarkup:
             [_btn("➕ позвать человека", "ask:invite"), _btn("👥 состав области", "do:people")],
             [_btn("🎭 выдать роль", "ask:role"), _btn("🏷 создать команду", "ask:team")],
             [_btn("👥 команда для всех", "ask:teamall"), _btn("⬅ назад", "mn:root")],
+            [_btn("❓ спросить про задачи", "ask:status")],
         ]
     )
 
@@ -3097,6 +3201,9 @@ async def on_text(message: Message, bot: Bot) -> None:
         return
     if str(row["action"]).startswith("bkn:"):
         await _back_text(message, bot, chat_id, str(row["action"]), text)
+        return
+    if str(row["action"]).startswith("aqa:"):
+        await _status_answer(message, bot, chat_id, str(row["action"]), text)
         return
     prompt = ASKS.get(str(row["action"]))
     flow_clear(chat_id)
@@ -4093,6 +4200,7 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "due": cmd_due,
     "assign": cmd_assign,
     "back": cmd_back,
+    "ask": cmd_ask,
     "block": cmd_block,
     "unblock": cmd_unblock,
     "depends": cmd_depends,

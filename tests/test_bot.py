@@ -743,6 +743,25 @@ async def test_notify_command_switches_pref():
 # --- фаза 4: приёмка, время, отпуск, передача, масса ----------------------
 
 
+async def test_ask_status_flow_by_pm():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("починить экспорт"))
+    await layer.cmd_invite(msg(bot, "/invite"), bot, args("@ivan"))
+    with tx(conn):
+        inv = conn.execute("SELECT id FROM invites ORDER BY id DESC LIMIT 1").fetchone()
+        board.accept_invite(conn, int(inv["id"]), 2)
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("1 @ivan"))
+    await layer.cmd_ask(msg(bot, "/ask"), bot, args("@ivan как там?"))
+    texts = sent_texts(session)
+    assert any("❓" in t for t in texts)
+    assert any("починить экспорт" in t for t in texts)
+    await layer.on_callback(callback(bot, "aq:1:1", user_id=2), bot)
+    await layer.on_text(msg(bot, "сделал половину", user_id=2), bot)
+    assert any("половину" in str(n["body"]) for n in board.notes_of(conn, 1))
+    rows = conn.execute("SELECT kind, user_id FROM notifications").fetchall()
+    assert ("status", 1) in [(r["kind"], int(r["user_id"])) for r in rows]
+
+
 async def test_review_button_and_gate():
     conn, bot, _ = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("релиз"))

@@ -3229,6 +3229,18 @@ def mine(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def open_tasks_by(conn: sqlite3.Connection, area_id: int, user_id: int) -> list[dict[str, Any]]:
+    """Открытые задачи человека в области — для запроса статуса у исполнителя."""
+    rows = conn.execute(
+        "SELECT t.id, t.title, t.priority, t.due_at, c.name AS column_name FROM tasks t "
+        "JOIN columns c ON c.id = t.column_id JOIN boards b ON b.id = t.board_id "
+        "WHERE b.area_id = ? AND t.assignee_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
+        "ORDER BY t.priority DESC, (t.due_at IS NULL), t.due_at",
+        (int(area_id), int(user_id)),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def search(conn: sqlite3.Connection, board_id: int, text: str) -> list[dict[str, Any]]:
     like = f"%{text.strip().lower()}%"
     rows = conn.execute(

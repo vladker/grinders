@@ -401,6 +401,11 @@ def notice_text(kind: str, payload: dict[str, Any]) -> str:
         why = str(payload.get("reason", "")).strip()
         tail = f": {esc(why[:100])}" if why else ""
         return f"↩ #{task} «{title}» вернул тебе {esc(str(payload.get('actor', '')))}{tail}"
+    if kind == "status":
+        answer = str(payload.get("text", "")).strip()
+        return (
+            f"💬 {esc(str(payload.get('actor', '')))} ответил по #{task} «{title}»:\\n{esc(answer[:300])}"
+        )
     return f"🔔 #{task} «{title}»"
 
 
@@ -431,7 +436,8 @@ _HELP_BLOCKS: list[tuple[str, str]] = [
             "детали",
             "/note 12 комментарий · /note del 34 снять заметку · "
             "/check 12 add пункт · /check 12 2 отметить · /check 12 del 2 снять · "
-            "/block 12 причина · /back 12 причина — вернуть задачу выдавшему (с заметкой)",
+            "/block 12 причина · /back 12 причина — вернуть задачу выдавшему (с заметкой) · "
+            "/ask @ivan статус — спросить у человека по всем его задачам (кнопка в /menu → люди)",
         ),
         ("сроки", "/due 12 завтра · /prio 12 высокий · /label 12 hotfix"),
         (
