@@ -986,3 +986,4 @@ async def test_help_by_domain():
     assert "/add @anna" not in text
     await layer.cmd_help(msg(bot, "/help"), args("чепуха"))
     assert "нет такой темы" in sent_texts(session)[-1]
+
