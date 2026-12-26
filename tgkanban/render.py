@@ -468,6 +468,12 @@ def help_text() -> str:
             "/flow clear — снять всё · /board link Доска — гостевая ссылка (наблюдатель), "
             "/board unlink Доска — выключить",
         ),
+        (
+            "внешний мир",
+            "/hook add https://… create,move,close — исходящие вебхуки · /hook · /hook del N · "
+            "/apikey create Название — ключ HTTP-API (показать один раз) · /apikey del N · "
+            "сервер включается переменной TGKANBAN_API_PORT",
+        ),
         ("связи", "/depends 12 8 · /depends 12 -8 — снять зависимость · /stale 5 · /find отчёт"),
         (
             "архив",

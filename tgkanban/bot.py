@@ -38,7 +38,7 @@ from aiogram.types import (
     User,
 )
 
-from . import backup, board, boardpic, lifecycle, render, tgnet
+from . import api, backup, board, boardpic, lifecycle, render, tgnet
 from .db import now, tx
 from .times import get_tz, minutes_label, parse_due, parse_minutes, recurrence_label
 
@@ -1745,6 +1745,84 @@ async def cmd_flow(message: Message, bot: Bot, command: CommandObject) -> None:
     )
 
 
+@router.message(Command("hook"))
+async def cmd_hook(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Вебхуки: /hook add URL [create,move,close] · /hook · /hook del 3."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    who = int(ctx.who.id)
+    parts = (command.args or "").split()
+    head = parts[0].lower() if parts else ""
+    try:
+        if head == "add" and len(parts) >= 2:
+            events = parts[2] if len(parts) > 2 else "*"
+            with tx(st().conn):
+                made = lifecycle.create_webhook(st().conn, ctx.area_id, who, parts[1], events)
+            await message.answer(
+                f"вебхук #{made['id']} на «{render.esc(str(made['events']))}» добавлен"
+            )
+            return
+        if head == "del" and len(parts) > 1 and parts[1].isdigit():
+            with tx(st().conn):
+                lifecycle.delete_webhook(st().conn, int(parts[1]), who)
+            await message.answer("вебхук выключен")
+            return
+        items = lifecycle.list_webhooks(st().conn, ctx.area_id)
+    except (board.BoardError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    if not items:
+        await message.answer(
+            "вебхуков нет: /hook add https://example.com/hook create,move,close",
+            reply_markup=menu_main(),
+        )
+        return
+    lines = [f"#{i['id']}: {render.esc(str(i['url']))} — {i['events']}" for i in items]
+    await message.answer("\n".join(lines) + "\n/hook del N — выключить", reply_markup=menu_main())
+
+
+@router.message(Command("apikey"))
+async def cmd_apikey(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Ключи HTTP-API: /apikey create Название · /apikey · /apikey del 3."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    who = int(ctx.who.id)
+    parts = (command.args or "").split(None, 2)
+    head = parts[0].lower() if parts else ""
+    try:
+        if head == "create" and len(parts) > 1:
+            scopes = "read"
+            name = parts[1]
+            if len(parts) > 2 and parts[2].lower() in ("read", "write"):
+                scopes = parts[2].lower()
+            with tx(st().conn):
+                made, plain = board.create_api_key(st().conn, ctx.area_id, who, name, scopes)
+            await message.answer(
+                f"ключ «{render.esc(str(made['name']))}»: <code>{plain}</code>\n"
+                "показать ещё раз нельзя — сохрани сейчас"
+            )
+            return
+        if head == "del" and len(parts) > 1 and parts[1].isdigit():
+            with tx(st().conn):
+                name = board.revoke_api_key(st().conn, int(parts[1]), who)
+            await message.answer(f"ключ «{render.esc(name)}» отозван")
+            return
+        items = board.list_api_keys(st().conn, ctx.area_id)
+    except (board.BoardError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    if not items:
+        await message.answer(
+            "ключей нет: /apikey create Superset — и спроси у администратора порт API",
+            reply_markup=menu_main(),
+        )
+        return
+    lines = [f"#{i['id']}: {render.esc(str(i['name']))} ({i['scopes']})" for i in items]
+    await message.answer("\n".join(lines) + "\n/apikey del N — отозвать", reply_markup=menu_main())
+
+
 @router.message(Command("export"))
 async def cmd_export(message: Message, command: CommandObject) -> None:
     ctx = await scope(message)
@@ -2598,6 +2676,7 @@ async def tick(bot: Bot, state: State) -> None:
             log.info("напоминание %s не дошло: %s", task["id"], exc)
         board.mark_reminder(state.conn, int(task["id"]), kind, ts)
     await flush_notifications(bot, state)
+    await flush_webhooks(state)
     await send_standups(bot, state, ts)
     await send_digests(bot, state, ts)
     await auto_backup(bot, state, ts)
@@ -2660,6 +2739,28 @@ async def flush_notifications(bot: Bot, state: State) -> None:
         except (TelegramForbiddenError, TelegramBadRequest) as exc:
             log.info("уведомление %s не дошло: %s", note["id"], exc)
             lifecycle.mark_sent(state.conn, int(note["id"]), failed=True)
+
+
+async def flush_webhooks(state: State) -> None:
+    """Исходящие вебхуки: пачками из очереди, с повторами и dead_letter."""
+    import aiohttp
+
+    for row in lifecycle.pending_deliveries(state.conn, 10):
+        headers = {"Content-Type": "application/json"}
+        if row["secret"]:
+            headers["X-Kanban-Secret"] = str(row["secret"])
+        ok, error = False, ""
+        try:
+            timeout = aiohttp.ClientTimeout(total=8)
+            async with aiohttp.ClientSession(timeout=timeout) as sess, sess.post(
+                str(row["url"]), json=row["payload"], headers=headers
+            ) as resp:
+                ok = resp.status < 300
+                if not ok:
+                    error = f"HTTP {resp.status}"
+        except Exception as exc:  # сеть чужая: любые ошибки в журнал доставки
+            error = str(exc)[:200]
+        lifecycle.mark_delivery(state.conn, int(row["id"]), ok=ok, error=error)
 
 
 STANDUP_LAST = "standup_last"
@@ -2727,6 +2828,8 @@ async def run_bot(token: str, state: State, ticker: bool = True) -> int:
     bot = Bot(token, session=tgnet.session(), default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
+    board.EVENT_HOOK = lambda conn, task_id, kind: lifecycle.queue_webhooks(conn, task_id, kind)
+    api_runner = await api.start_if_configured(state)
     worker: asyncio.Task[None] | None = None
     try:
         me = await bot.get_me()
@@ -2741,6 +2844,8 @@ async def run_bot(token: str, state: State, ticker: bool = True) -> int:
     finally:
         if worker is not None:
             worker.cancel()
+        if api_runner is not None:
+            await api_runner.cleanup()
         await bot.session.close()
     return 0
 
@@ -3928,6 +4033,8 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "type": cmd_type,
     "tpl": cmd_tpl,
     "flow": cmd_flow,
+    "hook": cmd_hook,
+    "apikey": cmd_apikey,
     "view": cmd_view,
     "views": cmd_views,
     "export": cmd_export,

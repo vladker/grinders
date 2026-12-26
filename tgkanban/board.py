@@ -17,6 +17,7 @@ import json
 import re
 import secrets
 import sqlite3
+from collections.abc import Callable
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -1269,6 +1270,13 @@ def _event(
         "INSERT INTO events (task_id, actor_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
         (task_id, actor_id, action, detail, now()),
     )
+    if EVENT_HOOK is not None and task_id is not None:
+        EVENT_HOOK(conn, int(task_id), action)
+
+
+# Слой мессенджера может поставить сюда callback: (conn, task_id, kind).
+# Так доменное событие попадает в очередь исходящих вебхуков без цикла импортов.
+EVENT_HOOK: Callable | None = None
 
 
 # Поля задачи, которые снимок хранит; спутники хранятся отдельно, целиком.
@@ -1935,6 +1943,63 @@ def join_by_token(conn: sqlite3.Connection, user_id: int, token: str) -> dict[st
             "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (?, ?, 'viewer', ?)",
             (area_id, int(user_id), now()),
         )
+    return dict(row)
+
+
+# --- ключи HTTP-API --------------------------------------------------------
+
+
+def create_api_key(
+    conn: sqlite3.Connection, area_id: int, actor_id: int, name: str, scopes: str = "read"
+) -> tuple[dict[str, Any], str]:
+    """Новый ключ: наружу отдаётся один раз, в базе лежит только хэш."""
+    require(conn, actor_id, int(area_id), "settings.manage")
+    import hashlib
+
+    plain = "tgk_" + secrets.token_urlsafe(24)
+    digest = hashlib.sha256(plain.encode("utf-8")).hexdigest()
+    cur = conn.execute(
+        "INSERT INTO api_keys (area_id, key_hash, name, scopes, created_by, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (int(area_id), digest, str(name).strip() or "ключ", scopes, int(actor_id), now()),
+    )
+    row = dict(conn.execute("SELECT * FROM api_keys WHERE id = ?", (cur.lastrowid,)).fetchone())
+    return row, plain
+
+
+def list_api_keys(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, name, scopes, created_at, last_used_at, expires_at, revoked_at "
+        "FROM api_keys WHERE area_id = ? AND revoked_at IS NULL ORDER BY id",
+        (int(area_id),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def revoke_api_key(conn: sqlite3.Connection, key_id: int, actor_id: int) -> str:
+    row = conn.execute("SELECT * FROM api_keys WHERE id = ?", (int(key_id),)).fetchone()
+    if row is None:
+        raise NotFound("нет такого ключа")
+    require(conn, actor_id, int(row["area_id"]), "settings.manage")
+    conn.execute("UPDATE api_keys SET revoked_at = ? WHERE id = ?", (now(), int(key_id)))
+    return str(row["name"])
+
+
+def check_api_key(conn: sqlite3.Connection, plain: str) -> dict[str, Any] | None:
+    """Живой ли ключ: хэш, срок, отзыв; отмечает использование."""
+    if not plain:
+        return None
+    import hashlib
+
+    digest = hashlib.sha256(plain.encode("utf-8")).hexdigest()
+    row = conn.execute(
+        "SELECT * FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL", (digest,)
+    ).fetchone()
+    if row is None:
+        return None
+    if row["expires_at"] is not None and int(row["expires_at"]) < now():
+        return None
+    conn.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (now(), int(row["id"])))
     return dict(row)
 
 

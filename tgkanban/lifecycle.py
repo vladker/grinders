@@ -1,4 +1,4 @@
-# Пояснения по-русски живут в комментариях: в строках кириллица не смешивается
+﻿# Пояснения по-русски живут в комментариях: в строках кириллица не смешивается
 # с латиницей. Докстринги — только русские.
 """Политики поверх базы: очередь уведомлений, смотритель хранения,
 рабочий день, календарь и агрегаты аналитики.
@@ -203,6 +203,114 @@ def _apply_retention(
         sql += " AND board_id = ?"
         params.append(scope_id)
     return {target: conn.execute(sql, params).rowcount}
+
+
+# --- исходящие вебхуки -----------------------------------------------------
+
+
+def create_webhook(
+    conn: sqlite3.Connection, area_id: int, actor_id: int, url: str,
+    events: str = "*", secret: str | None = None, board_id: int | None = None,
+) -> dict[str, Any]:
+    """Подписка области на события: '*' или список «create,move,close»."""
+    board.require(conn, actor_id, int(area_id), "settings.manage")
+    if not str(url).startswith(("http://", "https://")):
+        raise board.BadInput("адрес вебхука должен начинаться с http")
+    cur = conn.execute(
+        "INSERT INTO webhooks (area_id, board_id, url, secret, events, created_by, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (int(area_id), board_id, str(url), secret, events.strip(), int(actor_id), now()),
+    )
+    return dict(conn.execute("SELECT * FROM webhooks WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def list_webhooks(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM webhooks WHERE area_id = ? AND disabled_at IS NULL ORDER BY id", (int(area_id),)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_webhook(conn: sqlite3.Connection, hook_id: int, actor_id: int) -> None:
+    row = conn.execute("SELECT * FROM webhooks WHERE id = ?", (int(hook_id),)).fetchone()
+    if row is None:
+        raise board.NotFound("нет такого вебхука")
+    board.require(conn, actor_id, int(row["area_id"]), "settings.manage")
+    conn.execute("UPDATE webhooks SET disabled_at = ? WHERE id = ?", (now(), int(hook_id)))
+
+
+def queue_webhooks(conn: sqlite3.Connection, task_id: int, event: str) -> None:
+    """Событие по задаче раскладывается в очередь доставки нужным вебхукам."""
+    t = conn.execute(
+        "SELECT t.*, c.name AS column_name, b.area_id, b.id AS bid FROM tasks t "
+        "JOIN columns c ON c.id = t.column_id JOIN boards b ON b.id = t.board_id WHERE t.id = ?",
+        (int(task_id),),
+    ).fetchone()
+    if t is None:
+        return
+    for hook in conn.execute(
+        "SELECT * FROM webhooks WHERE area_id = ? AND disabled_at IS NULL", (int(t["area_id"]),)
+    ):
+        wanted = [x.strip() for x in str(hook["events"]).split(",")]
+        if "*" not in wanted and event not in wanted:
+            continue
+        if hook["board_id"] is not None and int(hook["board_id"]) != int(t["bid"]):
+            continue
+        payload = {
+            "hook_id": int(hook["id"]),
+            "event": event,
+            "task": {
+                "id": int(t["id"]),
+                "title": str(t["title"]),
+                "column": str(t["column_name"]),
+                "assignee": board.display_name(conn, t["assignee_id"]),
+                "priority": int(t["priority"] or 1),
+                "due_at": t["due_at"],
+                "board": int(t["bid"]),
+            },
+        }
+        conn.execute(
+            "INSERT INTO webhook_deliveries (webhook_id, task_id, event, payload, created_at, "
+            "next_attempt_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (int(hook["id"]), int(task_id), event, json.dumps(payload, ensure_ascii=False), now(), now()),
+        )
+
+
+def pending_deliveries(conn: sqlite3.Connection, limit: int = 10) -> list[dict[str, Any]]:
+    ts = now()
+    rows = conn.execute(
+        "SELECT d.*, w.url, w.secret FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id "
+        "WHERE d.status = 'pending' AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?) "
+        "ORDER BY d.id LIMIT ?",
+        (ts, min(int(limit), 50)),
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["payload"] = json.loads(d["payload"] or "{}")
+        out.append(d)
+    return out
+
+
+def mark_delivery(
+    conn: sqlite3.Connection, delivery_id: int, *, ok: bool, error: str = "", max_attempts: int = 5
+) -> None:
+    row = conn.execute("SELECT attempts FROM webhook_deliveries WHERE id = ?", (int(delivery_id),)).fetchone()
+    attempts = int(row["attempts"] or 0) + 1 if row else 1
+    if ok:
+        conn.execute(
+            "UPDATE webhook_deliveries SET status = 'sent', sent_at = ?, attempts = ?, "
+            "last_error = NULL WHERE id = ?",
+            (now(), attempts, int(delivery_id)),
+        )
+        return
+    status = "dead_letter" if attempts >= max_attempts else "pending"
+    delay = 300 * attempts
+    conn.execute(
+        "UPDATE webhook_deliveries SET status = ?, attempts = ?, last_error = ?, next_attempt_at = ? "
+        "WHERE id = ?",
+        (status, attempts, str(error)[:300], now() + delay, int(delivery_id)),
+    )
 
 
 # --- рабочий день и календарь -------------------------------------------

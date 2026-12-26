@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from PIL import Image
 
+from tgkanban import lifecycle
 from tgkanban.board import (
     Archived,
     BadInput,
@@ -32,11 +33,13 @@ from tgkanban.board import (
     blockers_of,
     board_counts,
     board_tasks,
+    check_api_key,
     checks_of,
     close_task,
     close_theme,
     column,
     column_tasks,
+    create_api_key,
     create_area,
     create_board,
     create_from_template,
@@ -96,6 +99,7 @@ from tgkanban.board import (
     rename_board,
     rename_label,
     rename_team,
+    revoke_api_key,
     role_of,
     run_view,
     save_template,
@@ -889,6 +893,45 @@ def test_theme_due_milestone(conn):
 
 def theme_row_due(conn, theme_id: int):
     return conn.execute("SELECT due_at FROM themes WHERE id = ?", (theme_id,)).fetchone()[0]
+
+
+# --- фаза 6: вебхуки и ключи API -----------------------------------------
+
+
+def test_webhook_queue_and_backoff(conn):
+    with tx(conn):
+        hook = lifecycle.create_webhook(conn, 1, ROOT, "https://example.com/x", "create,close")
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="дело")["id"]
+        lifecycle.queue_webhooks(conn, int(t), "create")
+        lifecycle.queue_webhooks(conn, int(t), "move")  # не подписан
+    assert len(lifecycle.pending_deliveries(conn, 10)) == 1
+    row = lifecycle.pending_deliveries(conn, 10)[0]
+    assert row["payload"]["task"]["title"] == "дело"
+    for _ in range(4):
+        lifecycle.mark_delivery(conn, int(row["id"]), ok=False, error="таймаут")
+    conn.execute("UPDATE webhook_deliveries SET next_attempt_at = 0")
+    assert lifecycle.pending_deliveries(conn, 10)  # отладка: следующий заход наступил
+    lifecycle.mark_delivery(conn, int(row["id"]), ok=False, error="таймаут")
+    dead = conn.execute("SELECT status FROM webhook_deliveries WHERE id = ?", (int(row["id"]),)).fetchone()
+    assert dead["status"] == "dead_letter"
+    with tx(conn):
+        lifecycle.delete_webhook(conn, int(hook["id"]), ROOT)
+    with tx(conn):
+        lifecycle.queue_webhooks(conn, int(t), "close")
+    assert lifecycle.pending_deliveries(conn, 10) == []
+
+
+def test_api_keys_roundtrip(conn):
+    with tx(conn):
+        made, plain = create_api_key(conn, 1, ROOT, "Superset")
+    assert plain.startswith("tgk_")
+    key = check_api_key(conn, plain)
+    assert key is not None
+    assert key["scopes"] == "read"
+    assert check_api_key(conn, plain + "?") is None
+    with tx(conn):
+        assert revoke_api_key(conn, int(made["id"]), ROOT) == "Superset"
+    assert check_api_key(conn, plain) is None
 
 
 # --- фаза 4: приёмка, время, отпуск, передача ----------------------------

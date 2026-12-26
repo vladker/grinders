@@ -825,3 +825,39 @@ async def test_board_guest_link_and_start():
     token = link.split("start=g", 1)[1].split("\n", 1)[0].strip()
     await layer.cmd_start(msg(bot, "/start", user_id=77), bot, args(f"g{token}"))
     assert board.role_of(conn, 77, 1) == "viewer"
+
+
+# --- фаза 6: вебхуки и api-ключи ------------------------------------------
+
+
+def _task_event(conn, kind: str) -> None:
+    with tx(conn):
+        lifecycle.queue_webhooks(conn, 1, kind)
+
+
+async def test_hook_command_and_queue():
+    conn, bot, _ = fresh()
+    await layer.cmd_hook(msg(bot, "/hook"), bot, args("add https://example.com/h create,close"))
+    hooks = lifecycle.list_webhooks(conn, 1)
+    assert hooks
+    assert hooks[0]["events"] == "create,close"
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    _task_event(conn, "create")
+    _task_event(conn, "move")  # не подписан — в очереди не окажется
+    assert len(lifecycle.pending_deliveries(conn, 10)) == 1
+    await layer.cmd_hook(msg(bot, "/hook"), bot, args(f"del {int(hooks[0]['id'])}"))
+    assert lifecycle.list_webhooks(conn, 1) == []
+
+
+async def test_apikey_command_and_check():
+    conn, bot, session = fresh()
+    await layer.cmd_apikey(msg(bot, "/apikey"), bot, args("create Аналитика"))
+    text = sent_texts(session)[-1]
+    plain = text.split("<code>")[1].split("</code>")[0]
+    assert plain.startswith("tgk_")
+    key = board.check_api_key(conn, plain)
+    assert key is not None
+    assert key["scopes"] == "read"
+    assert board.check_api_key(conn, plain + "х") is None
+    await layer.cmd_apikey(msg(bot, "/apikey"), bot, args(f"del {int(key['id'])}"))
+    assert board.check_api_key(conn, plain) is None
