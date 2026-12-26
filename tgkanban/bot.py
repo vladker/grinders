@@ -55,6 +55,7 @@ MY_COMMANDS = [
     BotCommand(command="prio", description="приоритет задачи"),
     BotCommand(command="due", description="срок задачи"),
     BotCommand(command="note", description="комментарий к задаче"),
+    BotCommand(command="back", description="вернуть задачу выдавшему: /back 12 причина"),
     BotCommand(command="theme", description="тема задачи: /theme 12 Название"),
     BotCommand(command="themes", description="темы области: список с прогрессом"),
     BotCommand(command="labels", description="ярлыки области: словарь и цвета"),
@@ -182,6 +183,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🗂 тема", callback_data=f"thb:{t['id']}"),
             InlineKeyboardButton(text="🔁 повтор", callback_data=f"rp:{t['id']}"),
             InlineKeyboardButton(text="🔎 приёмка", callback_data=f"ac:{t['id']}"),
+            InlineKeyboardButton(text="↩ вернуть", callback_data=f"bk:{t['id']}"),
             InlineKeyboardButton(text="⏰ завтра", callback_data=f"du:{t['id']}:завтра"),
             InlineKeyboardButton(text="🔗 ссылка", callback_data=f"lk:{t['id']}"),
         ]
@@ -884,6 +886,33 @@ async def cmd_assign(message: Message, bot: Bot, command: CommandObject) -> None
     await mutate(message, bot, _assign_and_notice, task_id)
 
 
+@router.message(Command("back"))
+async def cmd_back(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Вернуть задачу выдавшему (автору): /back 12 [причина — станет заметкой]."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    args = (command.args or "").split(None, 1)
+    if not args:
+        await message.answer("/back 12 жду доступ к тестам — вернуть задачу выдавшему")
+        return
+    task_id, who = _id_of(args[0]), int(ctx.who.id)
+    reason = args[1].strip() if len(args) > 1 else ""
+
+    def _back_and_notice() -> None:
+        task, _moved = board.return_task(st().conn, task_id, who, reason or None)
+        creator = int(task["created_by"])
+        if creator != who:
+            lifecycle.enqueue(
+                st().conn, creator, "back",
+                {"task": task_id, "title": task["title"], "actor": board.display_name(st().conn, who),
+                 "reason": reason},
+                task_id,
+            )
+
+    await mutate(message, bot, _back_and_notice, task_id)
+
+
 @router.message(Command("block"))
 async def cmd_block(message: Message, bot: Bot, command: CommandObject) -> None:
     ctx = await scope(message)
@@ -1410,6 +1439,17 @@ async def _accept_text(message: Message, bot: Bot, chat_id: int, action: str, te
         return
     flow_clear(chat_id)
     await _set_accept_answer(message, bot, task_id, int(ctx.who.id), text)
+
+
+async def _back_text(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
+    """Ответ на вопрос «зачем возвращаешь» с кнопки ↩."""
+    task_id = int(action.split(":", 1)[1])
+    flow_clear(chat_id)
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        await message.answer("отменил", reply_markup=menu_main())
+        return
+    reason = "" if text.lower() in ("вернуть", "без причины") else text
+    await run_command(message, bot, "back", f"{task_id} {reason}".strip())
 
 
 @router.message(Command("est"))
@@ -2566,6 +2606,15 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             )
             await cb.answer("ждём заказчика приёмки")
             return
+        if head == "bk":
+            flow_set(chat_id, f"bkn:{int(rest)}")
+            await bot.send_message(
+                chat_id,
+                f"вернуть #{int(rest)} выдавшему? напиши причину — она станет заметкой "
+                "(или «отмена») — можно и без причины: просто напиши «вернуть»",
+            )
+            await cb.answer("ждём причину возврата")
+            return
         task_id, tail = _split_tail(rest)
         if head == "mv":
             await _cb_action(cb, bot, lambda: board.move_task(st().conn, task_id, who, step=int(tail or "1")))
@@ -3045,6 +3094,9 @@ async def on_text(message: Message, bot: Bot) -> None:
         return
     if str(row["action"]).startswith("apn:"):
         await _accept_text(message, bot, chat_id, str(row["action"]), text)
+        return
+    if str(row["action"]).startswith("bkn:"):
+        await _back_text(message, bot, chat_id, str(row["action"]), text)
         return
     prompt = ASKS.get(str(row["action"]))
     flow_clear(chat_id)
@@ -4040,6 +4092,7 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "prio": cmd_prio,
     "due": cmd_due,
     "assign": cmd_assign,
+    "back": cmd_back,
     "block": cmd_block,
     "unblock": cmd_unblock,
     "depends": cmd_depends,

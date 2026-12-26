@@ -710,6 +710,27 @@ async def test_assign_and_mention_queue_notices():
     assert all(int(r["user_id"]) == 2 for r in conn.execute("SELECT user_id FROM notifications"))
 
 
+async def test_back_returns_task_to_creator():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сделать"))
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("1 @ivan"))
+    await layer.cmd_back(msg(bot, "/back", user_id=2), bot, args("1 не моё, нужен доступ"))
+    assert int(board.get_task(conn, 1)["assignee_id"]) == 1
+    assert any("нужен доступ" in str(n["body"]) for n in board.notes_of(conn, 1))
+    rows = conn.execute("SELECT kind, user_id FROM notifications").fetchall()
+    assert ("back", 1) in [(r["kind"], int(r["user_id"])) for r in rows]
+
+
+async def test_back_button_flow_asks_reason():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сделать"))
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("1 @ivan"))
+    await layer.on_callback(callback(bot, "bk:1", user_id=2), bot)
+    await layer.on_text(msg(bot, "нужен доступ", user_id=2), bot)
+    assert int(board.get_task(conn, 1)["assignee_id"]) == 1
+    assert any("нужен доступ" in str(n["body"]) for n in board.notes_of(conn, 1))
+
+
 async def test_notify_command_switches_pref():
     conn, bot, session = fresh()
     await layer.cmd_notify(msg(bot, "/notify"), args("standup 09:30"))

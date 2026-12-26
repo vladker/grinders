@@ -99,6 +99,7 @@ from tgkanban.board import (
     rename_board,
     rename_label,
     rename_team,
+    return_task,
     revoke_api_key,
     role_of,
     run_view,
@@ -952,6 +953,38 @@ def test_api_keys_roundtrip(conn):
     with tx(conn):
         assert revoke_api_key(conn, int(made["id"]), ROOT) == "Superset"
     assert check_api_key(conn, plain) is None
+
+
+# --- возврат задачи выдавшему -------------------------------------------
+
+
+def test_return_task_executor_to_creator(conn):
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="не твоё")["id"]
+        assign(conn, int(t), ROOT, ANNA)
+        move_task(conn, int(t), ANNA, to="doing")
+    with tx(conn):
+        made, moved = return_task(conn, int(t), ANNA, "нужен доступ к стенду")
+    assert int(made["assignee_id"]) == ROOT
+    assert moved is True
+    assert column(conn, int(made["column_id"]))["slug"] == "queue"
+    notes = notes_of(conn, int(t))
+    assert notes
+    assert "стенду" in str(notes[-1]["body"])
+
+
+def test_return_task_third_party_needs_power(conn):
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+        inv = invite(conn, 1, BOB, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), BOB)
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="чужое")["id"]
+        assign(conn, int(t), ROOT, ANNA)
+    with pytest.raises(Forbidden), tx(conn):
+        return_task(conn, int(t), BOB)
 
 
 # --- фаза 4: приёмка, время, отпуск, передача ----------------------------

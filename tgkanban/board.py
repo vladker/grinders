@@ -2323,6 +2323,42 @@ def assign(conn: sqlite3.Connection, task_id: int, actor_id: int, user_id: int |
     return get_task(conn, task_id)
 
 
+def return_task(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, reason: str | None = None
+) -> tuple[dict[str, Any], bool]:
+    """Вернуть дело выдавшему: исполнитель и помощник могут, остальные — нет.
+
+    Причина остаётся заметкой на карточке; задача сдвигается на колонку влево,
+    если правила переходов и WIP этого не запрещают.
+    """
+    t = get_task(conn, task_id)
+    if t["closed_at"] is not None:
+        raise BadInput("задача уже закрыта")
+    role = _actor_task_role(conn, t, actor_id)
+    if role not in ("executor", "helper"):
+        require(conn, actor_id, area_for_board(conn, int(t["board_id"])), "task.update.any")
+    if reason:
+        add_note(conn, task_id, actor_id, reason)
+    moved = False
+    cols = columns_of(conn, int(t["board_id"]))
+    index = next((i for i, c in enumerate(cols) if int(c["id"]) == int(t["column_id"])), -1)
+    if index > 0:
+        try:
+            move_task(conn, task_id, actor_id, step=-1)
+            moved = True
+        except (BadMove, WipLimit, Forbidden):
+            pass  # правила или WIP не пускают: колонка остаётся как есть
+    t = get_task(conn, task_id)
+    creator = int(t["created_by"])
+    if t["assignee_id"] is None or int(t["assignee_id"]) != creator:
+        _undo(conn, actor_id, t, "back")
+        conn.execute(
+            "UPDATE tasks SET assignee_id = ?, updated_at = ? WHERE id = ?", (creator, now(), task_id)
+        )
+        _event(conn, task_id, actor_id, "assign", display_name(conn, creator))
+    return get_task(conn, task_id), moved
+
+
 def set_due(conn: sqlite3.Connection, task_id: int, actor_id: int, due_at: int | None) -> dict[str, Any]:
     t = _guard_edit(conn, task_id, actor_id)
     _undo(conn, actor_id, t, "due")
