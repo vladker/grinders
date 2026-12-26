@@ -190,6 +190,13 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
     )
     rows.append(
         [
+            InlineKeyboardButton(text="⏱ оценка", callback_data=f"es:{t['id']}"),
+            InlineKeyboardButton(text="⏳ время", callback_data=f"sp:{t['id']}"),
+            InlineKeyboardButton(text="📤 человеку", callback_data=f"sh:{t['id']}"),
+        ]
+    )
+    rows.append(
+        [
             InlineKeyboardButton(text="⬆", callback_data=f"ro:{t['id']}:-1"),
             InlineKeyboardButton(text="⬇", callback_data=f"ro:{t['id']}:1"),
             InlineKeyboardButton(text="🏷 ярлык", callback_data=f"lb:{t['id']}"),
@@ -1027,6 +1034,17 @@ async def _status_answer(message: Message, bot: Bot, chat_id: int, action: str, 
         "отправил: комментарий лежит на задаче, заказчик уведомлён.\n"
         "по остальным задачам — жми кнопки в сообщении выше"
     )
+
+
+async def _task_text(message: Message, bot: Bot, chat_id: int, action: str, name: str) -> None:
+    """Однострочный ответ после кнопки карточки: «номер + текст» в команду."""
+    task_id = int(action.split(":", 1)[1])
+    flow_clear(chat_id)
+    text = (message.text or "").strip()
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        await message.answer("отменил", reply_markup=menu_main())
+        return
+    await run_command(message, bot, name, f"{task_id} {text}".strip())
 
 
 @router.message(Command("block"))
@@ -2742,6 +2760,17 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             )
             await cb.answer("ждём ответ по задаче")
             return
+        if head in ("es", "sp", "sh"):
+            task_id = int(rest)
+            flow_set(chat_id, f"{head}n:{task_id}")
+            ask = {
+                "es": f"сколько по оценке займёт #{task_id}? «2ч», «90м» или «нет» — снять",
+                "sp": f"сколько времени уже ушло на #{task_id}? например «1ч30м»",
+                "sh": f"кому отправить карточку #{task_id}? напиши @username",
+            }[head]
+            await bot.send_message(chat_id, ask)
+            await cb.answer("ждём ответ")
+            return
         task_id, tail = _split_tail(rest)
         if head == "mv":
             await _cb_action(cb, bot, lambda: board.move_task(st().conn, task_id, who, step=int(tail or "1")))
@@ -3050,6 +3079,17 @@ ASKS: dict[str, tuple[str, str, str]] = {
     "assign": ("исполнитель: номер и @username, например «12 @anna»", "assign", ""),
     "block": ("блокировка: номер и причина, например «12 ждём сервер»", "block", ""),
     "status": ("о ком спрашиваем? @username — или напиши «все», чтобы спросить каждого", "ask", ""),
+    "repeat": ("повтор: номер и правило — «12 каждый пн», «нет» — снять", "repeat", ""),
+    "est": ("оценка: номер и время — «12 2ч» · «90м» · «нет» — снять", "est", ""),
+    "spent": ("потрачено: номер и время — «12 1ч30м»", "spent", ""),
+    "back": ("возврат: номер и причина — «12 не моё, нужен доступ»", "back", ""),
+    "review": ("приёмка: номер и @username — «12 @anna» · «12 -» — снять", "review", ""),
+    "share": ("карточку в личку: номер и @username — «12 @anna»", "share", ""),
+    "away": ("отпуск до когда? например «09.02» · «нет» — снять", "away", ""),
+    "give": ("кто кому передаёт дела? например «@anna @ivan»", "give", ""),
+    "notify": (
+        "что с уведомлениями? «on», «off», «standup 09:30», «standup off»", "notify", ""
+    ),
     "label": ("ярлык: номер и имя, например «12 hotfix»", "label", ""),
     "check": ("пункт чек-листа: номер и текст, например «12 проверить на трёх машинах»", "check", "add"),
     "limit": ("лимит колонки: колонка и число, например «doing 3»", "limit", ""),
@@ -3107,13 +3147,37 @@ def menu_main() -> InlineKeyboardMarkup:
     return _kb(
         [
             [_btn("✏️ новая задача", "ask:new"), _btn("🧩 по шаблону", "tpl:start")],
-            [_btn("🎯 взять из очереди", "do:next"), _btn("🗂 темы", "do:themes")],
+            [
+                _btn("🛠 что-то поправить", "mn:tasks"),
+                _btn("🗂 темы", "do:themes"),
+                _btn("🎯 взять", "do:next"),
+            ],
             [_btn("📋 очередь", "do:show:queue"), _btn("👤 мои задачи", "do:mine")],
             [_btn("🔎 поиск", "ask:find"), _btn("⏰ застрявшие", "do:stale:5")],
+            [_btn("📊 где борд", "do:focus"), _btn("👥 загрузка людей", "do:load")],
+            [_btn("📅 сроки и вехи", "do:calendar"), _btn("🌡 heatmap", "do:pic:heat")],
             [_btn("👥 люди и роли", "mn:people"), _btn("🗂 доски и области", "mn:boards")],
             [_btn("📊 сводка", "do:digest"), _btn("📤 выгрузить", "do:export:csv")],
             [_btn("🖼 борд картинкой", "do:pic:"), _btn("💾 копия в файлы", "do:backup:")],
-            [_btn("↩️ отменить шаг", "do:undo"), _btn("❓ справка", "mn:help")],
+            [_btn("↩️ отменить шаг", "do:undo"), _btn("🗂 история отмен", "do:undo:list")],
+            [_btn("❓ справка", "mn:help")],
+        ]
+    )
+
+
+def menu_tasks() -> InlineKeyboardMarkup:
+    return _kb(
+        [
+            [_btn("➡️ переместить", "ask:move"), _btn("👤 назначить", "ask:assign")],
+            [_btn("📝 комментарий", "ask:note"), _btn("✅ чек-лист", "ask:check")],
+            [_btn("⏫ приоритет", "ask:prio"), _btn("⏰ срок", "ask:due")],
+            [_btn("⛔ блокировка", "ask:block"), _btn("🔁 повтор", "ask:repeat")],
+            [_btn("⏱ оценка", "ask:est"), _btn("⏳ потратил время", "ask:spent")],
+            [_btn("↩ вернуть", "ask:back"), _btn("🔎 приёмка", "ask:review")],
+            [_btn("🏷 ярлык", "ask:label"), _btn("📏 лимит колонки", "ask:limit")],
+            [_btn("📌 закрепить колонку", "ask:pin"), _btn("📤 карточку человеку", "ask:share")],
+            [_btn("🏷 словарь ярлыков", "do:labels"), _btn("🗂 типы задач", "do:type")],
+            [_btn("⬅ назад", "mn:root")],
         ]
     )
 
@@ -3125,6 +3189,8 @@ def menu_people() -> InlineKeyboardMarkup:
             [_btn("🎭 выдать роль", "ask:role"), _btn("🏷 создать команду", "ask:team")],
             [_btn("👥 команда для всех", "ask:teamall"), _btn("⬅ назад", "mn:root")],
             [_btn("❓ спросить про задачи", "ask:status")],
+            [_btn("🏖 я в отпуске", "ask:away"), _btn("🤝 передать дела", "ask:give")],
+            [_btn("🔔 мои уведомления", "ask:notify")],
         ]
     )
 
@@ -3166,7 +3232,11 @@ async def _menu_action(cb: CallbackQuery, bot: Bot, head: str, rest: str) -> Non
         await cb.answer()
         return
     if head == "mn":
-        if rest == "people":
+        if rest == "tasks":
+            await message.edit_text(
+                "что делаем с задачей? номер — в начале ответа", reply_markup=menu_tasks()
+            )
+        elif rest == "people":
             await message.edit_text("люди и роли", reply_markup=menu_people())
         elif rest == "boards":
             await message.edit_text("доски и области", reply_markup=menu_boards())
@@ -3230,6 +3300,10 @@ async def on_text(message: Message, bot: Bot) -> None:
     if str(row["action"]).startswith("aqa:"):
         await _status_answer(message, bot, chat_id, str(row["action"]), text)
         return
+    for mark, name in (("esn:", "est"), ("spn:", "spent"), ("shn:", "share")):
+        if str(row["action"]).startswith(mark):
+            await _task_text(message, bot, chat_id, str(row["action"]), name)
+            return
     prompt = ASKS.get(str(row["action"]))
     flow_clear(chat_id)
     if prompt is None or text.lower() in ("отмена", "cancel", "/cancel"):

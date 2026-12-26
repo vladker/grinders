@@ -776,6 +776,22 @@ async def test_ask_all_asks_every_assignee():
     assert any("спросил 2 чел." in t for t in sent_texts(session))
 
 
+async def test_menu_buttons_time_and_overview():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    await layer.on_callback(callback(bot, "es:1"), bot)
+    await layer.on_text(msg(bot, "2ч"), bot)
+    assert int(board.get_task(conn, 1)["planned_min"]) == 120
+    await layer.on_callback(callback(bot, "sp:1"), bot)
+    await layer.on_text(msg(bot, "30м"), bot)
+    assert int(board.get_task(conn, 1)["spent_min"]) == 30
+    await layer.on_callback(callback(bot, "do:focus"), bot)
+    assert any("Где борд сейчас" in t for t in sent_texts(session))
+    await layer.on_callback(callback(bot, "ask:away"), bot)
+    await layer.on_text(msg(bot, "09.02"), bot)
+    assert board.on_vacation(conn, 1, now())
+
+
 async def test_review_button_and_gate():
     conn, bot, _ = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("релиз"))
