@@ -16,10 +16,12 @@ from tgkanban.board import (
     accept_invite,
     add_area_member,
     add_check,
+    add_default_columns,
     add_label,
     add_note,
     add_participant,
     add_spent,
+    add_transition,
     archive_area,
     archive_board,
     archive_task,
@@ -33,6 +35,7 @@ from tgkanban.board import (
     checks_of,
     close_task,
     close_theme,
+    column,
     column_tasks,
     create_area,
     create_board,
@@ -41,6 +44,7 @@ from tgkanban.board import (
     create_task,
     create_team,
     create_theme,
+    create_type,
     create_view,
     delete_area,
     delete_board,
@@ -50,6 +54,8 @@ from tgkanban.board import (
     delete_task,
     delete_team,
     delete_theme,
+    delete_transition,
+    delete_type,
     delete_view,
     depend,
     dependents_of,
@@ -59,6 +65,7 @@ from tgkanban.board import (
     get_task,
     helpers_of,
     invite,
+    join_by_token,
     join_team,
     kick,
     labels_of,
@@ -68,7 +75,10 @@ from tgkanban.board import (
     list_areas,
     list_boards,
     list_labels,
+    list_templates,
     list_themes,
+    list_transitions,
+    list_types,
     list_views,
     mark_theme_asked,
     members,
@@ -88,15 +98,18 @@ from tgkanban.board import (
     rename_team,
     role_of,
     run_view,
+    save_template,
     search,
     set_acceptance,
     set_due,
     set_estimate,
+    set_guest_link,
     set_label_color,
     set_priority,
     set_recurrence,
     set_role,
     set_task_theme,
+    set_task_type,
     set_theme_due,
     set_vacation,
     set_wip,
@@ -107,6 +120,7 @@ from tgkanban.board import (
     toggle_check,
     transfer_owner,
     transfer_tasks,
+    type_of,
     unarchive_area,
     unarchive_board,
     unarchive_task,
@@ -114,6 +128,7 @@ from tgkanban.board import (
     undo_history,
     undo_last,
     unlink,
+    use_template,
 )
 from tgkanban.db import connect, migrate, now, schema_version, tx
 from tgkanban.times import next_occurrence, parse_recurrence
@@ -145,12 +160,13 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 7
+    assert schema_version(conn) == 8
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "planned_min" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "accept_by_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    assert "guest_token" in [r[1] for r in conn.execute("PRAGMA table_info(boards)")]
     assert "due_at" in [r[1] for r in conn.execute("PRAGMA table_info(themes)")]
     assert "vacation" in [r[1] for r in conn.execute("PRAGMA table_info(area_members)")]
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -924,7 +940,112 @@ def test_vacation_and_transfer(conn):
     assert not on_vacation(conn, BOB, now())
 
 
-def test_estimate_and_spent(conn):
+# --- фаза 5: типы, шаблоны, правила переходов, гостевая ссылка -----------
+
+
+def test_task_types_crud(conn):
+    with tx(conn):
+        made = create_type(conn, 1, ROOT, "Отчёт")
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="сводка")["id"]
+        set_task_type(conn, t, ROOT, int(made["id"]))
+    assert type_of(conn, t) == "Отчёт"
+    assert [i["name"] for i in list_types(conn, 1)] == ["Отчёт"]
+    with pytest.raises(BadInput), tx(conn):
+        delete_type(conn, int(made["id"]), ROOT)  # на типе открытая задача
+    with tx(conn):
+        set_task_type(conn, t, ROOT, None)
+        assert delete_type(conn, int(made["id"]), ROOT) == "Отчёт"
+    assert type_of(conn, t) is None
+    with pytest.raises(Forbidden), tx(conn):
+        create_type(conn, 1, BOB, "Штатное")  # bob не руководитель
+
+
+def test_templates_save_and_use(conn):
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+        t = create_task(
+            conn, board_id=BOARD, actor_id=ROOT, title="командировка в москву",
+            notes="согласовать бюджет", labels=("финансы",),
+        )["id"]
+        add_check(conn, t, "билеты", ROOT)
+        save_template(conn, t, ROOT, "Командировка")
+    tpls = list_templates(conn, 1)
+    assert len(tpls) == 1
+    assert tpls[0]["fields"]["labels"] == ["финансы"]
+    with tx(conn):
+        born = use_template(conn, int(tpls[0]["id"]), ANNA, BOARD)
+    assert born["title"] == "командировка в москву"
+    assert born["notes"] == "согласовать бюджет"
+    assert [c["text"] for c in checks_of(conn, int(born["id"]))] == ["билеты"]
+    assert labels_of(conn, int(born["id"])) == ["финансы"]
+    with tx(conn):
+        other = use_template(conn, int(tpls[0]["id"]), ANNA, BOARD, "в питер")
+    assert other["title"] == "в питер"
+
+
+def test_flow_rules_gate_moves(conn):
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+        inv = invite(conn, 1, BOB, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), BOB)
+        add_transition(conn, BOARD, ROOT, "queue", "doing", "исполнитель")
+    rules = list_transitions(conn, BOARD)
+    assert rules
+    assert rules[0]["role"] == "executor"
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="нельзя мне")["id"]
+    with pytest.raises(Forbidden), tx(conn):
+        move_task(conn, t, ANNA, to="doing")  # не исполнитель
+    with tx(conn):
+        assign(conn, t, ROOT, ANNA)
+        move_task(conn, t, ANNA, to="doing")
+    assert column(conn, int(get_task(conn, t)["column_id"]))["slug"] == "doing"
+    with tx(conn):  # автор правила может двигать всегда, менеджер — тоже
+        t2 = create_task(conn, board_id=BOARD, actor_id=ROOT, title="автор может")["id"]
+        move_task(conn, t2, ROOT, to="doing")
+    with tx(conn):
+        for item in list_transitions(conn, BOARD):
+            delete_transition(conn, int(item["id"]), ROOT)
+    assert list_transitions(conn, BOARD) == []
+    with tx(conn):
+        t3 = create_task(conn, board_id=BOARD, actor_id=ROOT, title="свободно")["id"]
+        move_task(conn, t3, BOB, to="doing")
+
+
+def test_guest_link_join(conn):
+    with tx(conn):
+        token = set_guest_link(conn, BOARD, ROOT, True)
+    assert token
+    assert join_by_token(conn, VERA, token) is not None
+    assert role_of(conn, VERA, 1) == "viewer"
+    assert join_by_token(conn, VERA, "не-токен") is None
+    with tx(conn):
+        assert set_guest_link(conn, BOARD, ROOT, False) is None
+    assert join_by_token(conn, BOB, token) is None
+
+
+def test_cross_board_dependency(conn):
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+        second = create_board(conn, 1, "Вторая", ROOT)
+        add_default_columns(conn, int(second["id"]))
+        t1 = create_task(conn, board_id=BOARD, actor_id=ROOT, title="ждущая")["id"]
+        rows = conn.execute(
+            "SELECT id FROM columns WHERE board_id = ? AND slug = 'queue'", (int(second["id"]),)
+        ).fetchall()
+        t2 = conn.execute(
+            "INSERT INTO tasks (board_id, column_id, title, priority, created_by, position, "
+            "created_at, updated_at) VALUES (?, ?, 'блокер', 1, ?, 1, ?, ?) RETURNING id",
+            (int(second["id"]), int(rows[0]["id"]), ROOT, now(), now()),
+        ).fetchone()[0]
+        depend(conn, t1, int(t2), ROOT)
+    assert [int(b["id"]) for b in blockers_of(conn, t1)] == [int(t2)]
+    with tx(conn):
+        close_task(conn, int(t2), ROOT)
+    assert [b for b in blockers_of(conn, t1) if b["closed_at"] is None] == []
     with tx(conn):
         t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="работа")["id"]
         set_estimate(conn, t, ROOT, 120)

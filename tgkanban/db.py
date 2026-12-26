@@ -620,8 +620,13 @@ _V7 = """
 ALTER TABLE tasks ADD COLUMN accept_by_id INTEGER REFERENCES users(tg_user_id) ON DELETE SET NULL;
 """
 
+# v8: гостевая ссылка на борд — токен, по нему входят наблюдателем.
+_V8 = """
+ALTER TABLE boards ADD COLUMN guest_token TEXT;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
-    (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7),
+    (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7), (8, _V8),
 )
 
 

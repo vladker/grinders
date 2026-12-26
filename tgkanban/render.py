@@ -86,6 +86,7 @@ def card_text(
     recurrence: str | None = None,
     accept: str | None = None,
     effort: str | None = None,
+    type_name: str | None = None,
 ) -> str:
     """Карточка задачи: то, что человек читает с телефона."""
     icon = KIND_ICON.get(str(column["kind"]), "📄")
@@ -103,6 +104,8 @@ def card_text(
         lines.append(f"⛔ {esc(task['blocked_reason'])}")
     if theme:
         lines.append(f"🗂 <b>тема:</b> {esc(theme)}")
+    if type_name:
+        lines.append(f"🏷 тип: {esc(type_name)}")
     if recurrence:
         lines.append(f"🔁 повтор: {esc(recurrence)}")
     if accept:
@@ -452,6 +455,18 @@ def help_text() -> str:
             "/away 20.01 — отпуск: напоминания ждут · /away нет — снять · "
             "/give @anna @ivan — передать все открытые дела · "
             "/bulk close 3 5 7 · /bulk move в_работе 3 · /bulk assign @ivan 3 · /bulk prio высокий 3",
+        ),
+        (
+            "типы и шаблоны",
+            "/type — список · /type create Bug · /type 12 bug — тип на задаче · /type del Bug · "
+            "/tpl save 12 Командировка — сохранить образец · /tpl Командировка — родить задачу · "
+            "/tpl del Командировка",
+        ),
+        (
+            "правила и ссылка",
+            "/flow — кто как двигает задачи · /flow add Очередь В_работе исполнитель · /flow del N · "
+            "/flow clear — снять всё · /board link Доска — гостевая ссылка (наблюдатель), "
+            "/board unlink Доска — выключить",
         ),
         ("связи", "/depends 12 8 · /depends 12 -8 — снять зависимость · /stale 5 · /find отчёт"),
         (

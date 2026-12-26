@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import sqlite3
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -1488,6 +1489,7 @@ def move_task(
         t = get_task(conn, task_id)
     if target["kind"] == "blocked" and not t["blocked_reason"]:
         raise BadInput("в колонке «Блок» нужна причина: /block " + str(task_id) + " «ждём доступ к тестам»")
+    _check_flow(conn, t, current, target, actor_id)
     _check_wip(conn, target)
     _undo(conn, actor_id, t, "move")
     conn.execute(
@@ -1628,6 +1630,312 @@ def transfer_tasks(
                      (int(to_id), now(), int(row["id"])))
         _event(conn, int(row["id"]), actor_id, "assign", display_name(conn, int(to_id)))
     return len(rows)
+
+
+# --- типы задач -----------------------------------------------------------
+
+
+def _slugify(name: str) -> str:
+    table = str.maketrans({
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
+        "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+        "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "ts",
+        "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu",
+        "я": "ya",
+    })
+    slug = str(name).strip().lower().translate(table)
+    slug = re.sub(r"[^a-z0-9]+", "-", slug).strip("-")
+    return slug or "тип"
+
+
+def create_type(
+    conn: sqlite3.Connection, area_id: int, actor_id: int, name: str
+) -> dict[str, Any]:
+    """Новый тип задач области."""
+    require(conn, actor_id, int(area_id), "wip.set")
+    title = str(name).strip()
+    if not title:
+        raise BadInput("название типа пустое")
+    cur = conn.execute(
+        "INSERT INTO task_types (area_id, slug, name, created_at) VALUES (?, ?, ?, ?)",
+        (int(area_id), _slugify(title), title, now()),
+    )
+    return dict(conn.execute("SELECT * FROM task_types WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def list_types(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT tt.*, "
+        "(SELECT COUNT(*) FROM tasks t WHERE t.type_id = tt.id AND t.closed_at IS NULL) AS open_tasks "
+        "FROM task_types tt WHERE tt.area_id = ? AND tt.archived_at IS NULL ORDER BY tt.name",
+        (int(area_id),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _pick_type(conn: sqlite3.Connection, area_id: int, ref: str) -> dict[str, Any]:
+    ref = str(ref).strip().lower()
+    for item in list_types(conn, area_id):
+        if str(item["name"]).lower() == ref or str(item["slug"]) == ref:
+            return item
+    raise NotFound(f"нет типа «{ref}»")
+
+
+def delete_type(conn: sqlite3.Connection, type_id: int, actor_id: int) -> str:
+    row = conn.execute("SELECT * FROM task_types WHERE id = ?", (int(type_id),)).fetchone()
+    if row is None:
+        raise NotFound("нет такого типа")
+    require(conn, actor_id, int(row["area_id"]), "wip.set")
+    used = conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE type_id = ? AND closed_at IS NULL", (int(type_id),)
+    ).fetchone()[0]
+    if used:
+        raise BadInput(f"на типе ещё {used} открытых задач")
+    conn.execute("DELETE FROM task_types WHERE id = ?", (int(type_id),))
+    return str(row["name"])
+
+
+def set_task_type(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, type_id: int | None
+) -> dict[str, Any]:
+    """Тип задачи; None снимает."""
+    _guard_edit(conn, task_id, actor_id)
+    if type_id is not None and conn.execute(
+        "SELECT 1 FROM task_types WHERE id = ? AND archived_at IS NULL", (int(type_id),)
+    ).fetchone() is None:
+        raise NotFound("нет такого типа")
+    conn.execute("UPDATE tasks SET type_id = ?, updated_at = ? WHERE id = ?",
+                 (type_id, now(), int(task_id)))
+    name = "" if type_id is None else str(conn.execute(
+        "SELECT name FROM task_types WHERE id = ?", (int(type_id),)
+    ).fetchone()["name"])
+    _event(conn, int(task_id), actor_id, "type", name)
+    return get_task(conn, task_id)
+
+
+def type_of(conn: sqlite3.Connection, task_id: int) -> str | None:
+    row = conn.execute(
+        "SELECT tt.name FROM task_types tt JOIN tasks t ON t.type_id = tt.id WHERE t.id = ?",
+        (int(task_id),),
+    ).fetchone()
+    return None if row is None else str(row["name"])
+
+
+# --- сохраняемые шаблоны ---------------------------------------------------
+
+
+def save_template(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, name: str
+) -> dict[str, Any]:
+    """Задача становится шаблоном области: заголовок, описание, ярлыки, чек-лист."""
+    t = get_task(conn, task_id)
+    area_id = area_for_board(conn, int(t["board_id"]))
+    require(conn, actor_id, area_id, "task.create")
+    title = str(name).strip()
+    if not title:
+        raise BadInput("название шаблона пустое")
+    fields = {
+        "title": str(t["title"]),
+        "notes": t["notes"],
+        "description": t["description"],
+        "priority": int(t["priority"] or 1),
+        "labels": labels_of(conn, int(task_id)),
+        "checks": [str(c["text"]) for c in checks_of(conn, int(task_id))],
+    }
+    theme_row = (
+        conn.execute("SELECT title FROM themes WHERE id = ?", (t["theme_id"],)).fetchone()
+        if t["theme_id"] is not None else None
+    )
+    if theme_row is not None:
+        fields["theme"] = str(theme_row["title"])
+    conn.execute(
+        "INSERT INTO templates (area_id, name, fields, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+        (area_id, title, json.dumps(fields, ensure_ascii=False), int(actor_id), now()),
+    )
+    return dict(conn.execute(
+        "SELECT * FROM templates WHERE area_id = ? AND name = ?", (area_id, title)
+    ).fetchone())
+
+
+def list_templates(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
+    out = []
+    for row in conn.execute(
+        "SELECT * FROM templates WHERE area_id = ? AND archived_at IS NULL ORDER BY name",
+        (int(area_id),),
+    ):
+        item = dict(row)
+        item["fields"] = json.loads(item["fields"] or "{}")
+        out.append(item)
+    return out
+
+
+def _pick_template(conn: sqlite3.Connection, area_id: int, ref: str) -> dict[str, Any]:
+    ref = str(ref).strip().lower()
+    for item in list_templates(conn, area_id):
+        if str(item["name"]).lower() == ref:
+            return item
+    raise NotFound(f"нет шаблона «{ref}»")
+
+
+def delete_template(conn: sqlite3.Connection, tpl_id: int, actor_id: int) -> str:
+    row = conn.execute("SELECT * FROM templates WHERE id = ?", (int(tpl_id),)).fetchone()
+    if row is None:
+        raise NotFound("нет такого шаблона")
+    if int(row["created_by"]) != int(actor_id):
+        require(conn, actor_id, int(row["area_id"]), "wip.set")
+    conn.execute("DELETE FROM templates WHERE id = ?", (int(tpl_id),))
+    return str(row["name"])
+
+
+def use_template(
+    conn: sqlite3.Connection, tpl_id: int, actor_id: int, board_id: int,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Шаблон рождает задачу: поля и ярлыки те же, исполнитель не назначается."""
+    tpl = conn.execute("SELECT * FROM templates WHERE id = ?", (int(tpl_id),)).fetchone()
+    if tpl is None:
+        raise NotFound("нет такого шаблона")
+    area_id = area_for_board(conn, int(board_id))
+    if int(tpl["area_id"]) != int(area_id):
+        raise BadInput("шаблон из другой области")
+    require(conn, actor_id, int(area_id), "task.create")
+    fields = json.loads(tpl["fields"] or "{}")
+    new_title = (title or "").strip() or str(fields.get("title") or tpl["name"])
+    task = create_task(
+        conn, board_id=int(board_id), actor_id=int(actor_id), title=new_title,
+        notes=fields.get("notes"), priority=int(fields.get("priority") or 1),
+        labels=tuple(fields.get("labels") or ()),
+    )
+    task_id = int(task["id"])
+    if fields.get("description"):
+        set_description(conn, task_id, int(actor_id), str(fields["description"]))
+    for text in fields.get("checks") or ():
+        add_check(conn, task_id, str(text), int(actor_id))
+    theme_name = fields.get("theme")
+    if theme_name:
+        existing = conn.execute(
+            "SELECT id FROM themes WHERE area_id = ? AND title = ?", (int(area_id), str(theme_name))
+        ).fetchone()
+        theme_id = int(existing["id"]) if existing else int(
+            create_theme(conn, area_id=int(area_id), actor_id=int(actor_id), title=str(theme_name))["id"]
+        )
+        set_task_theme(conn, task_id, int(actor_id), theme_id)
+    _event(conn, task_id, int(actor_id), "tpl", str(tpl["name"]))
+    return get_task(conn, task_id)
+
+
+# --- правила переходов ------------------------------------------------------
+
+
+def list_transitions(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT ft.id, f.name AS from_name, t.name AS to_name, ft.role, ft.action "
+        "FROM flow_transitions ft "
+        "JOIN columns f ON f.id = ft.from_column JOIN columns t ON t.id = ft.to_column "
+        "WHERE ft.board_id = ? ORDER BY f.position, t.position",
+        (int(board_id),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_transition(
+    conn: sqlite3.Connection, board_id: int, actor_id: int,
+    from_ref: str, to_ref: str, role: str, action: str = "move",
+) -> dict[str, Any]:
+    """Разрешает переход from->to участникам с ролью role (owner/executor/helper/watcher)."""
+    require(conn, actor_id, area_for_board(conn, int(board_id)), "column.manage")
+    role_map = {"owner": "owner", "автор": "owner", "executor": "executor", "исполнитель": "executor",
+                "helper": "helper", "помощник": "helper", "watcher": "watcher", "наблюдатель": "watcher"}
+    if role.lower() not in role_map:
+        raise BadInput("роли: автор, исполнитель, помощник, наблюдатель")
+    current = pick_column(conn, int(board_id), from_ref)
+    target = pick_column(conn, int(board_id), to_ref)
+    conn.execute(
+        "INSERT OR IGNORE INTO flow_transitions "
+        "(board_id, from_column, to_column, role, action, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (int(board_id), int(current["id"]), int(target["id"]), role_map[role.lower()], action, now()),
+    )
+    return {"from": str(current["name"]), "to": str(target["name"]), "role": role_map[role.lower()]}
+
+
+def delete_transition(conn: sqlite3.Connection, trans_id: int, actor_id: int) -> None:
+    row = conn.execute("SELECT * FROM flow_transitions WHERE id = ?", (int(trans_id),)).fetchone()
+    if row is None:
+        raise NotFound("нет такого правила")
+    require(conn, actor_id, area_for_board(conn, int(row["board_id"])), "column.manage")
+    conn.execute("DELETE FROM flow_transitions WHERE id = ?", (int(trans_id),))
+
+
+def _actor_task_role(conn: sqlite3.Connection, t: dict[str, Any], actor_id: int) -> str:
+    """Роль человека применительно к задаче — для правил переходов."""
+    if int(t["created_by"]) == int(actor_id):
+        return "owner"
+    if t["assignee_id"] is not None and int(t["assignee_id"]) == int(actor_id):
+        return "executor"
+    if _is_helper(conn, int(t["id"]), int(actor_id)):
+        return "helper"
+    return "watcher"
+
+
+def _check_flow(
+    conn: sqlite3.Connection, t: dict[str, Any], current: dict, target: dict, actor_id: int
+) -> None:
+    """Если для перехода заданы правила — пускать только разрешённые роли."""
+    rows = conn.execute(
+        "SELECT role FROM flow_transitions WHERE board_id = ? AND from_column = ? AND to_column = ? "
+        "AND action = 'move'",
+        (int(t["board_id"]), int(current["id"]), int(target["id"])),
+    ).fetchall()
+    if not rows:
+        return
+    role = _actor_task_role(conn, t, actor_id)
+    allowed = {str(r["role"]) for r in rows}
+    if "watcher" in allowed:  # наблюдателю можно всё — правило для всех
+        return
+    if role not in allowed and role_of(conn, actor_id, area_for_board(conn, int(t["board_id"]))) not in (
+        "manager",
+        "admin",
+        "owner",
+    ):
+        names = ", ".join(sorted(allowed))
+        raise Forbidden(f"этот переход разрешён только ролям: {names}")
+
+
+# --- гостевая ссылка --------------------------------------------------------
+
+
+def set_guest_link(conn: sqlite3.Connection, board_id: int, actor_id: int, on: bool) -> str | None:
+    """Включает/выключает гостевую ссылку борда; возвращает токен или None."""
+    require(conn, actor_id, area_for_board(conn, int(board_id)), "column.manage")
+    if not on:
+        conn.execute("UPDATE boards SET guest_token = NULL WHERE id = ?", (int(board_id),))
+        return None
+    row = conn.execute("SELECT guest_token FROM boards WHERE id = ?", (int(board_id),)).fetchone()
+    if row is not None and row["guest_token"]:
+        return str(row["guest_token"])
+    token = secrets.token_urlsafe(9)
+    conn.execute("UPDATE boards SET guest_token = ? WHERE id = ?", (token, int(board_id)))
+    return token
+
+
+def join_by_token(conn: sqlite3.Connection, user_id: int, token: str) -> dict[str, Any] | None:
+    """Гость входит по ссылке: становится наблюдателем области борда."""
+    row = conn.execute(
+        "SELECT b.* FROM boards b WHERE b.guest_token = ? AND b.archived_at IS NULL",
+        (str(token),),
+    ).fetchone()
+    if row is None:
+        return None
+    area_id = int(row["area_id"])
+    exists = conn.execute(
+        "SELECT role FROM area_members WHERE area_id = ? AND user_id = ?", (area_id, int(user_id))
+    ).fetchone()
+    if exists is None:
+        conn.execute(
+            "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (?, ?, 'viewer', ?)",
+            (area_id, int(user_id), now()),
+        )
+    return dict(row)
 
 
 # --- повторяющиеся задачи ----------------------------------------------

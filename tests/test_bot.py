@@ -779,3 +779,49 @@ async def test_bulk_close_reports_each_task():
     assert "#2 ок" in last
     assert "#99" in last
     assert board.get_task(conn, 1)["closed_at"] is not None
+
+
+# --- фаза 5: типы, шаблоны, переходы, гость --------------------------------
+
+
+async def test_type_command_flow():
+    conn, bot, session = fresh()
+    await layer.cmd_type(msg(bot, "/type"), bot, args("create Отчёт"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сводка"))
+    await layer.cmd_type(msg(bot, "/type"), bot, args("1 отчёт"))
+    assert board.type_of(conn, 1) == "Отчёт"
+    await layer.cmd_type(msg(bot, "/type"), bot, args(""))
+    assert "Отчёт" in sent_texts(session)[-1]
+
+
+async def test_template_save_and_birth():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("командировка"))
+    await layer.cmd_tpl(msg(bot, "/tpl"), bot, args("save 1 Командировка"))
+    await layer.cmd_tpl(msg(bot, "/tpl"), bot, args("Командировка"))
+    assert board.get_task(conn, 2)["title"] == "командировка"
+
+
+async def test_flow_add_blocks_stranger():
+    conn, bot, _ = fresh()
+    await layer.cmd_invite(msg(bot, "/invite"), bot, args("@ivan"))
+    with tx(conn):
+        inv = conn.execute("SELECT id FROM invites ORDER BY id DESC LIMIT 1").fetchone()
+        board.accept_invite(conn, int(inv["id"]), 2)
+    await layer.cmd_flow(msg(bot, "/flow"), bot, args("add очередь в_работе исполнитель"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("чужая"))
+    with tx(conn):
+        board.assign(conn, 1, 1, 1)
+    with pytest.raises(board.Forbidden), tx(conn):
+        board.move_task(conn, 1, 2, to="doing")
+
+
+async def test_board_guest_link_and_start():
+    conn, bot, session = fresh()
+    await layer.cmd_board(msg(bot, "/board"), bot, args("link основной"))
+    link = sent_texts(session)[-1]
+    assert "https://t.me/" in link
+    assert "?start=g" in link
+    token = link.split("start=g", 1)[1].split("\n", 1)[0].strip()
+    await layer.cmd_start(msg(bot, "/start", user_id=77), bot, args(f"g{token}"))
+    assert board.role_of(conn, 77, 1) == "viewer"

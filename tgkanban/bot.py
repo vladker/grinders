@@ -66,6 +66,8 @@ MY_COMMANDS = [
     BotCommand(command="review", description="приёмка: /review 12 @anna"),
     BotCommand(command="away", description="отпуск: /away 20.01"),
     BotCommand(command="bulk", description="массовые операции над задачами"),
+    BotCommand(command="type", description="типы задач: /type 12 bug"),
+    BotCommand(command="tpl", description="шаблоны задач: /tpl Название"),
     BotCommand(command="archive", description="архив задач: /archive, /archive 12"),
     BotCommand(command="views", description="сохранённые фильтры: список"),
     BotCommand(command="view", description="фильтр: создать, запустить, share"),
@@ -239,6 +241,7 @@ def card_view(t: dict[str, Any]) -> str:
         recurrence=recurrence_label(str(t["recurrence"])) if t.get("recurrence") else None,
         accept=None if t.get("accept_by_id") is None else board.display_name(conn, int(t["accept_by_id"])),
         effort=_effort_line(t),
+        type_name=board.type_of(conn, task_id),
     )
 
 
@@ -541,10 +544,25 @@ router = Router()
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, bot: Bot, command: CommandObject) -> None:
+    payload = (command.args or "").strip()
+    if payload.startswith("g") and len(payload) > 4 and message.from_user is not None:
+        person = message.from_user
+        board.ensure_user(st().conn, int(person.id), person.username, person.full_name)
+        with tx(st().conn):
+            joined = board.join_by_token(st().conn, int(person.id), payload[1:])
+        if joined is not None:
+            area = board.area(st().conn, int(joined["area_id"]))
+            await message.answer(
+                f"ты наблюдатель доски «{render.esc(str(joined['name']))}» "
+                f"в области «{render.esc(str(area['name']))}» — только чтение",
+                reply_markup=menu_main(),
+            )
+            return
+        await message.answer("ссылка не найдена — попроси новую у руководителя")
+        return
     ctx = await scope(message)
     if ctx is None:
         return
-    payload = (command.args or "").strip()
     if payload.startswith("task-"):
         await open_task_link(bot, message, int(payload[5:]), ctx)
         return
@@ -1577,6 +1595,154 @@ async def cmd_bulk(message: Message, bot: Bot, command: CommandObject) -> None:
         with contextlib.suppress(board.BoardError):
             await after_change(bot, task_id)
     await message.answer("\n".join(results))
+
+
+@router.message(Command("type"))
+async def cmd_type(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Типы задач: /type · /type create Bug · /type 12 bug · /type del Bug."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    who = int(ctx.who.id)
+    parts = (command.args or "").split(None, 1)
+    head = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    try:
+        if head == "create" and rest:
+            with tx(st().conn):
+                made = board.create_type(st().conn, ctx.area_id, who, rest)
+            await message.answer(f"тип «{render.esc(str(made['name']))}» заведён")
+            return
+        if head == "del" and rest:
+            found = board._pick_type(st().conn, ctx.area_id, rest)
+            with tx(st().conn):
+                name = board.delete_type(st().conn, int(found["id"]), who)
+            await message.answer(f"тип «{render.esc(name)}» удалён")
+            return
+        if parts and parts[0].isdigit():
+            task_id = int(parts[0])
+            ref = rest
+            type_id = None
+            if ref and ref.lower() not in ("-", "нет"):
+                type_id = int(board._pick_type(st().conn, ctx.area_id, ref)["id"])
+            with tx(st().conn):
+                board.set_task_type(st().conn, task_id, who, type_id)
+            await after_change(bot, task_id)
+            name = board.type_of(st().conn, task_id)
+            await message.answer(f"#{task_id}: тип — {render.esc(name)}" if name else f"#{task_id}: тип снят")
+            return
+        items = board.list_types(st().conn, ctx.area_id)
+    except (board.BoardError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    if not items:
+        await message.answer(
+            "типов нет: /type create Bug · /type 12 bug — повесить на задачу", reply_markup=menu_main()
+        )
+        return
+    lines = [
+        f"· <b>{render.esc(str(i['name']))}</b> ({i['slug']}) — {i['open_tasks']} открытых"
+        for i in items
+    ]
+    await message.answer("\n".join(lines), reply_markup=menu_main())
+
+
+@router.message(Command("tpl"))
+async def cmd_tpl(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Шаблоны: /tpl save 12 Название · /tpl Название · /tpl del Название."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    who = int(ctx.who.id)
+    parts = (command.args or "").split(None, 2)
+    head = parts[0].lower() if parts else ""
+    try:
+        if head == "save" and len(parts) > 2 and parts[1].isdigit():
+            with tx(st().conn):
+                made = board.save_template(st().conn, int(parts[1]), who, parts[2])
+            await message.answer(f"шаблон «{render.esc(str(made['name']))}» сохранён с #{parts[1]}")
+            return
+        if head == "del" and len(parts) > 1:
+            found = board._pick_template(st().conn, ctx.area_id, " ".join(parts[1:]))
+            with tx(st().conn):
+                name = board.delete_template(st().conn, int(found["id"]), who)
+            await message.answer(f"шаблон «{render.esc(name)}» удалён")
+            return
+        if head in ("", "list"):
+            items = board.list_templates(st().conn, ctx.area_id)
+            if not items:
+                await message.answer(
+                    "шаблонов нет: /tpl save 12 Командировка — сохранить задачу как образец",
+                    reply_markup=menu_main(),
+                )
+                return
+            lines = [f"· <b>{render.esc(str(i['name']))}</b> #{i['id']}" for i in items]
+            await message.answer("\n".join(lines), reply_markup=menu_main())
+            return
+        title = " ".join(parts[1:]) or None
+        found = board._pick_template(st().conn, ctx.area_id, parts[0])
+        with tx(st().conn):
+            made = board.use_template(st().conn, int(found["id"]), who, ctx.board_id, title)
+    except (board.BoardError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    await after_change(bot, int(made["id"]))
+    await message.answer(
+        f"из шаблона «{render.esc(str(found['name']))}» родилась #{made['id']} «"
+        f"{render.esc(str(made['title']))}»"
+    )
+
+
+@router.message(Command("flow"))
+async def cmd_flow(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Правила переходов: /flow · /flow add Очередь В_работе исполнитель · /flow del 3."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    who = int(ctx.who.id)
+    parts = (command.args or "").split()
+    head = parts[0].lower() if parts else ""
+    try:
+        if head == "add" and len(parts) >= 4:
+            role = parts[-1]
+            with tx(st().conn):
+                rule = board.add_transition(
+                    st().conn, ctx.board_id, who, parts[1], parts[2], role, "move"
+                )
+            await message.answer(
+                f"переход «{render.esc(rule['from'])} → {render.esc(rule['to'])}» "
+                f"теперь только для роли {render.esc(rule['role'])}"
+            )
+            return
+        if head == "del" and len(parts) > 1 and parts[1].isdigit():
+            with tx(st().conn):
+                board.delete_transition(st().conn, int(parts[1]), who)
+            await message.answer("правило снято")
+            return
+        if head in ("off", "clear"):
+            with tx(st().conn):
+                for item in board.list_transitions(st().conn, ctx.board_id):
+                    board.delete_transition(st().conn, int(item["id"]), who)
+            await message.answer("все правила сняты")
+            return
+        items = board.list_transitions(st().conn, ctx.board_id)
+    except (board.BoardError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    if not items:
+        await message.answer(
+            "правил нет — переходы свободные. /flow add Очередь В_работе исполнитель",
+            reply_markup=menu_main(),
+        )
+        return
+    lines = [
+        f"#{i['id']}: {render.esc(str(i['from_name']))} → {render.esc(str(i['to_name']))} "
+        f"— только {i['role']}"
+        for i in items
+    ]
+    await message.answer(
+        "\n".join(lines) + "\n/flow del N — снять · /flow clear — все", reply_markup=menu_main()
+    )
 
 
 @router.message(Command("export"))
@@ -2835,6 +3001,20 @@ async def cmd_board(message: Message, bot: Bot, command: CommandObject) -> None:
                 "С этой доски должен вести чат на другую доску: /board use. Копию сделаю заранее.",
             )
             return
+        if action in ("link", "unlink") and len(parts) > 1:
+            picked = board.pick_board(st().conn, ctx.area_id, parts[1])
+            with tx(st().conn):
+                token = board.set_guest_link(st().conn, int(picked["id"]), who, action == "link")
+            if token is None:
+                await message.answer(f"гостевая ссылка «{render.esc(str(picked['name']))}» выключена")
+            else:
+                username = st().bot_username or "kanban_grinders_bot"
+                await message.answer(
+                    f"гостевая ссылка доски «{render.esc(str(picked['name']))}»:\n"
+                    f"https://t.me/{username}?start=g{token}\n"
+                    "гость станет наблюдателем области"
+                )
+            return
         found = board.list_boards(st().conn, ctx.area_id)
     except (board.BoardError, ValueError) as exc:
         await message.answer(str(exc), reply_markup=menu_main())
@@ -3745,6 +3925,9 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "away": cmd_away,
     "give": cmd_give,
     "bulk": cmd_bulk,
+    "type": cmd_type,
+    "tpl": cmd_tpl,
+    "flow": cmd_flow,
     "view": cmd_view,
     "views": cmd_views,
     "export": cmd_export,
