@@ -497,3 +497,89 @@ async def test_on_text_runs_shadowed_command():
     await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
     await layer.on_text(msg(bot, "/board list"), bot)
     assert any("Основной" in t and "открытых" in t for t in sent_texts(session))
+
+
+# --- v5: закрепление, подтверждение удаления и TTL шагов меню -----------
+
+
+async def test_pin_off_drops_feeds():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    await layer.cmd_pin(msg(bot, "/pin"), bot, args("очередь"))
+    assert int(conn.execute("SELECT COUNT(*) FROM feeds").fetchone()[0]) == 1
+    await layer.cmd_pin(msg(bot, "/pin"), bot, args("off"))
+    assert int(conn.execute("SELECT COUNT(*) FROM feeds").fetchone()[0]) == 0
+    assert any("снял закрепление" in t for t in sent_texts(session))
+
+
+async def test_board_rebind_unpins_feeds():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    await layer.cmd_pin(msg(bot, "/pin"), bot, args("очередь"))
+    area_id = int(conn.execute("SELECT area_id FROM boards WHERE id = 1").fetchone()[0])
+    second = board.create_board(conn, area_id, "Вторая", 1)
+    await layer.cmd_board(msg(bot, "/board"), bot, args(f"use {int(second['id'])}"))
+    assert int(conn.execute("SELECT COUNT(*) FROM feeds").fetchone()[0]) == 0
+    assert [m for m in session.calls if type(m).__name__ == "UnpinChatMessage"]
+
+
+async def test_confirm_words_guard_area_delete(tmp_path, monkeypatch):
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    monkeypatch.setattr(layer.backup, "BACKUP_DIR", str(tmp_path))
+    await layer.cmd_area(msg(bot, "/area"), args("delete"))
+    assert any("удалю область" in t for t in sent_texts(session))
+    await layer.on_text(msg(bot, "подожди"), bot)
+    assert int(conn.execute("SELECT COUNT(*) FROM areas").fetchone()[0]) == 1
+    await layer.cmd_area(msg(bot, "/area"), args("delete"))
+    await layer.on_text(msg(bot, "удали"), bot)
+    assert int(conn.execute("SELECT COUNT(*) FROM areas").fetchone()[0]) == 0
+    assert list(tmp_path.glob("*/manifest.json"))
+
+
+def test_flow_ttl_expires_stale_steps():
+    conn, _, _ = fresh()
+    layer.flow_set(CHAT.id, "new")
+    assert layer.flow_get(CHAT.id) is not None
+    conn.execute("UPDATE flows SET updated_at = ?", (now() - layer.FLOW_TTL - 60,))
+    assert layer.flow_get(CHAT.id) is None
+    assert int(conn.execute("SELECT COUNT(*) FROM flows").fetchone()[0]) == 0
+
+
+async def test_depend_unlink_via_command():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("ждущая"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("блокирующая"))
+    await layer.cmd_depends(msg(bot, "/depends"), bot, args("1 2"))
+    assert int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0]) == 1
+    await layer.cmd_depends(msg(bot, "/depends"), bot, args("1 -2"))
+    assert int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0]) == 0
+
+
+async def test_note_and_check_delete_via_command():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    rec = board.add_note(conn, 1, 1, "запись")
+    board.add_check(conn, 1, "пункт", actor_id=1)
+    await layer.cmd_note(msg(bot, "/note"), bot, args(f"del {int(rec['id'])}"))
+    assert board.notes_of(conn, 1) == []
+    await layer.cmd_check(msg(bot, "/check"), bot, args("1 del 1"))
+    assert board.checks_of(conn, 1) == []
+
+
+async def test_labels_dictionary_via_commands():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело #самородок"))
+    await layer.cmd_label(msg(bot, "/label"), bot, args("create Срочное"))
+    await layer.cmd_labels(msg(bot, "/labels"))
+    shown = sent_texts(session)[-1]
+    assert "срочное" in shown
+    assert "самородок" in shown
+    await layer.cmd_label(msg(bot, "/label"), bot, args("rename срочное критичное"))
+    await layer.cmd_label(msg(bot, "/label"), bot, args("color критичное 🔴"))
+    names = [r["name"] for r in conn.execute("SELECT name FROM labels ORDER BY name").fetchall()]
+    assert names == ["критичное", "самородок"]
+    await layer.cmd_label(msg(bot, "/label"), bot, args("delete самородок"))
+    assert "критичное" in [
+        r["name"] for r in conn.execute("SELECT name FROM labels").fetchall()
+    ]

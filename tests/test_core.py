@@ -7,26 +7,46 @@ import pytest
 from PIL import Image
 
 from tgkanban.board import (
+    Archived,
     BadInput,
     Forbidden,
     NotFound,
     WipLimit,
     accept_invite,
+    add_area_member,
     add_check,
+    add_label,
     add_note,
+    add_participant,
+    archive_area,
+    archive_board,
+    area_counts,
     assign,
     block_task,
     blockers_of,
+    board_counts,
     board_tasks,
     checks_of,
     close_task,
     close_theme,
     column_tasks,
     create_area,
+    create_board,
     create_from_template,
+    create_label,
     create_task,
     create_team,
     create_theme,
+    create_view,
+    delete_area,
+    delete_board,
+    delete_check,
+    delete_label,
+    delete_note,
+    delete_task,
+    delete_team,
+    delete_theme,
+    delete_view,
     depend,
     dependents_of,
     digest,
@@ -35,25 +55,50 @@ from tgkanban.board import (
     get_task,
     helpers_of,
     invite,
+    join_team,
+    kick,
+    labels_of,
+    leave_area,
+    leave_team,
     link_tasks,
+    list_areas,
+    list_boards,
+    list_labels,
     list_themes,
+    list_views,
     mark_theme_asked,
     members,
     mine,
     move_task,
     next_task,
     notes_of,
+    participants_of,
+    rebind_chat,
+    remove_label,
+    remove_participant,
+    rename_area,
+    rename_board,
+    rename_label,
+    rename_team,
     role_of,
+    run_view,
     search,
     set_due,
+    set_label_color,
     set_priority,
     set_role,
     set_task_theme,
     set_wip,
+    share_view,
     stale_tasks,
+    team_role,
     themes_finished,
     toggle_check,
+    transfer_owner,
+    unarchive_area,
+    unarchive_board,
     undo_last,
+    unlink,
 )
 from tgkanban.db import connect, migrate, schema_version, tx
 
@@ -84,7 +129,7 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 4
+    assert schema_version(conn) == 5
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -424,3 +469,262 @@ def test_board_picture_theme_outline(conn, tmp_path):
     doing_x = boardpic.PAD + 2 * (boardpic.COL_W + boardpic.GAP) + boardpic.COL_W // 2
     assert image.getpixel((queue_x, top)) == boardpic.theme_color(int(topic["id"]))
     assert image.getpixel((doing_x, top)) == boardpic.INK
+
+
+# --- v5: жизненный цикл задачи и её спутников --------------------------
+
+
+def test_wip_checked_on_create_without_assignee(conn):
+    with tx(conn):
+        set_wip(conn, BOARD, "queue", 2, ROOT)
+        create_task(conn, board_id=BOARD, actor_id=ROOT, title="раз")
+        create_task(conn, board_id=BOARD, actor_id=ROOT, title="два")
+        with pytest.raises(WipLimit):
+            create_task(conn, board_id=BOARD, actor_id=ROOT, title="три")
+
+
+def test_depend_cycle_guard_and_unlink(conn):
+    with tx(conn):
+        first = create_task(conn, board_id=BOARD, actor_id=ROOT, title="первая")["id"]
+        second = create_task(conn, board_id=BOARD, actor_id=ROOT, title="вторая")["id"]
+        depend(conn, first, second, ROOT)
+        with pytest.raises(BadInput):
+            depend(conn, second, first, ROOT)
+        _, left = unlink(conn, first, second, ROOT)
+    assert left is True
+    assert blockers_of(conn, first) == []
+    assert dependents_of(conn, second) == []
+
+
+def test_due_change_resets_reminders(conn):
+    from tgkanban.board import mark_reminder
+
+    ts = 1_000_000
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="срок")["id"]
+        set_due(conn, t, ROOT, ts + 3600)
+    mark_reminder(conn, t, "due24", ts)
+    with tx(conn):
+        set_due(conn, t, ROOT, None)
+    assert conn.execute("SELECT COUNT(*) FROM reminders WHERE task_id = ?", (t,)).fetchone()[0] == 0
+
+
+def test_undo_restores_task_with_children(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="ценная", labels=("важное",))["id"]
+        add_note(conn, t, ROOT, "детали")
+        add_check(conn, t, "пункт", actor_id=ROOT)
+        delete_task(conn, t, ROOT)
+    with pytest.raises(NotFound):
+        get_task(conn, t)
+    note = undo_last(conn, ROOT)
+    assert note.startswith("задача")
+    restored = int(note.split()[-1])
+    assert get_task(conn, restored)["title"] == "ценная"
+    assert labels_of(conn, restored) == ["важное"]
+    assert [c["text"] for c in checks_of(conn, restored)] == ["пункт"]
+    assert [n["body"] for n in notes_of(conn, restored)] == ["детали"]
+
+
+def test_note_and_check_delete_rights(conn):
+    with tx(conn):
+        conn.execute(
+            "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (1, ?, 'member', 0)",
+            (ANNA,),
+        )
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="задача")["id"]
+        rec = add_note(conn, t, ROOT, "запись корня")
+        add_check(conn, t, "снятый пункт", actor_id=ROOT)
+        with pytest.raises(Forbidden):
+            delete_note(conn, int(rec["id"]), ANNA)  # чужая заметка — не для участника
+        with pytest.raises(Forbidden):
+            delete_check(conn, t, 1, ANNA)
+    with tx(conn):
+        delete_note(conn, int(rec["id"]), ROOT)
+        delete_check(conn, t, 1, ROOT)
+    assert notes_of(conn, t) == []
+    assert checks_of(conn, t) == []
+
+
+# --- v5: словарь ярлыков -------------------------------------------------
+
+
+def test_label_dictionary_colors_and_prune(conn):
+    area = area_id_of(conn)
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="раз", labels=("самородок",))["id"]
+        made = create_label(conn, area, "Срочное", ROOT)
+    assert [x["name"] for x in list_labels(conn, area)] == ["самородок", "срочное"]
+    with tx(conn):
+        rename_label(conn, int(made["id"]), "Критичное", ROOT)
+        set_label_color(conn, int(made["id"]), "🔴", ROOT)
+        with pytest.raises(BadInput):
+            set_label_color(conn, int(made["id"]), "розовый", ROOT)
+        remove_label(conn, t, "самородок", ROOT)
+    assert [x["name"] for x in list_labels(conn, area)] == ["критичное"]  # пустой неявный ушёл
+    with pytest.raises(Forbidden), tx(conn):
+        create_label(conn, area, "не для гостя", BOB)
+    with tx(conn):
+        gone = delete_label(conn, int(made["id"]), ROOT)
+    assert gone["name"] == "критичное"
+    assert list_labels(conn, area) == []
+
+
+def test_remove_label_needs_task_rights(conn):
+    with tx(conn):
+        conn.execute(
+            "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (1, ?, 'member', 0)",
+            (ANNA,),
+        )
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="корневая", assignee_id=ROOT)["id"]
+        add_label(conn, t, "метка", ROOT)
+        with pytest.raises(Forbidden):
+            remove_label(conn, t, "метка", ANNA)
+    assert labels_of(conn, t) == ["метка"]
+
+
+# --- v5: люди и команды ---------------------------------------------------
+
+
+def test_people_leave_kick_and_transfer(conn):
+    with tx(conn):
+        inv = invite(conn, 1, BOB, "member", ROOT)
+        accept_invite(conn, inv["id"], BOB)
+        inv = invite(conn, 1, VERA, "viewer", ROOT)
+        accept_invite(conn, inv["id"], VERA)
+        set_role(conn, 1, BOB, "manager", ROOT)
+        with pytest.raises(Forbidden):
+            kick(conn, 1, BOB, ROOT)  # владельца не выселяют
+        kick(conn, 1, BOB, VERA)
+        leave_area(conn, 1, BOB, BOB)
+    assert role_of(conn, VERA, 1) is None
+    assert role_of(conn, BOB, 1) is None
+    with tx(conn):
+        add_area_member(conn, 1, BOB, "member", ROOT)
+        transfer_owner(conn, 1, BOB, ROOT)
+    assert role_of(conn, BOB, 1) == "owner"
+    assert role_of(conn, ROOT, 1) == "admin"
+
+
+def test_team_role_cap_and_lifecycle(conn):
+    with tx(conn):
+        inv = invite(conn, 1, BOB, "manager", ROOT)
+        accept_invite(conn, inv["id"], BOB)
+        team = create_team(conn, 1, "Бэкенд", ROOT)
+        join_team(conn, int(team["id"]), ROOT, BOB, "manager")
+    assert team_role(conn, int(team["id"]), BOB) == "manager"
+    with pytest.raises(Forbidden), tx(conn):
+        join_team(conn, int(team["id"]), ROOT, BOB, "admin")  # выше роли в области нельзя
+    with tx(conn):
+        made = rename_team(conn, int(team["id"]), "Фронт", ROOT)
+        leave_team(conn, int(team["id"]), BOB, BOB)
+    assert made["name"] == "Фронт"
+    assert team_role(conn, int(team["id"]), BOB) is None
+    assert role_of(conn, BOB, 1) == "manager"  # роль в области выход из команды не трогает
+    with tx(conn):
+        assert delete_team(conn, int(team["id"]), ROOT) == "Фронт"
+    assert conn.execute("SELECT COUNT(*) FROM teams").fetchone()[0] == 0
+
+
+# --- v5: области и доски ---------------------------------------------------
+
+
+def test_area_rename_archive_delete(conn):
+    area = area_id_of(conn)
+    with tx(conn):
+        rename_area(conn, area, "Новая команда", ROOT)
+        archive_area(conn, area, ROOT)
+    assert [a["name"] for a in list_areas(conn, ROOT)] == []
+    assert [a["name"] for a in list_areas(conn, ROOT, include_archived=True)] == ["Новая команда"]
+    with pytest.raises(Archived), tx(conn):
+        create_task(conn, board_id=BOARD, actor_id=ROOT, title="в архиве нельзя")
+    assert board_tasks(conn, BOARD) == []  # читать архив можно
+    with tx(conn):
+        unarchive_area(conn, area, ROOT)
+        create_task(conn, board_id=BOARD, actor_id=ROOT, title="одна")
+        assert area_counts(conn, area)["tasks"] == 1
+        gone = delete_area(conn, area, ROOT)
+    assert gone["counts"]["tasks"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM boards").fetchone()[0] == 0
+
+
+def test_board_archive_rename_delete(conn):
+    area = area_id_of(conn)
+    with tx(conn):
+        second = create_board(conn, area, "Вторая", ROOT)
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="на переезде")["id"]
+        archive_board(conn, int(second["id"]), ROOT)
+        with pytest.raises(Archived):
+            create_task(conn, board_id=int(second["id"]), actor_id=ROOT, title="нельзя")
+        unarchive_board(conn, int(second["id"]), ROOT)
+        create_task(conn, board_id=int(second["id"]), actor_id=ROOT, title="можно")
+        with pytest.raises(BadInput):
+            delete_board(conn, BOARD, ROOT)  # чат ведёт эту доску
+        rename_board(conn, int(second["id"]), "Запас", ROOT)
+        rebind_chat(conn, -100123, int(second["id"]), ROOT)
+        assert board_counts(conn, BOARD)["tasks"] == 1
+        gone = delete_board(conn, BOARD, ROOT)
+    assert gone["counts"]["tasks"] == 1
+    assert [b["name"] for b in list_boards(conn, area)] == ["Запас"]
+    with pytest.raises(NotFound):
+        get_task(conn, t)
+
+
+def test_theme_delete_only_empty(conn):
+    area = area_id_of(conn)
+    with tx(conn):
+        empty = create_theme(conn, area_id=area, actor_id=ROOT, title="Пустая")
+        other = create_theme(conn, area_id=area, actor_id=ROOT, title="Ещё пустая")
+        full = create_theme(conn, area_id=area, actor_id=ROOT, title="Занятая")
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="в теме")["id"]
+        set_task_theme(conn, t, ROOT, int(full["id"]))
+        with pytest.raises(BadInput):
+            delete_theme(conn, int(full["id"]), ROOT)
+        with pytest.raises(Forbidden):
+            delete_theme(conn, int(other["id"]), BOB)  # не создатель и не админ
+    with tx(conn):
+        gone = delete_theme(conn, int(empty["id"]), ROOT)
+    assert gone["title"] == "Пустая"
+
+
+def test_participants_on_task(conn):
+    with tx(conn):
+        conn.execute(
+            "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (1, ?, 'member', 0)",
+            (ANNA,),
+        )
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="общая")["id"]
+        add_participant(conn, t, ROOT, ANNA, "watcher")
+        with pytest.raises(BadInput):
+            add_participant(conn, t, ROOT, VERA, "watcher")  # человека нет в области
+    assert {(p["user_id"], p["role"]) for p in participants_of(conn, t)} == {(ANNA, "watcher")}
+    with tx(conn):
+        remove_participant(conn, t, ANNA, ANNA)  # уходит сам
+    assert participants_of(conn, t) == []
+    assert len(participants_of(conn, t, include_removed=True)) == 1
+    with tx(conn):
+        add_participant(conn, t, ROOT, ANNA, "requester")  # строка оживает
+    assert participants_of(conn, t)[0]["role"] == "requester"
+
+
+def test_saved_view_share_and_run(conn):
+    area = area_id_of(conn)
+    with tx(conn):
+        conn.execute(
+            "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (1, ?, 'member', 0)",
+            (ANNA,),
+        )
+        mine_task = create_task(conn, board_id=BOARD, actor_id=ROOT, title="моя", assignee_id=ROOT)["id"]
+        create_task(conn, board_id=BOARD, actor_id=ROOT, title="чужая", assignee_id=ANNA)
+        made = create_view(conn, area, ROOT, "мои открытые", {"assignee_id": ROOT})
+        share_view(conn, int(made["id"]), ROOT, ANNA)
+    assert [t["id"] for t in run_view(conn, int(made["id"]), ROOT)] == [mine_task]
+    assert any(int(x["id"]) == int(made["id"]) for x in list_views(conn, area, ANNA))
+    with pytest.raises(Forbidden), tx(conn):
+        create_view(conn, area, VERA, "гостевой", {})  # гость фильтры не создаёт
+    with pytest.raises(BadInput), tx(conn):
+        create_view(conn, area, ROOT, "кривой", {"цвет": "красный"})
+    with tx(conn):
+        delete_view(conn, int(made["id"]), ROOT)
+    assert list_views(conn, area, ROOT) == []

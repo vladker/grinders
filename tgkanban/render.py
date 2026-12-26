@@ -61,6 +61,9 @@ def wip_line(column: dict[str, Any], count: int) -> str:
     return f"{count}/{limit}" + (" ⚠️" if count >= int(limit) else "")
 
 
+DELETED_CARD = "🗑 задача удалена"
+
+
 def card_text(
     task: dict[str, Any],
     column: dict[str, Any],
@@ -257,7 +260,7 @@ def digest_text(area_name: str, board_name: str, data: dict[str, Any], tz: ZoneI
 def help_text() -> str:
     """Справка: команды латиницей, пояснения по-русски."""
     blocks = [
-        ("борд", "/show очередь · /pin очередь · /next · /mine · /id 12"),
+        ("борд", "/show очередь · /pin очередь · /pin off · /next · /mine · /id 12"),
         ("создать", "/add @anna починить экспорт #bug приоритет высокий срок 12.12"),
         (
             "из чата",
@@ -265,24 +268,53 @@ def help_text() -> str:
             "/add в ответе берёт название из сообщения",
         ),
         ("двигать", "кнопки на карточке или /move 12 в работе"),
-        ("детали", "/note 12 комментарий · /check 12 add пункт · /block 12 причина"),
+        (
+            "детали",
+            "/note 12 комментарий · /note del 34 снять заметку · "
+            "/check 12 add пункт · /check 12 2 отметить · /check 12 del 2 снять · "
+            "/block 12 причина",
+        ),
         ("сроки", "/due 12 завтра · /prio 12 высокий · /label 12 hotfix"),
+        (
+            "ярлыки",
+            "/labels словарь области · /label create hotfix · /label rename старое новое · "
+            "/label delete hotfix · /label color hotfix 🔴",
+        ),
         (
             "темы",
             "/theme Релиз — создать · /theme 12 Релиз — создать и привязать · "
-            "/theme 12 - — снять · кнопка «🗂 тема» на карточке",
+            "/theme 12 - — снять · /theme delete Релиз — удалить пустую · "
+            "/themes all — и закрытые тоже · кнопка «🗂 тема» на карточке",
         ),
-        ("связи", "/depends 12 8 · /stale 5 · /find отчёт"),
-        ("области", "/area create Название · /team create бэкенд [все] · /invite @anna участник"),
-        ("права", "/people · /role set @bob руководитель · /limit doing 3"),
-        ("страховка", "/undo · /export · /digest"),
+        ("связи", "/depends 12 8 · /depends 12 -8 — снять зависимость · /stale 5 · /find отчёт"),
+        (
+            "области",
+            "/area create Название · /area rename Новое имя · /area archive · /area unarchive · "
+            "/area delete (спросит) · /area transfer @anna",
+        ),
+        (
+            "команды",
+            "/team create бэкенд [все] · /team rename старое новое · /team delete бэкенд · "
+            "/team leave бэкенд",
+        ),
+        (
+            "права",
+            "/people · /people leave · /people remove @bob · /role set @bob руководитель · "
+            "/role transfer @anna · /limit doing 3",
+        ),
+        ("страховка", "/undo · /export · /digest · /usage — журнал области"),
         ("меню", "/menu — все действия кнопками: ничего печатать не нужно, бот сам спросит, что он хочет"),
         (
             "ссылки",
             "/link 12 — ссылку можно переслать кому угодно · "
             "/share 12 @anna — карточка уйдёт человеку в личку",
         ),
-        ("доски", "/board list · /board create Общая · /board use Общая — этот чат ведёт другую доску"),
+        (
+            "доски",
+            "/board list · /board create Общая · /board use Общая — этот чат ведёт другую доску · "
+            "/board rename старое новое · /board archive Общая · /board unarchive Общая · "
+            "/board delete Общая (спросит)",
+        ),
     ]
 
     lines = ["<b>Канбан-бот: очередь задач команды</b>", "нажми /menu — всё делается кнопками"]

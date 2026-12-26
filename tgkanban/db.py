@@ -210,7 +210,8 @@ CREATE TABLE feeds (
 CREATE TABLE undo (
     id         INTEGER PRIMARY KEY,
     user_id    INTEGER NOT NULL,
-    task_id    INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    -- без ссылки на tasks: снимок должен переживать удаление задачи
+    task_id    INTEGER NOT NULL,
     kind       TEXT NOT NULL,
     before     TEXT NOT NULL,
     created_at INTEGER NOT NULL,
@@ -308,7 +309,296 @@ CREATE INDEX idx_tasks_theme ON tasks(theme_id);
 CREATE INDEX idx_themes_area ON themes(area_id, status);
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _V1), (2, _V2), (3, _V3), (4, _V4))
+# v5: жизненный цикл сущностей. Полное описание — docs/LIFECYCLE.md.
+#
+# task_types: чем является запись (работа, баг, исследование…), тип по умолчанию.
+# task_links: типизированные связи между задачами (blocks, relates, duplicates…).
+# task_participants: участники задачи с ролью; создаются при создании задачи.
+# task_events/flow_transitions: события задачи и разрешённые переходы статуса.
+# task_views: сохранённые фильтры (сообщение-лента — это view).
+# templates: форма создания задачи и структура доски по умолчанию.
+# notifications: очередь доставки, отдельная от события; retry/dead-letter.
+# webhooks/webhook_deliveries: внешняя доставка событий.
+# audit_log: системный журнал — что изменилось, кем и когда.
+# api_keys: доступ для внешних систем, права, срок, отзыв.
+# bot_commands: публичные команды меню и права на них.
+# settings_scoped: настройки пользователя, чата, области и борда.
+# retention_policies: срок жизни данных и что происходит по истечении.
+_V5 = """
+CREATE TABLE task_types (
+    id          INTEGER PRIMARY KEY,
+    area_id     INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    slug        TEXT NOT NULL CHECK (slug = lower(slug)),
+    name        TEXT NOT NULL,
+    is_default  INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    archived_at INTEGER,
+    UNIQUE (area_id, slug)
+);
+
+CREATE TABLE task_links (
+    id          INTEGER PRIMARY KEY,
+    from_task   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    to_task     INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL CHECK (kind IN ('blocks','relates','duplicates','parent','follows')),
+    from_role   TEXT NOT NULL DEFAULT 'source',
+    to_role     TEXT NOT NULL DEFAULT 'target',
+    note        TEXT,
+    created_by  INTEGER NOT NULL REFERENCES users(tg_user_id),
+    created_at  INTEGER NOT NULL,
+    closed_at   INTEGER,
+    UNIQUE (from_task, to_task, kind)
+);
+
+CREATE TABLE task_participants (
+    task_id    INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(tg_user_id) ON DELETE CASCADE,
+    role       TEXT NOT NULL CHECK (role IN ('owner','executor','helper','watcher','requester')),
+    added_by   INTEGER REFERENCES users(tg_user_id),
+    added_at   INTEGER NOT NULL,
+    removed_at INTEGER,
+    notified   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, user_id)
+);
+
+CREATE TABLE flow_transitions (
+    id         INTEGER PRIMARY KEY,
+    board_id   INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+    from_column INTEGER NOT NULL REFERENCES columns(id) ON DELETE CASCADE,
+    to_column  INTEGER NOT NULL REFERENCES columns(id) ON DELETE CASCADE,
+    role       TEXT NOT NULL CHECK (role IN ('owner','executor','helper','watcher','requester')),
+    action     TEXT NOT NULL CHECK (action IN ('create','move','close','archive')),
+    created_at INTEGER NOT NULL,
+    UNIQUE (board_id, from_column, to_column, role, action)
+);
+
+CREATE TABLE task_views (
+    id          INTEGER PRIMARY KEY,
+    area_id     INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    board_id    INTEGER REFERENCES boards(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    owner_id    INTEGER NOT NULL REFERENCES users(tg_user_id),
+    scope       TEXT NOT NULL DEFAULT 'personal' CHECK (scope IN ('personal','board','team')),
+    filters     TEXT NOT NULL,
+    sort        TEXT NOT NULL DEFAULT 'position',
+    row_limit   INTEGER NOT NULL DEFAULT 50,
+    is_default  INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    last_used_at INTEGER,
+    archived_at INTEGER,
+    UNIQUE (area_id, name)
+);
+
+CREATE TABLE view_shares (
+    view_id   INTEGER NOT NULL REFERENCES task_views(id) ON DELETE CASCADE,
+    user_id   INTEGER NOT NULL REFERENCES users(tg_user_id) ON DELETE CASCADE,
+    role      TEXT NOT NULL DEFAULT 'view' CHECK (role IN ('view','edit')),
+    shared_at INTEGER NOT NULL,
+    PRIMARY KEY (view_id, user_id)
+);
+
+CREATE TABLE templates (
+    id         INTEGER PRIMARY KEY,
+    area_id    INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    type_id    INTEGER REFERENCES task_types(id) ON DELETE SET NULL,
+    name       TEXT NOT NULL,
+    fields     TEXT NOT NULL,
+    structure  TEXT,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_by INTEGER NOT NULL REFERENCES users(tg_user_id),
+    created_at INTEGER NOT NULL,
+    archived_at INTEGER,
+    UNIQUE (area_id, name)
+);
+
+CREATE TABLE notifications (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(tg_user_id) ON DELETE CASCADE,
+    chat_id    INTEGER,
+    task_id    INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    channel    TEXT NOT NULL DEFAULT 'telegram' CHECK (channel IN ('telegram','email','webhook')),
+    status     TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','sent','skipped','failed')),
+    created_at INTEGER NOT NULL,
+    sent_at    INTEGER,
+    attempts   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_notifications_pending ON notifications (status, created_at);
+
+CREATE TABLE webhooks (
+    id         INTEGER PRIMARY KEY,
+    area_id    INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    board_id   INTEGER REFERENCES boards(id) ON DELETE CASCADE,
+    url        TEXT NOT NULL,
+    secret     TEXT,
+    events     TEXT NOT NULL DEFAULT '*',
+    mode       TEXT NOT NULL DEFAULT 'tasks' CHECK (mode IN ('tasks','boards')),
+    created_by INTEGER NOT NULL REFERENCES users(tg_user_id),
+    created_at INTEGER NOT NULL,
+    disabled_at INTEGER
+);
+
+CREATE TABLE webhook_deliveries (
+    id             INTEGER PRIMARY KEY,
+    webhook_id     INTEGER NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+    task_id        INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    event          TEXT NOT NULL,
+    payload        TEXT NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','sent','failed','dead_letter')),
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    last_error     TEXT,
+    created_at     INTEGER NOT NULL,
+    sent_at        INTEGER,
+    next_attempt_at INTEGER
+);
+CREATE INDEX idx_webhook_deliveries ON webhook_deliveries (status, next_attempt_at);
+
+CREATE TABLE audit_log (
+    id           INTEGER PRIMARY KEY,
+    area_id      INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    board_id     INTEGER REFERENCES boards(id) ON DELETE CASCADE,
+    user_id      INTEGER REFERENCES users(tg_user_id),
+    action       TEXT NOT NULL,
+    target_type  TEXT NOT NULL,
+    target_id    INTEGER,
+    before       TEXT,
+    after        TEXT,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX idx_audit_area ON audit_log (area_id, created_at);
+
+CREATE TABLE api_keys (
+    id           INTEGER PRIMARY KEY,
+    area_id      INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    key_hash     TEXT NOT NULL UNIQUE,
+    name         TEXT NOT NULL,
+    scopes       TEXT NOT NULL DEFAULT 'read',
+    created_by   INTEGER NOT NULL REFERENCES users(tg_user_id),
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER,
+    last_used_at INTEGER,
+    revoked_at   INTEGER
+);
+
+CREATE TABLE bot_commands (
+    id          INTEGER PRIMARY KEY,
+    scope       TEXT NOT NULL CHECK (scope IN ('global','area','board')),
+    scope_id    INTEGER,
+    command     TEXT NOT NULL,
+    description TEXT NOT NULL,
+    role        TEXT,
+    is_active   INTEGER NOT NULL DEFAULT 1,
+    created_at  INTEGER NOT NULL,
+    UNIQUE (scope, scope_id, command)
+);
+
+CREATE TABLE settings_scoped (
+    scope      TEXT NOT NULL CHECK (scope IN ('global','user','group','area','board')),
+    scope_id   INTEGER NOT NULL,
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (scope, scope_id, key)
+);
+
+CREATE TABLE retention_policies (
+    id         INTEGER PRIMARY KEY,
+    scope      TEXT NOT NULL CHECK (scope IN ('global','area','board')),
+    scope_id   INTEGER NOT NULL,
+    target     TEXT NOT NULL,
+    days       INTEGER NOT NULL,
+    on_expire  TEXT NOT NULL CHECK (on_expire IN ('delete','archive','keep')),
+    created_at INTEGER NOT NULL,
+    UNIQUE (scope, scope_id, target)
+);
+
+CREATE TABLE teams_full (
+    id          INTEGER PRIMARY KEY,
+    area_id     INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    slug        TEXT NOT NULL CHECK (slug = lower(slug)),
+    name        TEXT NOT NULL,
+    purpose     TEXT,
+    parent_id   INTEGER REFERENCES teams(id) ON DELETE SET NULL,
+    visibility  TEXT NOT NULL DEFAULT 'team' CHECK (visibility IN ('private','team','area','public')),
+    created_by  INTEGER NOT NULL REFERENCES users(tg_user_id),
+    created_at  INTEGER NOT NULL,
+    archived_at INTEGER,
+    UNIQUE (area_id, slug)
+);
+INSERT INTO teams_full (id, area_id, slug, name, visibility, created_by, created_at)
+    SELECT id, area_id, lower(replace(name, ' ', '-')), name, 'team',
+           (SELECT owner_id FROM areas WHERE areas.id = teams.area_id), strftime('%s','now')
+    FROM teams;
+DROP TABLE teams;
+ALTER TABLE teams_full RENAME TO teams;
+
+-- Участник и член команды: строка остаётся как история, выход отмечает left_at.
+ALTER TABLE area_members ADD COLUMN left_at INTEGER;
+ALTER TABLE team_members ADD COLUMN left_at INTEGER;
+
+-- Ярлык: различаем тот, что появился сам (#tag), и тот, что создали явно.
+ALTER TABLE labels ADD COLUMN explicit INTEGER NOT NULL DEFAULT 0;
+
+-- Пункт чек-листа принадлежит тому, кто его добавил (§10, delete own).
+ALTER TABLE checks ADD COLUMN created_by INTEGER REFERENCES users(tg_user_id);
+
+-- Карточка: время появления сообщения — смотритель по политикe чистит старые.
+ALTER TABLE cards ADD COLUMN created_at INTEGER;
+UPDATE cards SET created_at = strftime('%s','now') WHERE created_at IS NULL;
+
+-- Задача: тип и archived; доска: дефолтное представление; область: видимость.
+ALTER TABLE tasks ADD COLUMN type_id INTEGER REFERENCES task_types(id) ON DELETE SET NULL;
+ALTER TABLE tasks ADD COLUMN archived_at INTEGER;
+ALTER TABLE boards ADD COLUMN default_view INTEGER REFERENCES task_views(id) ON DELETE SET NULL;
+ALTER TABLE areas ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'
+    CHECK (visibility IN ('private','members','public'));
+ALTER TABLE boards ADD COLUMN visibility TEXT NOT NULL DEFAULT 'area'
+    CHECK (visibility IN ('private','team','area','public'));
+ALTER TABLE boards ADD COLUMN archived_at INTEGER;
+
+CREATE INDEX idx_tasks_type ON tasks (board_id, type_id);
+CREATE INDEX idx_tasks_archived ON tasks (board_id, archived_at);
+CREATE INDEX idx_links_to ON task_links (to_task, kind);
+CREATE INDEX idx_participants_user ON task_participants (user_id, role);
+CREATE INDEX idx_events_area ON events (task_id, created_at);
+
+-- Участник создаётся вместе с задачей: автор — owner, исполнитель — executor,
+-- помощники — helper. Существующие задачи заполняются тем, что уже есть.
+INSERT OR IGNORE INTO task_participants (task_id, user_id, role, added_by, added_at)
+    SELECT id, created_by, 'owner', created_by, created_at FROM tasks;
+INSERT OR IGNORE INTO task_participants (task_id, user_id, role, added_by, added_at)
+    SELECT t.id, t.assignee_id, 'executor', t.created_by, t.updated_at
+    FROM tasks t WHERE t.assignee_id IS NOT NULL;
+INSERT OR IGNORE INTO task_participants (task_id, user_id, role, added_by, added_at)
+    SELECT h.task_id, h.user_id, 'helper', h.added_by, h.added_at FROM task_helpers h;
+
+-- Тип по умолчанию для каждой области: «задача».
+INSERT OR IGNORE INTO task_types (area_id, slug, name, is_default, created_at)
+    SELECT id, 'task', 'задача', 1, created_at FROM areas;
+
+-- Значения по умолчанию для политик хранения задаёт код (lifecycle.DEFAULTS),
+-- миграция не должна ничего придумывать за пользователя.
+
+-- Undo: снимок должен переживать удаление задачи, поэтому каскад снимаем
+-- перестройкой таблицы.
+CREATE TABLE undo_v5 (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    task_id    INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    before     TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    undone     INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO undo_v5 (id, user_id, task_id, kind, before, created_at, undone)
+    SELECT id, user_id, task_id, kind, before, created_at, undone FROM undo;
+DROP TABLE undo;
+ALTER TABLE undo_v5 RENAME TO undo;
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5))
 
 
 def connect(path: str | os.PathLike[str] = DEFAULT_DB) -> sqlite3.Connection:

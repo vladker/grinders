@@ -38,7 +38,7 @@ from aiogram.types import (
     User,
 )
 
-from . import backup, board, boardpic, render, tgnet
+from . import backup, board, boardpic, lifecycle, render, tgnet
 from .db import now, tx
 from .times import get_tz, parse_due
 
@@ -57,6 +57,7 @@ MY_COMMANDS = [
     BotCommand(command="note", description="комментарий к задаче"),
     BotCommand(command="theme", description="тема задачи: /theme 12 Название"),
     BotCommand(command="themes", description="темы области: список с прогрессом"),
+    BotCommand(command="labels", description="ярлыки области: словарь и цвета"),
     BotCommand(command="people", description="кто в области и с какой ролью"),
     BotCommand(command="board", description="доски области: создать, перевести чат"),
     BotCommand(command="share", description="задача в личку: /share 12 @anna"),
@@ -351,6 +352,31 @@ async def push_feeds(bot: Bot, board_id: int) -> None:
         st().conn.execute("DELETE FROM feeds WHERE id = ?", (feed_id,))
 
 
+def feed_messages_of(chat_id: int) -> list[int]:
+    """Сообщения закреплённых лент чата: их снимают до того, как строки уйдут."""
+    return [
+        int(r["message_id"])
+        for r in st().conn.execute("SELECT message_id FROM feeds WHERE chat_id = ?", (chat_id,))
+    ]
+
+
+async def unpin_feeds(bot: Bot, chat_id: int, message_ids: list[int]) -> int:
+    """Смерть ленты: снимает пин Telegram и убирает кнопки; сообщение остаётся в чате."""
+    for message_id in message_ids:
+        with contextlib.suppress(TelegramBadRequest):
+            await bot.unpin_chat_message(chat_id=chat_id, message_id=message_id)
+            await bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=message_id, reply_markup=_kb([])
+            )
+    return len(message_ids)
+
+
+async def drop_feeds(bot: Bot, chat_id: int) -> int:
+    ids = feed_messages_of(chat_id)
+    st().conn.execute("DELETE FROM feeds WHERE chat_id = ?", (chat_id,))
+    return await unpin_feeds(bot, chat_id, ids)
+
+
 async def after_change(bot: Bot, task_id: int, freed: list[dict[str, Any]] | None = None) -> None:
     t = board.get_task(st().conn, task_id)
     board_id = int(t["board_id"])
@@ -373,9 +399,26 @@ async def send_card(bot: Bot, chat_id: int, task_id: int) -> None:
         log.warning("карточка %s не отправлена: %s", task_id, exc)
         return
     st().conn.execute(
-        "INSERT OR REPLACE INTO cards (task_id, chat_id, message_id) VALUES (?, ?, ?)",
-        (task_id, chat_id, int(sent.message_id)),
+        "INSERT OR REPLACE INTO cards (task_id, chat_id, message_id, created_at) VALUES (?, ?, ?, ?)",
+        (task_id, chat_id, int(sent.message_id), now()),
     )
+
+
+async def retire_cards(bot: Bot, card_rows: list[tuple[int, int]]) -> None:
+    """Удалённая задача не оставляет карточек с битными кнопками."""
+    for chat_id, message_id in card_rows:
+        with contextlib.suppress(TelegramBadRequest):
+            await bot.edit_message_text(
+                render.DELETED_CARD, chat_id=chat_id, message_id=message_id, reply_markup=_kb([])
+            )
+
+
+def card_rows_of(task_id: int) -> list[tuple[int, int]]:
+    """Физические карточки задачи: их чистят до hard-удаления строки tasks."""
+    return [
+        (int(r["chat_id"]), int(r["message_id"]))
+        for r in st().conn.execute("SELECT chat_id, message_id FROM cards WHERE task_id = ?", (task_id,))
+    ]
 
 
 # --- общий вход в команду --------------------------------------------
@@ -546,6 +589,10 @@ async def cmd_pin(message: Message, bot: Bot, command: CommandObject) -> None:
     if ctx is None:
         return
     ref = (command.args or "").strip()
+    if ref.lower() in ("off", "выкл", "снял", "снять"):
+        gone = await drop_feeds(bot, int(message.chat.id))
+        await message.answer("снял закрепление" if gone else "в этом чате нечего снимать")
+        return
     mode = MODE_WORDS.get(ref.lower(), "column")
     chat_id = int(message.chat.id)
     try:
@@ -760,17 +807,30 @@ async def cmd_depends(message: Message, bot: Bot, command: CommandObject) -> Non
         return
     parts = (command.args or "").split()
     if len(parts) < 2:
-        await message.answer("/depends 12 8 — задача 12 ждёт, пока закроется 8")
+        await message.answer("/depends 12 8 — задача 12 ждёт 8 · /depends 12 -8 — снять")
         return
-    task_id, blocker, who = _id_of(parts[0]), int(parts[1]), int(ctx.who.id)
+    task_id, who = _id_of(parts[0]), int(ctx.who.id)
+    try:
+        blocker_id = int(parts[1].lstrip("-"))
+    except ValueError:
+        await message.answer("блокёр — номер задачи: /depends 12 8")
+        return
     try:
         with tx(st().conn):
-            board.depend(st().conn, task_id, blocker, who)
+            if parts[1].startswith("-"):
+                left = board.unlink(st().conn, task_id, blocker_id, who)[1]
+            else:
+                board.depend(st().conn, task_id, blocker_id, who)
+                left = False
     except (board.BoardError, ValueError) as exc:
         await message.answer(str(exc))
         return
     await after_change(bot, task_id)
-    await push_card(bot, blocker)
+    await push_card(bot, blocker_id)
+    if left:
+        await message.answer(
+            f"зависимость снята; задача в «Блоке» — причину теперь правь сам: /block {task_id}"
+        )
 
 
 @router.message(Command("note"))
@@ -779,10 +839,28 @@ async def cmd_note(message: Message, bot: Bot, command: CommandObject) -> None:
     if ctx is None:
         return
     args = (command.args or "").split(None, 1)
-    if len(args) < 2:
-        await message.answer("/note 12 что выяснилось")
+    if not args:
+        await message.answer("/note 12 что выяснилось · /note del 34 — снять заметку")
         return
-    task_id, who = _id_of(args[0]), int(ctx.who.id)
+    who = int(ctx.who.id)
+    if args[0].lower() in ("del", "delete", "удалить"):
+        if len(args) < 2 or not args[1].strip().isdigit():
+            await message.answer("/note del 34 — id заметки виден в /history 12")
+            return
+        task_id = 0
+        try:
+            with tx(st().conn):
+                row = board.delete_note(st().conn, int(args[1].strip()), who)
+                task_id = int(row["task_id"])
+        except board.BoardError as exc:
+            await message.answer(str(exc))
+            return
+        await after_change(bot, task_id)
+        return
+    if len(args) < 2:
+        await message.answer("/note 12 что выяснилось · /note del 34 — снять заметку")
+        return
+    task_id = _id_of(args[0])
     try:
         with tx(st().conn):
             board.add_note(st().conn, task_id, who, args[1])
@@ -799,19 +877,53 @@ async def cmd_check(message: Message, bot: Bot, command: CommandObject) -> None:
         return
     parts = (command.args or "").split(None, 2)
     if len(parts) < 2:
-        await message.answer("/check 12 add проверить на трёх машинах · /check 12 2")
+        await message.answer("/check 12 add пункт · /check 12 2 · /check 12 del 2")
         return
-    task_id = _id_of(parts[0])
+    task_id, who = _id_of(parts[0]), int(ctx.who.id)
     try:
         with tx(st().conn):
             if parts[1].lower() == "add":
-                board.add_check(st().conn, task_id, parts[2] if len(parts) > 2 else "?")
+                board.add_check(st().conn, task_id, parts[2] if len(parts) > 2 else "?", actor_id=who)
+            elif parts[1].lower() in ("del", "delete", "удалить"):
+                board.delete_check(st().conn, task_id, int(parts[2] if len(parts) > 2 else parts[1]), who)
             else:
-                board.toggle_check(st().conn, task_id, int(parts[1]))
+                board.toggle_check(st().conn, task_id, int(parts[1]), who)
     except (board.BoardError, ValueError) as exc:
         await message.answer(str(exc))
         return
     await after_change(bot, task_id)
+
+
+def _pick_label(conn: sqlite3.Connection, area_id: int, name: str) -> dict[str, Any]:
+    """Ярлык словаря области по имени; имя нормализуется, как при создании."""
+    clean = name.lstrip("#").strip().lower()
+    row = conn.execute("SELECT * FROM labels WHERE area_id = ? AND name = ?", (area_id, clean)).fetchone()
+    if row is None:
+        raise board.NotFound(f"ярлыка «{clean}» в области нет")
+    return dict(row)
+
+
+@router.message(Command("labels"))
+async def cmd_labels(message: Message) -> None:
+    """Словарь ярлыков области: имя, цвет, сколько задач висит."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    rows = board.list_labels(st().conn, ctx.area_id)
+    if not rows:
+        await message.answer(
+            "ярлыков нет: /label 12 hotfix или /label create hotfix", reply_markup=menu_main()
+        )
+        return
+    lines = []
+    for row in rows:
+        mark = " · словарь" if int(row["explicit"] or 0) else ""
+        lines.append(
+            f"#{row['id']} {row['color'] or '⚪'} <b>{render.esc(str(row['name']))}</b>: "
+            f"{row['usage']} задач{mark}"
+        )
+    hint = "/label rename старое новое · /label delete имя · /label color имя 🔴"
+    await message.answer("\n".join(lines) + f"\n\n<code>{render.esc(hint)}</code>")
 
 
 @router.message(Command("label"))
@@ -820,14 +932,51 @@ async def cmd_label(message: Message, bot: Bot, command: CommandObject) -> None:
     if ctx is None:
         return
     parts = (command.args or "").split()
-    if len(parts) < 2:
-        await message.answer("/label 12 hotfix · /label 12 -hotfix")
+    who = int(ctx.who.id)
+    dict_step = bool(parts) and parts[0].lower() in (
+        "create",
+        "rename",
+        "del",
+        "delete",
+        "удалить",
+        "color",
+    )
+    if dict_step:
+        try:
+            with tx(st().conn):
+                if parts[0].lower() == "create" and len(parts) > 1:
+                    made = board.create_label(st().conn, ctx.area_id, parts[1], who)
+                    await message.answer(f"ярлык «{made['name']}» в словаре")
+                elif parts[0].lower() == "rename" and len(parts) > 2:
+                    row = _pick_label(st().conn, ctx.area_id, parts[1])
+                    made = board.rename_label(st().conn, int(row["id"]), parts[2], who)
+                    await message.answer(f"ярлык «{row['name']}» → «{made['name']}»")
+                elif parts[0].lower() in ("del", "delete", "удалить") and len(parts) > 1:
+                    row = _pick_label(st().conn, ctx.area_id, parts[1])
+                    board.delete_label(st().conn, int(row["id"]), who)
+                    await message.answer(f"ярлык «{row['name']}» удалён из словаря")
+                elif parts[0].lower() == "color" and len(parts) > 2:
+                    row = _pick_label(st().conn, ctx.area_id, parts[1])
+                    made = board.set_label_color(st().conn, int(row["id"]), parts[2], who)
+                    await message.answer(f"ярлык «{made['name']}» — {made['color']}")
+                else:
+                    await message.answer(
+                        "/label create hotfix · /label rename старое новое · "
+                        "/label delete имя · /label color имя 🔴"
+                    )
+        except board.BoardError as exc:
+            await message.answer(str(exc))
         return
-    task_id, name, who = _id_of(parts[0]), parts[1], int(ctx.who.id)
+    if len(parts) < 2:
+        await message.answer(
+            "/label 12 hotfix · /label 12 -hotfix · /label create hotfix · /labels — словарь"
+        )
+        return
+    task_id, name = _id_of(parts[0]), parts[1]
     try:
         with tx(st().conn):
             if name.startswith("-"):
-                board.remove_label(st().conn, task_id, name[1:])
+                board.remove_label(st().conn, task_id, name[1:], who)
             else:
                 board.add_label(st().conn, task_id, name, who)
     except board.BoardError as exc:
@@ -916,24 +1065,74 @@ async def cmd_area(message: Message, command: CommandObject) -> None:
             with tx(st().conn):
                 made = board.create_area(st().conn, parts[1], who)
             await message.answer(f"область «{made['name']}» создана, слаг {made['slug']}")
+        elif action == "rename" and len(parts) > 1:
+            with tx(st().conn):
+                made = board.rename_area(st().conn, ctx.area_id, parts[1], who)
+            await message.answer(f"область переименована в «{made['name']}»")
         elif action == "archive":
             with tx(st().conn):
-                board.require(st().conn, who, ctx.area_id, "area.archive")
-                st().conn.execute("UPDATE areas SET archived = 1 WHERE id = ?", (ctx.area_id,))
-            await message.answer("область в архиве")
-        else:
-            rows = board.list_areas(st().conn, who)
+                board.archive_area(st().conn, ctx.area_id, who)
+            await message.answer("область в архиве: читается, не меняется; вернуть — /area unarchive")
+        elif action == "unarchive":
+            with tx(st().conn):
+                board.unarchive_area(st().conn, ctx.area_id, who)
+            await message.answer("область снова работает")
+        elif action == "transfer" and len(parts) > 1:
+            person = board.user_by_username(st().conn, parts[1].lstrip("@"))
+            if person is None:
+                await message.answer(f"не знаю {parts[1]}")
+                return
+            with tx(st().conn):
+                board.transfer_owner(st().conn, ctx.area_id, int(person["tg_user_id"]), who)
+            shown = board.display_name(st().conn, int(person["tg_user_id"]))
+            await message.answer(f"область передана: {shown}; ты теперь админ")
+        elif action == "delete":
+            counts = board.area_counts(st().conn, ctx.area_id)
+            info = board.area(st().conn, ctx.area_id)
+            await ask_confirm(
+                message,
+                "area",
+                ctx.area_id,
+                f"⚠️ удалю область «{render.esc(str(info['name']))}» со всем внутри: "
+                f"{counts['tasks']} задач, {counts['boards']} досок, {counts['themes']} тем, "
+                f"{counts['labels']} ярлыков. Копию сделаю заранее.",
+            )
+        elif action in ("list", "all") or not parts:
+            show_all = action == "all" or (len(parts) > 1 and parts[1].lower() in ("all", "все"))
+            rows = board.list_areas(st().conn, who, include_archived=show_all)
             if not rows:
                 await message.answer("ты пока ни в одной области")
                 return
-            lines = [f"#{a['id']} {render.esc(a['name'])} ({render.esc(a['slug'])})" for a in rows]
+            lines = [
+                f"#{a['id']} {'🔒' if a['archived'] else '🗂'} "
+                f"{render.esc(a['name'])} ({render.esc(a['slug'])})"
+                for a in rows
+            ]
             await message.answer("\n".join(lines))
+        else:
+            await message.answer(
+                "/area create Название · /area rename Новое имя · /area archive · /area unarchive · "
+                "/area delete · /area transfer @anna"
+            )
     except board.BoardError as exc:
         await message.answer(str(exc))
 
 
 # хвостовое слово «/team create <имя> все» — команда из всех участников чата
 TEAM_ALL_WORDS = frozenset({"все", "всех", "all", "@all"})
+
+
+def _pick_team(conn: sqlite3.Connection, area_id: int, ref: str) -> dict[str, Any]:
+    """Команда области по имени, слогу или номеру — для rename/delete/leave."""
+    ref = (ref or "").strip().lower()
+    if ref.isdigit():
+        row = conn.execute("SELECT * FROM teams WHERE id = ? AND area_id = ?", (int(ref), area_id)).fetchone()
+        if row is not None:
+            return dict(row)
+    for item in board.list_teams(conn, area_id):
+        if str(item["name"]).lower() == ref or str(item.get("slug", "")).lower() == ref:
+            return item
+    raise board.NotFound(f"в области нет такой команды: {ref}")
 
 
 @router.message(Command("team"))
@@ -963,6 +1162,31 @@ async def cmd_team(message: Message, command: CommandObject) -> None:
                 hint = f"команда «{name}» создана; зови: /invite @user участник {name}"
             await message.answer(hint)
             return
+        if parts and parts[0].lower() == "leave" and len(parts) > 1:
+            found = _pick_team(st().conn, ctx.area_id, parts[1])
+            with tx(st().conn):
+                board.leave_team(st().conn, int(found["id"]), who, who)
+            await message.answer(f"из команды «{render.esc(str(found['name']))}» вышел; роль области та же")
+            return
+        if parts and parts[0].lower() == "delete" and len(parts) > 1:
+            found = _pick_team(st().conn, ctx.area_id, parts[1])
+            await ask_confirm(
+                message,
+                "team",
+                int(found["id"]),
+                f"⚠️ удалю команду «{render.esc(str(found['name']))}»; "
+                "люди останутся участниками области",
+            )
+            return
+        if parts and parts[0].lower() == "rename" and len(parts) > 2:
+            words = parts[1].split()
+            old = _pick_team(st().conn, ctx.area_id, " ".join(words[:-1]))
+            with tx(st().conn):
+                made = board.rename_team(st().conn, int(old["id"]), words[-1], who)
+            await message.answer(
+                f"команда «{render.esc(str(old['name']))}» → «{render.esc(str(made['name']))}»"
+            )
+            return
         rows = board.list_teams(st().conn, ctx.area_id)
         if not rows:
             await message.answer("команд нет; /team create бэкенд")
@@ -974,7 +1198,8 @@ async def cmd_team(message: Message, command: CommandObject) -> None:
                 for m in team["members"]
             )
             lines.append(f"<b>{render.esc(team['name'])}</b>: {render.esc(people)}")
-        await message.answer("\n".join(lines))
+        hint = "/team rename старое новое · /team delete имя · /team leave имя"
+        await message.answer("\n".join(lines) + f"\n\n<code>{render.esc(hint)}</code>")
     except board.BoardError as exc:
         await message.answer(str(exc))
 
@@ -1012,9 +1237,32 @@ async def cmd_invite(message: Message, bot: Bot, command: CommandObject) -> None
 
 
 @router.message(Command("people"))
-async def cmd_people(message: Message) -> None:
+async def cmd_people(message: Message, command: CommandObject) -> None:
     ctx = await scope(message)
     if ctx is None:
+        return
+    parts = (command.args or "").split()
+    who = int(ctx.who.id)
+    step = parts[0].lower() if parts else ""
+    try:
+        if step == "leave":
+            with tx(st().conn):
+                board.leave_area(st().conn, ctx.area_id, who, who)
+            await message.answer("ты вышел из области; вернуться — через /invite или новую доску")
+            return
+        if step in ("remove", "kick") and len(parts) > 1:
+            person = board.user_by_username(st().conn, parts[1].lstrip("@"))
+            if person is None:
+                await message.answer(f"не знаю {parts[1]}")
+                return
+            target = int(person["tg_user_id"])
+            with tx(st().conn):
+                was = board.kick(st().conn, ctx.area_id, who, target)
+            shown = board.display_name(st().conn, target)
+            await message.answer(f"{shown} больше не в области (был: {board.ROLE_LABEL[was]})")
+            return
+    except board.BoardError as exc:
+        await message.answer(str(exc))
         return
     rows = board.members(st().conn, ctx.area_id)
     if not rows:
@@ -1026,7 +1274,10 @@ async def cmd_people(message: Message) -> None:
         name = board.display_name(st().conn, int(person["user_id"]))
         teams = ", ".join(person["teams"]) if person["teams"] else ""
         lines.append(f"{render.esc(name)} — {role}" + (f" · {render.esc(teams)}" if teams else ""))
-    await message.answer("<b>состав области</b>\n" + "\n".join(lines))
+    hint = "/people leave — выйти · /people remove @bob — выселить"
+    await message.answer(
+        "<b>состав области</b>\n" + "\n".join(lines) + f"\n\n<code>{render.esc(hint)}</code>"
+    )
 
 
 @router.message(Command("role"))
@@ -1035,8 +1286,26 @@ async def cmd_role(message: Message, command: CommandObject) -> None:
     if ctx is None:
         return
     parts = (command.args or "").split()
+    if parts and parts[0].lower() == "transfer":
+        handle = [p for p in parts[1:] if p.lower() != "owner"]
+        if not handle:
+            await message.answer("/role transfer @anna — передать область владельцем")
+            return
+        person = board.user_by_username(st().conn, handle[-1].lstrip("@"))
+        if person is None:
+            await message.answer(f"не знаю {handle[-1]}")
+            return
+        try:
+            with tx(st().conn):
+                board.transfer_owner(st().conn, ctx.area_id, int(person["tg_user_id"]), int(ctx.who.id))
+        except board.BoardError as exc:
+            await message.answer(str(exc))
+            return
+        shown = board.display_name(st().conn, int(person["tg_user_id"]))
+        await message.answer(f"область передана: {shown}; ты теперь админ")
+        return
     if len(parts) < 3 or parts[0].lower() != "set":
-        await message.answer("/role set @bob руководитель")
+        await message.answer("/role set @bob руководитель · /role transfer @anna")
         return
     person = board.user_by_username(st().conn, parts[1].lstrip("@"))
     if person is None:
@@ -1070,6 +1339,28 @@ async def cmd_history(message: Message, command: CommandObject) -> None:
         detail = render.esc(row["detail"] or "")
         lines.append(f"{at} {actor}: {render.esc(row['action'])} {detail}".rstrip())
     await message.answer("\n".join(lines) or "пусто")
+
+
+@router.message(Command("usage"))
+async def cmd_usage(message: Message, command: CommandObject) -> None:
+    """Журнал области: что и с кем происходило; до 50 последних записей."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    limit = 20
+    ref = (command.args or "").strip()
+    if ref.isdigit():
+        limit = max(1, min(int(ref), 50))
+    rows = board.read_audit(st().conn, ctx.area_id, limit=limit)
+    if not rows:
+        await message.answer("в журнале пока пусто")
+        return
+    lines = []
+    for row in rows:
+        at = render.stamp(int(row["created_at"]), st().tz, "%d.%m %H:%M")
+        target = f" {row['target_type']}#{row['target_id']}" if row["target_id"] is not None else ""
+        lines.append(f"{at} {render.esc(str(row['actor']))}: {render.esc(str(row['action']))}{target}")
+    await message.answer("<b>журнал области</b>\n" + "\n".join(lines))
 
 
 @router.message(Command("id"))
@@ -1338,7 +1629,9 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
         elif head == "lb":
             await _label_buttons(cb, bot, chat_id, ctx.board_id, task_id)
         elif head == "rm":
+            card_rows = card_rows_of(task_id)
             title = board.delete_task(st().conn, task_id, who)
+            await retire_cards(bot, card_rows)
             await push_feeds(bot, ctx.board_id)
             await cb.answer(f"удалено: {title[:40]}")
         else:
@@ -1435,7 +1728,21 @@ async def tick(bot: Bot, state: State) -> None:
         board.mark_reminder(state.conn, int(task["id"]), kind, ts)
     await send_digests(bot, state, ts)
     await auto_backup(bot, state, ts)
+    keep_house(state, ts)
     await ask_finished_themes(bot)
+
+
+RETENTION_LAST = "retention_last"
+
+
+def keep_house(state: State, ts: int) -> None:
+    """Раз в сутки: смотритель хранения по политикам + просроченные шаги меню."""
+    today = datetime.fromtimestamp(ts, state.tz).strftime("%Y-%m-%d")
+    if backup.get_setting(state.conn, RETENTION_LAST) == today:
+        return
+    backup.set_setting(state.conn, RETENTION_LAST, today)
+    lifecycle.run_retention(state.conn, ts)
+    state.conn.execute("DELETE FROM flows WHERE updated_at < ?", (ts - FLOW_TTL,))
 
 
 async def send_digests(bot: Bot, state: State, ts: int) -> None:
@@ -1527,6 +1834,10 @@ ASKS: dict[str, tuple[str, str, str]] = {
 ASKS_TAIL: dict[str, str] = {"teamall": "все"}
 
 
+# шаг меню протухает: дольше получаса вопрос ждать незачем (§10 v5)
+FLOW_TTL = 30 * 60
+
+
 def flow_set(chat_id: int, action: str) -> None:
     """Меню задало вопрос — ждём ответ текстом от этого чата."""
     st().conn.execute(
@@ -1536,7 +1847,14 @@ def flow_set(chat_id: int, action: str) -> None:
 
 
 def flow_get(chat_id: int) -> sqlite3.Row | None:
-    return st().conn.execute("SELECT * FROM flows WHERE chat_id = ?", (chat_id,)).fetchone()
+    """Активный шаг меню; просроченный вычищается при первом же взгляде."""
+    row = st().conn.execute("SELECT * FROM flows WHERE chat_id = ?", (chat_id,)).fetchone()
+    if row is None:
+        return None
+    if now() - int(row["updated_at"] or 0) > FLOW_TTL:
+        flow_clear(chat_id)
+        return None
+    return row
 
 
 def flow_clear(chat_id: int) -> None:
@@ -1655,6 +1973,10 @@ async def on_text(message: Message, bot: Bot) -> None:
         flow_clear(chat_id)
         await finish_flood(message, bot, text)
         return
+    if str(row["action"]) == CONFIRM_FLOW:
+        flow_clear(chat_id)
+        await finish_confirm(message, row, text)
+        return
     if str(row["action"]).startswith("tpl:"):
         await _tpl_text_step(message, chat_id, str(row["action"]), text)
         return
@@ -1676,7 +1998,7 @@ async def on_text(message: Message, bot: Bot) -> None:
 
 
 @router.message(Command("board"))
-async def cmd_board(message: Message, command: CommandObject) -> None:
+async def cmd_board(message: Message, bot: Bot, command: CommandObject) -> None:
     ctx = await scope(message)
     if ctx is None:
         return
@@ -1690,12 +2012,46 @@ async def cmd_board(message: Message, command: CommandObject) -> None:
             await message.answer(f"доска «{render.esc(str(made['name']))}» создана", reply_markup=menu_main())
             return
         if action == "use" and len(parts) > 1:
+            pinned = feed_messages_of(int(message.chat.id))
             with tx(st().conn):
                 picked = board.pick_board(st().conn, ctx.area_id, parts[1])
                 board.rebind_chat(st().conn, int(message.chat.id), int(picked["id"]), who)
+            await unpin_feeds(bot, int(message.chat.id), pinned)
             await message.answer(
-                f"этот чат ведёт доску «{render.esc(str(picked['name']))}»; закрепим заново: /pin очередь",
+                f"этот чат ведёт доску «{render.esc(str(picked['name']))}»; "
+                "закреплённые ленты сняты, закрепим заново: /pin очередь",
                 reply_markup=menu_main(),
+            )
+            return
+        if action == "rename" and len(parts) > 1:
+            words = parts[1].split()
+            old = board.pick_board(st().conn, ctx.area_id, " ".join(words[:-1]) or parts[1])
+            with tx(st().conn):
+                made = board.rename_board(st().conn, int(old["id"]), words[-1], who)
+            await message.answer(
+                f"доска «{render.esc(str(old['name']))}» → «{render.esc(str(made['name']))}»"
+            )
+            return
+        if action in ("archive", "unarchive") and len(parts) > 1:
+            picked = board.pick_board(st().conn, ctx.area_id, parts[1])
+            with tx(st().conn):
+                if action == "archive":
+                    board.archive_board(st().conn, int(picked["id"]), who)
+                else:
+                    board.unarchive_board(st().conn, int(picked["id"]), who)
+            mark = "в архиве: только чтение" if action == "archive" else "снова работает"
+            await message.answer(f"доска «{render.esc(str(picked['name']))}» — {mark}")
+            return
+        if action == "delete" and len(parts) > 1:
+            picked = board.pick_board(st().conn, ctx.area_id, parts[1])
+            counts = board.board_counts(st().conn, int(picked["id"]))
+            await ask_confirm(
+                message,
+                "board",
+                int(picked["id"]),
+                f"⚠️ удалю доску «{render.esc(str(picked['name']))}»: "
+                f"{counts['tasks']} задач, {counts['columns']} колонок, {counts['feeds']} лент. "
+                "С этой доски должен вести чат на другую доску: /board use. Копию сделаю заранее.",
             )
             return
         found = board.list_boards(st().conn, ctx.area_id)
@@ -1708,7 +2064,11 @@ async def cmd_board(message: Message, command: CommandObject) -> None:
     lines = []
     for item in found:
         bound = " · этот чат" if item["chat_id"] == int(message.chat.id) else ""
-        lines.append(f"<b>{render.esc(str(item['name']))}</b>: {item['open_tasks']} открытых{bound}")
+        archived = " · 🔒 архив" if item.get("archived_at") is not None else ""
+        lines.append(
+            f"<b>{render.esc(str(item['name']))}</b>: "
+            f"{item['open_tasks']} открытых{bound}{archived}"
+        )
     keys = _kb([[_btn("🆕 доска", "ask:board"), _btn("🔗 перевести чат", "ask:use")]])
     await message.answer("\n".join(lines), reply_markup=keys)
 
@@ -1872,6 +2232,73 @@ async def finish_flood(message: Message, bot: Bot, text: str) -> None:
     await message.answer(
         f"⛈ потоп: удалено {gone['tasks']} задач, {gone['boards']} досок, {gone['areas']} областей\n"
         f"копия: {manifest['path']}\nдальше — /start, и бот заведёт новую область",
+        reply_markup=menu_main(),
+    )
+
+
+# --- подтверждение hard-удаления: область, доска, команда ---------------
+
+CONFIRM_FLOW = "confirm"
+CONFIRM_WORDS = ("удали", "удалить", "да", "yes")
+KIND_WORDS = {"area": "область", "board": "доску", "team": "команду"}
+COUNT_WORDS = {
+    "tasks": "задач",
+    "boards": "досок",
+    "columns": "колонок",
+    "feeds": "лент",
+    "teams": "команд",
+    "themes": "тем",
+    "labels": "ярлыков",
+}
+
+
+async def ask_confirm(message: Message, kind: str, obj_id: int, text: str) -> None:
+    """Первое переспрашивание перед удалением: ждём из чата слово «удали»."""
+    st().conn.execute(
+        "INSERT OR REPLACE INTO flows (chat_id, action, arg, updated_at) VALUES (?, ?, ?, ?)",
+        (int(message.chat.id), CONFIRM_FLOW, json.dumps({"kind": kind, "id": int(obj_id)}), now()),
+    )
+    await message.answer(
+        text + "\nнапиши «удали» — или «отмена»",
+        reply_markup=_kb([[_btn("✖ отмена", "do:menu")]]),
+    )
+
+
+async def finish_confirm(message: Message, row: sqlite3.Row, text: str) -> None:
+    """Сошло слово — удаляем hard; копия всей базы пишется заранее."""
+    try:
+        data = json.loads(str(row["arg"] or "{}"))
+    except json.JSONDecodeError:
+        data = {}
+    kind, obj_id = str(data.get("kind", "")), int(data.get("id") or 0)
+    if kind not in KIND_WORDS or text.strip().lower() not in CONFIRM_WORDS:
+        await message.answer("отменил: ничего не удалено", reply_markup=menu_main())
+        return
+    if message.from_user is None:
+        return
+    who = int(message.from_user.id)
+    conn = st().conn
+    try:
+        # копия пишется до транзакции: conn.backup() не терпит открытой tx
+        manifest = backup.dump(conn, backup.BACKUP_DIR, tz=st().tz, why=f"удаление: {kind}")
+        with tx(conn):
+            if kind == "area":
+                gone = board.delete_area(conn, obj_id, who)
+            elif kind == "board":
+                gone = board.delete_board(conn, obj_id, who)
+            else:
+                gone = {"name": board.delete_team(conn, obj_id, who), "counts": {}}
+    except board.BoardError as exc:
+        await message.answer(str(exc), reply_markup=menu_main())
+        return
+    counts = ", ".join(
+        f"{v} {COUNT_WORDS.get(k, k)}" for k, v in (gone.get("counts") or {}).items()
+    )
+    tail = f"\nвместе с нею: {counts}" if counts else ""
+    after = "\nдальше этот чат начнёт с новой области" if kind == "area" else ""
+    await message.answer(
+        f"🗑 удалил {KIND_WORDS[kind]} «{render.esc(str(gone['name']))}»{tail}\n"
+        f"копия: {manifest['path']}{after}",
         reply_markup=menu_main(),
     )
 
@@ -2206,39 +2633,61 @@ async def _tpl_text(message: Message, ctx: Ctx, step: str, text: str) -> None:
 
 
 @router.message(Command("themes"))
-async def cmd_themes(message: Message) -> None:
+async def cmd_themes(message: Message, command: CommandObject) -> None:
     ctx = await scope(message)
     if ctx is None:
         return
-    items = board.list_themes(st().conn, ctx.area_id, None)
+    include_all = (command.args or "").strip().lower() in ("all", "все")
+    items = board.list_themes(st().conn, ctx.area_id, None if include_all else "open")
     if not items:
-        await message.answer(
-            "тем пока нет: их создаёт шаблон задачи или /theme название", reply_markup=menu_main()
-        )
+        hint = "их создаёт шаблон задачи или /theme название"
+        closed = "" if include_all else " · /themes all покажет и закрытые"
+        await message.answer(f"тем пока нет: {hint}{closed}", reply_markup=menu_main())
         return
     lines, rows = [], []
     for item in items:
         closed = item["status"] == "closed"
         lines.append(
-            f"{'🔒' if closed else '🗂'} <b>{render.esc(str(item['title']))}</b>: "
+            f"{'🔒' if closed else '🗂'} <b>{render.esc(str(item['title']))}</b> #{item['id']}: "
             f"{item['open']} в работе, {item['closed']} готово"
         )
-        rows.append(
-            [
-                _btn(
-                    "🔓 открыть" if closed else "🔒 закрыть",
-                    f"th:{'open' if closed else 'close'}:{item['id']}",
-                )
-            ]
-        )
-    rows.append([_btn("➕ новая тема", "ask:theme")])
+        row = [
+            _btn(
+                "🔓 открыть" if closed else "🔒 закрыть",
+                f"th:{'open' if closed else 'close'}:{item['id']}",
+            )
+        ]
+        if int(item["open"]) + int(item["closed"]) == 0:
+            row.append(_btn("🗑 удалить", f"th:del:{item['id']}"))
+        rows.append(row)
+    tail = [_btn("➕ новая тема", "ask:theme")]
+    if not include_all:
+        tail.append(_btn("🔒 и закрытые", "do:themes:all"))
+    rows.append(tail)
     await message.answer("\n".join(lines), reply_markup=_kb(rows))
+
+
+def _pick_theme(conn: sqlite3.Connection, area_id: int, ref: str) -> dict[str, Any]:
+    """Тема области по названию или номеру — для /theme delete."""
+    ref = (ref or "").strip()
+    if ref.isdigit():
+        row = conn.execute(
+            "SELECT * FROM themes WHERE id = ? AND area_id = ?", (int(ref), area_id)
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM themes WHERE area_id = ? AND lower(title) = lower(?)", (area_id, ref)
+        ).fetchone()
+    if row is None:
+        raise board.NotFound(f"в области нет такой темы: {ref}")
+    return dict(row)
 
 
 @router.message(Command("theme"))
 async def cmd_theme(message: Message, bot: Bot, command: CommandObject) -> None:
     """/theme название — создать тему; /theme 12 название — создать и привязать;
-    /theme 12 - — снять тему с задачи; /theme 12 — список тем кнопками."""
+    /theme 12 - — снять тему с задачи; /theme 12 — список тем кнопками;
+    /theme delete Название — удалить тему без задач."""
     ctx = await scope(message)
     if ctx is None:
         return
@@ -2246,6 +2695,16 @@ async def cmd_theme(message: Message, bot: Bot, command: CommandObject) -> None:
     head = parts[0] if parts else ""
     rest = parts[1].strip() if len(parts) > 1 else ""
     who = int(ctx.who.id)
+    if head.lower() == "delete":
+        try:
+            found = _pick_theme(st().conn, ctx.area_id, rest)
+            with tx(st().conn):
+                board.delete_theme(st().conn, int(found["id"]), who)
+        except board.BoardError as exc:
+            await message.answer(str(exc))
+            return
+        await message.answer(f"тема «{render.esc(str(found['title']))}» удалена", reply_markup=menu_main())
+        return
     if head.isdigit():
         task_id = int(head)
         try:
@@ -2373,6 +2832,15 @@ async def _theme_button(cb: CallbackQuery, bot: Bot, head: str, rest: str, ctx: 
         await cb.answer("нет такой темы")
         return
     if head == "th":
+        if action == "del":
+            try:
+                with tx(st().conn):
+                    item = board.delete_theme(st().conn, theme_id, who)
+            except board.BoardError as exc:
+                await cb.answer(str(exc), show_alert=True)
+                return
+            await cb.answer(f"тема «{str(item['title'])[:30]}» удалена")
+            return
         try:
             with tx(st().conn):
                 item = (
@@ -2466,10 +2934,12 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "note": cmd_note,
     "check": cmd_check,
     "label": cmd_label,
+    "labels": cmd_labels,
     "limit": cmd_limit,
     "undo": cmd_undo,
     "export": cmd_export,
     "digest": cmd_digest,
+    "usage": cmd_usage,
     "area": cmd_area,
     "team": cmd_team,
     "board": cmd_board,

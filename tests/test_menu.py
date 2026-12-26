@@ -108,8 +108,8 @@ async def test_invite_person_the_bot_has_not_seen():
 async def test_second_board_and_rebind():
     conn, bot, _ = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("первая"))
-    await layer.cmd_board(msg(bot, "/board"), args("create Общая"))
-    await layer.cmd_board(msg(bot, "/board"), args("use Общая"))
+    await layer.cmd_board(msg(bot, "/board"), bot, args("create Общая"))
+    await layer.cmd_board(msg(bot, "/board"), bot, args("use Общая"))
     await layer.cmd_add(msg(bot, "/add"), bot, args("вторая"))
     first = board.get_task(conn, 1)
     second = board.get_task(conn, 2)

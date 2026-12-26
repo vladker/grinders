@@ -163,8 +163,8 @@ async def test_shared_board_switch_and_tasks_from_chat():
     conn, bot, _ = fresh()
     await three_people_posted(conn, bot)
     old_board = int(board.board_for_chat(conn, CHAT_ID)["id"])
-    await layer.cmd_board(msg(bot, "/board", 1), args("create Общая"))
-    await layer.cmd_board(msg(bot, "/board", 1), args("use Общая"))
+    await layer.cmd_board(msg(bot, "/board", 1), bot, args("create Общая"))
+    await layer.cmd_board(msg(bot, "/board", 1), bot, args("use Общая"))
     current = board.board_for_chat(conn, CHAT_ID)
     assert current["name"] == "Общая"
     assert int(current["id"]) != old_board

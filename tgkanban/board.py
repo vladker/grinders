@@ -45,6 +45,10 @@ class BadInput(BoardError):
     """Команда неполная или значение непонятное."""
 
 
+class Archived(BoardError):
+    """Объект в архиве: он читается, но уже не меняется."""
+
+
 ROLE_ORDER = ("viewer", "member", "manager", "admin", "owner")
 ROLE_RANK = {role: i for i, role in enumerate(ROLE_ORDER)}
 ROLE_LABEL = {
@@ -66,10 +70,34 @@ _NEW: dict[str, frozenset[str]] = {
             "task.update.free",
             "task.update.self",
             "task.delete.own",
+            "note.delete.own",
+            "view.create",
+            "task.type.set",
         }
     ),
-    "manager": frozenset({"task.update.any", "task.delete.any", "wip.set", "member.manage", "team.manage"}),
-    "admin": frozenset({"column.manage", "role.assign", "area.archive", "board.create"}),
+    "manager": frozenset(
+        {"task.update.any", "task.delete.any", "note.delete.any", "wip.set", "member.manage", "team.manage"}
+    ),
+    "admin": frozenset(
+        {
+            "column.manage",
+            "role.assign",
+            "role.transfer",
+            "area.archive",
+            "area.unarchive",
+            "area.rename",
+            "board.create",
+            "board.manage",
+            "board.rename",
+            "type.manage",
+            "label.manage",
+            "theme.delete",
+            "settings.manage",
+            "retention.set",
+            "audit.read",
+            "view.manage",
+        }
+    ),
     "owner": frozenset({"area.delete", "role.owner"}),
 }
 
@@ -146,6 +174,205 @@ def display_name(conn: sqlite3.Connection, user_id: int | None) -> str:
     if row is None:
         return f"id{user_id}"
     return "@" + row["username"] if row["username"] else (row["full_name"] or f"id{user_id}")
+
+
+# --- настройки, аудит --------------------------------------------------
+
+# Порядок каскада настроек: слой ниже перекрывает слой выше.
+SETTINGS_ORDER = ("global", "group", "area", "board", "user")
+
+
+def _cascades(
+    user_id: int | None,
+    *,
+    area_id: int | None,
+    board_id: int | None,
+    group_id: int | None,
+) -> list[tuple[str, int | None]]:
+    """Слои каскада по порядку: от общего к личному; пустые слои пропускаются."""
+    ids = {"global": 0, "group": group_id, "area": area_id, "board": board_id, "user": user_id}
+    return [(scope, ids[scope]) for scope in SETTINGS_ORDER if ids[scope] is not None]
+
+
+
+def _setting_dict(raw: str | None) -> dict[str, Any]:
+    """Значение настройки: объект, если он записан как JSON, иначе одно значение."""
+    if raw is None:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {"value": raw}
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+def settings_for(
+    conn: sqlite3.Connection,
+    key: str,
+    user_id: int | None = None,
+    *,
+    area_id: int | None = None,
+    board_id: int | None = None,
+    group_id: int | None = None,
+) -> dict[str, Any]:
+    """Настройка ключа по каскаду: общий слой, затем группа, область, доска, человек."""
+    merged: dict[str, Any] = {}
+    legacy = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    if legacy is not None:
+        merged.update(_setting_dict(legacy["value"]))
+    for scope, scope_id in _cascades(user_id, area_id=area_id, board_id=board_id, group_id=group_id):
+        row = conn.execute(
+            "SELECT value FROM settings_scoped WHERE scope = ? AND scope_id = ? AND key = ?",
+            (scope, int(scope_id), key),
+        ).fetchone()
+        if row is not None:
+            merged.update(_setting_dict(row["value"]))
+    return merged
+
+
+def get_settings(
+    conn: sqlite3.Connection,
+    user_id: int,
+    *,
+    area_id: int | None = None,
+    board_id: int | None = None,
+    group_id: int | None = None,
+) -> dict[str, Any]:
+    """Все настройки человека: тот же порядок слоёв, что и у чтения одного ключа."""
+    out: dict[str, Any] = {}
+    for row in conn.execute("SELECT key, value FROM settings"):
+        out[str(row["key"])] = _setting_dict(row["value"])
+    for scope, scope_id in _cascades(user_id, area_id=area_id, board_id=board_id, group_id=group_id):
+        for row in conn.execute(
+            "SELECT key, value FROM settings_scoped WHERE scope = ? AND scope_id = ?",
+            (scope, int(scope_id)),
+        ):
+            out[str(row["key"])] = _setting_dict(row["value"])
+    return out
+
+
+def set_setting(
+    conn: sqlite3.Connection,
+    key: str,
+    value: Any,
+    *,
+    scope: str = "global",
+    scope_id: int = 0,
+    actor_id: int | None = None,
+    area_id: int | None = None,
+) -> None:
+    """Запись настройки в свой слой; право проверяется, если назван автор.
+
+    Общий слой пишется и в старую таблицу settings, чтобы чтение прошлых
+    версий продолало работать. Другие слои в неё не пишутся: иначе личный
+    слой стал бы общим для всех.
+    """
+    if scope not in SETTINGS_ORDER:
+        raise BadInput("слой настройки: общий, группа, область, доска или человек")
+    if actor_id is not None and area_id is not None:
+        require(conn, int(actor_id), int(area_id), "settings.manage")
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    if scope == "global":
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            (key, text, now()),
+        )
+        return
+    conn.execute(
+        "INSERT INTO settings_scoped (scope, scope_id, key, value, updated_at) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(scope, scope_id, key) DO UPDATE SET value = excluded.value, "
+        "updated_at = excluded.updated_at",
+        (scope, int(scope_id), key, text, now()),
+    )
+
+
+def audit(
+    conn: sqlite3.Connection,
+    action: str,
+    target_type: str,
+    target_id: int | None,
+    *,
+    actor_id: int | None = None,
+    area_id: int | None = None,
+    board_id: int | None = None,
+    before: Any = None,
+    after: Any = None,
+) -> None:
+    """Строка журнала: что, с чем, кем и как было до."""
+    conn.execute(
+        "INSERT INTO audit_log (area_id, board_id, user_id, action, target_type, target_id, "
+        "before, after, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            area_id,
+            board_id,
+            actor_id,
+            action,
+            target_type,
+            target_id,
+            json.dumps(before, ensure_ascii=False) if before is not None else None,
+            json.dumps(after, ensure_ascii=False) if after is not None else None,
+            now(),
+        ),
+    )
+
+
+def _audit(
+    conn: sqlite3.Connection,
+    area_id: int,
+    actor_id: int | None,
+    action: str,
+    target_type: str,
+    target_id: int | None,
+    before: Any = None,
+    after: Any = None,
+) -> None:
+    """Короткая запись журнала для области: та же строка, что пишет audit()."""
+    audit(
+        conn,
+        action,
+        target_type,
+        target_id,
+        actor_id=actor_id,
+        area_id=int(area_id),
+        before=before,
+        after=after,
+    )
+
+
+def read_audit(
+    conn: sqlite3.Connection,
+    area_id: int,
+    *,
+    limit: int = 20,
+    action: str | None = None,
+    target_type: str | None = None,
+    user_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Журнал области; право на чтение проверяется, если назван человек."""
+    if user_id is not None:
+        require(conn, int(user_id), int(area_id), "audit.read")
+    sql = "SELECT * FROM audit_log WHERE area_id = ?"
+    params: list[Any] = [area_id]
+    if action:
+        sql += " AND action = ?"
+        params.append(action)
+    if target_type:
+        sql += " AND target_type = ?"
+        params.append(target_type)
+    if user_id is not None:
+        sql += " AND user_id = ?"
+        params.append(int(user_id))
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    params.append(min(int(limit), 100))
+    out = []
+    for row in conn.execute(sql, params):
+        d = dict(row)
+        d["before"] = json.loads(d["before"]) if d["before"] else None
+        d["after"] = json.loads(d["after"]) if d["after"] else None
+        d["actor"] = display_name(conn, d["user_id"])
+        out.append(d)
+    return out
 
 
 # --- области, команды, роли -------------------------------------------
@@ -233,24 +460,105 @@ def area_for_board(conn: sqlite3.Connection, board_id: int) -> int:
     return int(row["area_id"])
 
 
-def list_areas(conn: sqlite3.Connection, user_id: int | None = None) -> list[dict[str, Any]]:
+def list_areas(
+    conn: sqlite3.Connection, user_id: int | None = None, *, include_archived: bool = False
+) -> list[dict[str, Any]]:
+    """Области человека; в архиве их не видно, пока не спросили явно."""
+    hidden = "" if include_archived else "archived = 0"
     if user_id is not None:
+        clauses = [] if include_archived else ["a.archived = 0"]
+        clauses.append(
+            "((am.user_id IS NOT NULL AND am.left_at IS NULL) "
+            "OR (tm.user_id IS NOT NULL AND tm.left_at IS NULL))"
+        )
         rows = conn.execute(
             "SELECT DISTINCT a.* FROM areas a "
             "LEFT JOIN area_members am ON am.area_id = a.id AND am.user_id = ? "
             "LEFT JOIN teams t ON t.area_id = a.id "
             "LEFT JOIN team_members tm ON tm.team_id = t.id AND tm.user_id = ? "
-            "WHERE a.archived = 0 AND (am.user_id IS NOT NULL OR tm.user_id IS NOT NULL) ORDER BY a.id",
+            f"WHERE {' AND '.join(clauses)} ORDER BY a.id",
             (user_id, user_id),
         ).fetchall()
     else:
-        rows = conn.execute("SELECT * FROM areas WHERE archived = 0 ORDER BY id").fetchall()
+        where = f"WHERE {hidden} " if hidden else ""
+        rows = conn.execute(f"SELECT * FROM areas {where}ORDER BY id").fetchall()
     return [dict(r) for r in rows]
+
+
+def rename_area(conn: sqlite3.Connection, area_id: int, name: str, actor_id: int) -> dict[str, Any]:
+    """Имя области меняет админ или владелец; слаг остаётся, по нему идёт /bind."""
+    row = area(conn, area_id)
+    require(conn, actor_id, int(row["id"]), "area.rename")
+    name = (name or "").strip()
+    if not name:
+        raise BadInput("нужно имя области")
+    conn.execute("UPDATE areas SET name = ? WHERE id = ?", (name, int(row["id"])))
+    _audit(
+        conn,
+        int(row["id"]),
+        actor_id,
+        "rename",
+        "area",
+        int(row["id"]),
+        {"name": row["name"]},
+        {"name": name},
+    )
+    return area(conn, int(row["id"]))
+
+
+def archive_area(conn: sqlite3.Connection, area_id: int, actor_id: int) -> dict[str, Any]:
+    """Архив области: всё читается, ничего не меняется; выход — тем же правом."""
+    row = area(conn, area_id)
+    require(conn, actor_id, int(row["id"]), "area.archive")
+    if int(row["archived"]):
+        raise BadInput("область уже в архиве")
+    conn.execute("UPDATE areas SET archived = 1 WHERE id = ?", (int(row["id"]),))
+    _audit(conn, int(row["id"]), actor_id, "archive", "area", int(row["id"]), None, {"archived": 1})
+    return area(conn, int(row["id"]))
+
+
+def unarchive_area(conn: sqlite3.Connection, area_id: int, actor_id: int) -> dict[str, Any]:
+    row = area(conn, area_id)
+    require(conn, actor_id, int(row["id"]), "area.unarchive")
+    if not int(row["archived"]):
+        raise BadInput("область не в архиве")
+    conn.execute("UPDATE areas SET archived = 0 WHERE id = ?", (int(row["id"]),))
+    _audit(conn, int(row["id"]), actor_id, "unarchive", "area", int(row["id"]), {"archived": 1}, None)
+    return area(conn, int(row["id"]))
+
+
+def area_counts(conn: sqlite3.Connection, area_id: int) -> dict[str, int]:
+    """Сколько в области записей по каждому объекту — для подтверждения удаления."""
+    counts = {
+        name: int(conn.execute(f"SELECT COUNT(*) FROM {name} WHERE area_id = ?", (area_id,)).fetchone()[0])
+        for name in ("boards", "teams", "themes", "labels")
+    }
+    counts["tasks"] = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE board_id IN (SELECT id FROM boards WHERE area_id = ?)",
+            (area_id,),
+        ).fetchone()[0]
+    )
+    return counts
+
+
+def delete_area(conn: sqlite3.Connection, area_id: int, actor_id: int) -> dict[str, Any]:
+    """Смерть области: hard-удаление всего, что в ней. Подтверждение и копия — в слое чата."""
+    row = area(conn, area_id)
+    require(conn, actor_id, int(row["id"]), "area.delete")
+    counts = area_counts(conn, int(row["id"]))
+    _audit(conn, int(row["id"]), actor_id, "delete", "area", int(row["id"]), {"name": row["name"]}, None)
+    conn.execute("DELETE FROM areas WHERE id = ?", (int(row["id"]),))
+    return {"name": str(row["name"]), "counts": counts}
 
 
 def create_team(conn: sqlite3.Connection, area_id: int, name: str, actor_id: int) -> dict[str, Any]:
     require(conn, actor_id, area_id, "team.manage")
-    cur = conn.execute("INSERT INTO teams (area_id, name) VALUES (?, ?)", (area_id, name.strip()))
+    cur = conn.execute(
+        "INSERT INTO teams (area_id, slug, name, visibility, created_by, created_at) "
+        "VALUES (?, ?, ?, 'area', ?, ?)",
+        (area_id, slugify(name), name.strip(), actor_id, now()),
+    )
     return dict(conn.execute("SELECT * FROM teams WHERE id = ?", (_last_id(cur),)).fetchone())
 
 
@@ -287,19 +595,112 @@ def add_all_members(conn: sqlite3.Connection, team_id: int, area_id: int) -> int
     return len(rows)
 
 
+# Командные роли — часть той же лестницы, но без владельца.
+TEAM_ROLES = ("viewer", "member", "manager", "admin")
+
+
+def team(conn: sqlite3.Connection, team_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM teams WHERE id = ?", (team_id,)).fetchone()
+    if row is None:
+        raise NotFound("команда не найдена")
+    return dict(row)
+
+
+def team_role(conn: sqlite3.Connection, team_id: int, user_id: int) -> str | None:
+    """Роль человека в команде; вышедший из команды не считается."""
+    row = conn.execute(
+        "SELECT role FROM team_members WHERE team_id = ? AND user_id = ? AND left_at IS NULL",
+        (team_id, user_id),
+    ).fetchone()
+    return str(row["role"]) if row else None
+
+
+def join_team(
+    conn: sqlite3.Connection, team_id: int, actor_id: int, user_id: int, role: str | None = None
+) -> str:
+    """Вход в команду: сам участник или тот, кто ведает составом.
+
+    Командная роль не может быть выше роли человека в области, и владельца
+    области в команде нет — он входит администратором.
+    """
+    t = team(conn, team_id)
+    area_id = int(t["area_id"])
+    if t["archived_at"] is not None:
+        raise Archived("команда в архиве: состав не меняется")
+    target_role = role_of(conn, user_id, area_id)
+    if actor_id != user_id:
+        require(conn, actor_id, area_id, "member.manage")
+    elif target_role is None:
+        raise Forbidden("в команду входит тот, кто уже участвует в области")
+    if target_role == "owner":
+        target_role = "admin"
+    wanted = role or target_role or "member"
+    if wanted not in TEAM_ROLES:
+        raise BadInput("роль в команде: наблюдатель, участник, руководитель, администратор")
+    if target_role is not None and ROLE_RANK[wanted] > ROLE_RANK[target_role]:
+        raise Forbidden("роль в команде не может быть выше роли в области")
+    conn.execute(
+        "INSERT OR REPLACE INTO team_members (team_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
+        (team_id, int(user_id), wanted, now()),
+    )
+    _audit(conn, area_id, actor_id, "join", "team", int(team_id), None, {"role": wanted})
+    return wanted
+
+
+def leave_team(conn: sqlite3.Connection, team_id: int, actor_id: int, user_id: int) -> None:
+    """Выход из команды: роль в области остаётся, строка состава закрывается."""
+    t = team(conn, team_id)
+    area_id = int(t["area_id"])
+    if actor_id != user_id:
+        require(conn, actor_id, area_id, "member.manage")
+    cur = conn.execute(
+        "UPDATE team_members SET left_at = ? WHERE team_id = ? AND user_id = ? AND left_at IS NULL",
+        (now(), team_id, int(user_id)),
+    )
+    if cur.rowcount == 0:
+        raise NotFound("человек не в этой команде")
+    _audit(conn, area_id, actor_id, "leave", "team", int(team_id), None, None)
+
+
+def rename_team(conn: sqlite3.Connection, team_id: int, name: str, actor_id: int) -> dict[str, Any]:
+    """Команду переименовывает тот, кто ведает составом; slug остаётся."""
+    t = team(conn, team_id)
+    require(conn, actor_id, int(t["area_id"]), "team.manage")
+    name = (name or "").strip()
+    if not name:
+        raise BadInput("нужно название команды")
+    conn.execute("UPDATE teams SET name = ? WHERE id = ?", (name, team_id))
+    _audit(conn, int(t["area_id"]), actor_id, "rename", "team", int(team_id), t["name"], name)
+    return team(conn, team_id)
+
+
+def delete_team(conn: sqlite3.Connection, team_id: int, actor_id: int) -> str:
+    """Удаление команды: состав каскадом, приглашения остаются без команды."""
+    t = team(conn, team_id)
+    require(conn, actor_id, int(t["area_id"]), "team.manage")
+    conn.execute("DELETE FROM teams WHERE id = ?", (team_id,))
+    _audit(conn, int(t["area_id"]), actor_id, "delete", "team", int(team_id), t["name"], None)
+    return str(t["name"])
+
+
 def role_of(conn: sqlite3.Connection, user_id: int, area_id: int) -> str | None:
-    """Лучшая роль человека в области: личная роль в области или роль в её команде."""
+    """Лучшая роль человека в области: личная роль или роль в её команде.
+
+    Вышедший из области или из команды роли не даёт: строка остаётся как
+    история, но перестает учитываться.
+    """
     roles = [
         r["role"]
         for r in conn.execute(
-            "SELECT role FROM area_members WHERE area_id = ? AND user_id = ?", (area_id, user_id)
+            "SELECT role FROM area_members WHERE area_id = ? AND user_id = ? AND left_at IS NULL",
+            (area_id, user_id),
         )
     ]
     roles += [
         r["role"]
         for r in conn.execute(
             "SELECT tm.role FROM team_members tm JOIN teams t ON t.id = tm.team_id "
-            "WHERE t.area_id = ? AND tm.user_id = ?",
+            "WHERE t.area_id = ? AND tm.user_id = ? AND tm.left_at IS NULL",
             (area_id, user_id),
         )
     ]
@@ -310,10 +711,14 @@ def role_of(conn: sqlite3.Connection, user_id: int, area_id: int) -> str | None:
 
 def require(conn: sqlite3.Connection, user_id: int, area_id: int, action: str) -> str:
     role = role_of(conn, user_id, area_id)
-    if allowed(role, action):
-        return role or "guest"
-    have = ROLE_LABEL.get(role or "guest", ROLE_LABEL["guest"])
-    raise Forbidden(f"роль «{have}» не позволяет это делать")
+    if not allowed(role, action):
+        have = ROLE_LABEL.get(role or "guest", ROLE_LABEL["guest"])
+        raise Forbidden(f"роль «{have}» не позволяет это делать")
+    # Область в архиве читается вся; меняется только сам архив и передача владения.
+    archived_actions = {"area.archive", "area.unarchive", "role.transfer", "role.owner", "board.read"}
+    if action not in archived_actions and area(conn, area_id)["archived"]:
+        raise Archived("область в архиве: только чтение")
+    return role or "guest"
 
 
 def invite(
@@ -421,13 +826,120 @@ def set_role(conn: sqlite3.Connection, area_id: int, target_id: int, role: str, 
         "INSERT OR REPLACE INTO area_members (area_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
         (area_id, target_id, role, now()),
     )
+    _audit(conn, area_id, actor_id, "role", "member", int(target_id), current, role)
     return role
+
+
+def _close_membership(conn: sqlite3.Connection, area_id: int, user_id: int) -> None:
+    """Закрывает состав области и, следом, команды этой области для человека."""
+    cur = conn.execute(
+        "UPDATE area_members SET left_at = ? WHERE area_id = ? AND user_id = ? AND left_at IS NULL",
+        (now(), int(area_id), int(user_id)),
+    )
+    if cur.rowcount == 0:
+        raise NotFound("человек не в составе области")
+    conn.execute(
+        "UPDATE team_members SET left_at = ? WHERE user_id = ? AND left_at IS NULL "
+        "AND team_id IN (SELECT id FROM teams WHERE area_id = ?)",
+        (now(), int(user_id), int(area_id)),
+    )
+
+
+def add_area_member(
+    conn: sqlite3.Connection, area_id: int, user_id: int, role: str, actor_id: int
+) -> str:
+    """Возвращает человека в состав: строка, закрытая выходом, открывается снова."""
+    require(conn, actor_id, int(area_id), "member.manage")
+    if role not in ROLE_RANK or role == "owner":
+        raise BadInput("роли: наблюдатель, участник, руководитель, админ")
+    row = conn.execute(
+        "SELECT role, left_at FROM area_members WHERE area_id = ? AND user_id = ?", (area_id, int(user_id))
+    ).fetchone()
+    if row is not None and row["left_at"] is None:
+        raise BadInput("человек уже в составе области — измени роль через /role")
+    if row is None:
+        conn.execute(
+            "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
+            (int(area_id), int(user_id), role, now()),
+        )
+    else:
+        conn.execute(
+            "UPDATE area_members SET role = ?, left_at = NULL WHERE area_id = ? AND user_id = ?",
+            (role, int(area_id), int(user_id)),
+        )
+    _audit(conn, int(area_id), actor_id, "join", "member", int(user_id), None, role)
+    return role
+
+
+def leave_area(conn: sqlite3.Connection, area_id: int, actor_id: int, user_id: int) -> None:
+    """Свой выход: любой участник области. Человек остаётся в реестре users."""
+    if int(actor_id) != int(user_id):
+        raise BadInput("из области выходит сам человек; других выселяет /people remove")
+    require(conn, actor_id, int(area_id), "task.create")
+    before = role_of(conn, int(user_id), int(area_id))
+    _close_membership(conn, int(area_id), int(user_id))
+    _audit(conn, int(area_id), actor_id, "leave", "member", int(user_id), before, None)
+
+
+def kick(conn: sqlite3.Connection, area_id: int, actor_id: int, user_id: int) -> str:
+    """Выселение: руководитель и выше, и только того, кто ниже самого себя."""
+    mine = require(conn, actor_id, int(area_id), "member.manage")
+    if int(actor_id) == int(user_id):
+        raise BadInput("себя выселить нельзя — выйди сам")
+    current = role_of(conn, int(user_id), int(area_id))
+    if current is None:
+        raise NotFound("человек не в составе области")
+    if current == "owner":
+        raise Forbidden("владельца нельзя выселить: передай область через /area transfer")
+    if ROLE_RANK[current] >= ROLE_RANK[mine]:
+        raise Forbidden("нельзя выселять того, кто не ниже себя")
+    _close_membership(conn, int(area_id), int(user_id))
+    _audit(conn, int(area_id), actor_id, "remove", "member", int(user_id), current, None)
+    return str(current)
+
+
+def transfer_owner(conn: sqlite3.Connection, area_id: int, new_owner_id: int, actor_id: int) -> int:
+    """Область передаёт только её владелец; уходящий становится админом."""
+    mine = require(conn, actor_id, int(area_id), "role.transfer")
+    if mine != "owner":
+        raise Forbidden("область передаёт только её владелец")
+    current = conn.execute(
+        "SELECT user_id FROM area_members WHERE area_id = ? AND role = 'owner' AND left_at IS NULL",
+        (int(area_id),),
+    ).fetchone()
+    if current is None:
+        raise NotFound("у области нет владельца")
+    if int(new_owner_id) == int(current["user_id"]):
+        raise BadInput("область уже принадлежит этому человеку")
+    if role_of(conn, int(new_owner_id), int(area_id)) is None:
+        raise BadInput("нужен участник области: сначала /invite")
+    _audit(
+        conn,
+        int(area_id),
+        actor_id,
+        "transfer",
+        "area",
+        int(area_id),
+        {"owner": int(current["user_id"])},
+        {"owner": int(new_owner_id)},
+    )
+    conn.execute(
+        "UPDATE area_members SET role = 'admin' WHERE area_id = ? AND user_id = ?",
+        (int(area_id), int(current["user_id"])),
+    )
+    conn.execute(
+        "UPDATE area_members SET role = 'owner' WHERE area_id = ? AND user_id = ?",
+        (int(area_id), int(new_owner_id)),
+    )
+    conn.execute("UPDATE areas SET owner_id = ? WHERE id = ?", (int(new_owner_id), int(area_id)))
+    return int(new_owner_id)
 
 
 def members(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT am.user_id, am.role, u.username, u.full_name FROM area_members am "
-        "JOIN users u ON u.tg_user_id = am.user_id WHERE am.area_id = ? ORDER BY am.role DESC, u.username",
+        "SELECT am.user_id, am.role, am.joined_at, am.left_at, u.username, u.full_name FROM area_members am "
+        "JOIN users u ON u.tg_user_id = am.user_id "
+        "WHERE am.area_id = ? AND am.left_at IS NULL ORDER BY am.role DESC, u.username",
         (area_id,),
     ).fetchall()
     teams = {
@@ -559,14 +1071,21 @@ def create_board(
     return board_info(conn, board_id)
 
 
-def list_boards(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
-    rows = conn.execute("SELECT id FROM boards WHERE area_id = ? ORDER BY id", (area_id,)).fetchall()
+def list_boards(
+    conn: sqlite3.Connection, area_id: int, *, include_archived: bool = False
+) -> list[dict[str, Any]]:
+    """Доски области; архивные видны только когда их явно спросили."""
+    rows = conn.execute(
+        "SELECT id FROM boards WHERE area_id = ?"
+        f"{'' if include_archived else ' AND archived_at IS NULL'} ORDER BY id",
+        (area_id,),
+    ).fetchall()
     return [board_info(conn, int(r["id"])) for r in rows]
 
 
 def pick_board(conn: sqlite3.Connection, area_id: int, ref: str) -> dict[str, Any]:
     needle = ref.strip().lower()
-    found = list_boards(conn, area_id)
+    found = list_boards(conn, area_id, include_archived=True)
     for item in found:
         if needle in (str(item["id"]), str(item["name"]).lower()):
             return item
@@ -574,6 +1093,89 @@ def pick_board(conn: sqlite3.Connection, area_id: int, ref: str) -> dict[str, An
         if str(item["name"]).lower().startswith(needle):
             return item
     raise NotFound("нет такой доски; есть: " + ", ".join(str(i["name"]) for i in found))
+
+
+def _guard_board(conn: sqlite3.Connection, board_id: int) -> dict[str, Any]:
+    """Доска в архиве читается вся, но на ней ничего не меняется."""
+    info = board_info(conn, board_id)
+    if info.get("archived_at") is not None:
+        raise Archived(f"доска «{info['name']}» в архиве: только чтение")
+    return info
+
+
+def rename_board(conn: sqlite3.Connection, board_id: int, name: str, actor_id: int) -> dict[str, Any]:
+    """Название доски меняет админ области; привязка чата при этом не трогается."""
+    info = board_info(conn, board_id)
+    require(conn, actor_id, int(info["area_id"]), "board.rename")
+    name = (name or "").strip()
+    if not name:
+        raise BadInput("нужно название доски")
+    try:
+        conn.execute("UPDATE boards SET name = ? WHERE id = ?", (name, int(info["id"])))
+    except sqlite3.IntegrityError as exc:
+        raise BadInput(f"доска «{name}» уже есть") from exc
+    _audit(
+        conn,
+        int(info["area_id"]),
+        actor_id,
+        "rename",
+        "board",
+        int(info["id"]),
+        {"name": info["name"]},
+        {"name": name},
+    )
+    return board_info(conn, int(info["id"]))
+
+
+def archive_board(conn: sqlite3.Connection, board_id: int, actor_id: int) -> dict[str, Any]:
+    """Архив доски: задачи и лента остаются, но на доске ничего не меняется."""
+    info = board_info(conn, board_id)
+    require(conn, actor_id, int(info["area_id"]), "board.manage")
+    if info.get("archived_at") is not None:
+        raise BadInput("доска уже в архиве")
+    conn.execute("UPDATE boards SET archived_at = ? WHERE id = ?", (now(), int(info["id"])))
+    _audit(conn, int(info["area_id"]), actor_id, "archive", "board", int(info["id"]), None, {"archived": 1})
+    return board_info(conn, int(info["id"]))
+
+
+def unarchive_board(conn: sqlite3.Connection, board_id: int, actor_id: int) -> dict[str, Any]:
+    info = board_info(conn, board_id)
+    require(conn, actor_id, int(info["area_id"]), "board.manage")
+    if info.get("archived_at") is None:
+        raise BadInput("доска не в архиве")
+    conn.execute("UPDATE boards SET archived_at = NULL WHERE id = ?", (int(info["id"]),))
+    _audit(conn, int(info["area_id"]), actor_id, "unarchive", "board", int(info["id"]), {"archived": 1}, None)
+    return board_info(conn, int(info["id"]))
+
+
+def board_counts(conn: sqlite3.Connection, board_id: int) -> dict[str, int]:
+    """Сколько на доске записей — для подтверждения удаления."""
+    counts = {
+        name: int(conn.execute(f"SELECT COUNT(*) FROM {name} WHERE board_id = ?", (board_id,)).fetchone()[0])
+        for name in ("columns", "tasks", "feeds")
+    }
+    return counts
+
+
+def delete_board(conn: sqlite3.Connection, board_id: int, actor_id: int) -> dict[str, Any]:
+    """Смерть доски: hard-удаление колонок, задач и лент. Копию делает слой чата."""
+    info = board_info(conn, board_id)
+    require(conn, actor_id, int(info["area_id"]), "board.manage")
+    if info.get("chat_id") is not None:
+        raise BadInput("доска привязана к чату: сначала привяжи чат к другой доске")
+    counts = board_counts(conn, int(info["id"]))
+    _audit(
+        conn,
+        int(info["area_id"]),
+        actor_id,
+        "delete",
+        "board",
+        int(info["id"]),
+        {"name": info["name"]},
+        None,
+    )
+    conn.execute("DELETE FROM boards WHERE id = ?", (int(info["id"]),))
+    return {"name": str(info["name"]), "counts": counts}
 
 
 def rebind_chat(conn: sqlite3.Connection, chat_id: int, board_id: int, actor_id: int) -> dict[str, Any]:
@@ -662,25 +1264,107 @@ def _event(
     )
 
 
-def _snapshot(t: dict[str, Any]) -> str:
-    keys = (
-        "column_id",
-        "position",
-        "priority",
-        "assignee_id",
-        "due_at",
-        "blocked_reason",
-        "closed_at",
-        "title",
-        "notes",
+# Поля задачи, которые снимок хранит; спутники хранятся отдельно, целиком.
+_SNAPSHOT_FIELDS = (
+    "column_id",
+    "position",
+    "priority",
+    "assignee_id",
+    "due_at",
+    "blocked_reason",
+    "closed_at",
+    "title",
+    "notes",
+    "theme_id",
+    "type_id",
+    "archived_at",
+)
+
+# Спутники в children: имя таблицы и как её читать.
+_SNAPSHOT_CHILDREN = (
+    ("labels", "SELECT l.id, l.name, l.color, l.explicit FROM labels l "
+               "JOIN task_labels tl ON tl.label_id = l.id WHERE tl.task_id = ? ORDER BY l.id"),
+    ("notes", "SELECT id, author_id, body, created_at FROM comments WHERE task_id = ? ORDER BY id"),
+    ("checks", "SELECT id, text, done FROM checks WHERE task_id = ? ORDER BY id"),
+    ("links", "SELECT task_id, depends_on FROM links WHERE task_id = ? OR depends_on = ? "
+              "ORDER BY task_id, depends_on"),
+    ("participants", "SELECT user_id, role FROM task_participants WHERE task_id = ? ORDER BY user_id"),
+)
+
+
+def _snapshot(conn: sqlite3.Connection, t: dict[str, Any]) -> str:
+    """Снимок задачи целиком: поля и все спутники, чтобы отмена восстанавливала всё."""
+    task_id = int(t["id"])
+    children: dict[str, Any] = {}
+    for name, sql in _SNAPSHOT_CHILDREN:
+        params = (task_id,) if sql.count("?") == 1 else (task_id, task_id)
+        children[name] = [dict(r) for r in conn.execute(sql, params)]
+    return json.dumps(
+        {"task": {k: t.get(k) for k in _SNAPSHOT_FIELDS}, "children": children},
+        ensure_ascii=False,
     )
-    return json.dumps({k: t[k] for k in keys}, ensure_ascii=False)
+
+
+def _read_snapshot(raw: str | None) -> dict[str, Any]:
+    """Снимок как словарь: старые строки были плоскими, новые — task с children."""
+    try:
+        parsed = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    task = parsed.get("task", parsed)
+    children = parsed.get("children", {})
+    return {
+        "task": task if isinstance(task, dict) else {},
+        "children": children if isinstance(children, dict) else {},
+    }
+
+
+def _restore_children(conn: sqlite3.Connection, task_id: int, children: dict[str, Any]) -> None:
+    """Возвращает спутники снимка; идентификаторы не сохраняются, порядок — по снимку."""
+    area_id = area_for_board(conn, get_task(conn, task_id)["board_id"])
+    for row in children.get("labels", []):
+        label_id = conn.execute(
+            "SELECT id FROM labels WHERE area_id = ? AND name = ?", (area_id, row["name"])
+        ).fetchone()
+        if label_id is None:
+            cur = conn.execute(
+                "INSERT INTO labels (area_id, name, color, explicit) VALUES (?, ?, ?, ?)",
+                (area_id, row["name"], row["color"], int(row["explicit"] or 0)),
+            )
+            label_id = {"id": _last_id(cur)}
+        conn.execute(
+            "INSERT OR IGNORE INTO task_labels (task_id, label_id) VALUES (?, ?)",
+            (task_id, int(label_id["id"])),
+        )
+    for row in children.get("notes", []):
+        conn.execute(
+            "INSERT INTO comments (task_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
+            (task_id, row["author_id"], row["body"], row["created_at"]),
+        )
+    for row in children.get("checks", []):
+        conn.execute(
+            "INSERT INTO checks (task_id, text, done, position, created_by) VALUES (?, ?, ?, ?, ?)",
+            (task_id, row["text"], int(row["done"]), row.get("position", 0), row.get("created_by")),
+        )
+    for row in children.get("links", []):
+        conn.execute(
+            "INSERT OR IGNORE INTO links (task_id, depends_on) VALUES (?, ?)",
+            (int(row["task_id"]), int(row["depends_on"])),
+        )
+    for row in children.get("participants", []):
+        conn.execute(
+            "INSERT OR IGNORE INTO task_participants (task_id, user_id, role, added_at) "
+            "VALUES (?, ?, ?, ?)",
+            (task_id, int(row["user_id"]), str(row["role"]), now()),
+        )
 
 
 def _undo(conn: sqlite3.Connection, user_id: int, t: dict[str, Any], kind: str) -> None:
     conn.execute(
         "INSERT INTO undo (user_id, task_id, kind, before, created_at) VALUES (?, ?, ?, ?, ?)",
-        (user_id, t["id"], kind, _snapshot(t), now()),
+        (user_id, t["id"], kind, _snapshot(conn, t), now()),
     )
 
 
@@ -716,12 +1400,14 @@ def create_task(
 ) -> dict[str, Any]:
     area_id = area_for_board(conn, board_id)
     require(conn, actor_id, area_id, "task.create")
+    _guard_board(conn, board_id)
     title = (title or "").strip()
     if not title:
         raise BadInput("нужен текст задачи")
     target = pick_column(conn, board_id, column_ref) if column_ref else pick_column(conn, board_id, "queue")
-    if assignee_id is not None:
-        _check_wip(conn, target, incoming=1)
+    # Лимит колонки проверяется при создании, а не только при переносе: иначе
+    # «В работе» заполняется задачами без исполнителя, которых никто не считает.
+    _check_wip(conn, target, incoming=1)
     cur = conn.execute(
         "INSERT INTO tasks (board_id, column_id, title, notes, priority, assignee_id, created_by, due_at, "
         "position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -772,6 +1458,7 @@ def move_task(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     t = get_task(conn, task_id)
     board_id = int(t["board_id"])
+    _guard_board(conn, board_id)
     current = column(conn, int(t["column_id"]))
     target = pick_column(conn, board_id, to) if to else shift_column(conn, current, int(step or 0))
     if target["id"] == current["id"]:
@@ -846,6 +1533,33 @@ def _release_dependents(conn: sqlite3.Connection, closed_id: int, actor_id: int)
     return out
 
 
+def _would_cycle(conn: sqlite3.Connection, task_id: int, blocker_id: int) -> bool:
+    """Ждёт ли блокер (прямо или через цепочку) саму задачу — тогда получится круг."""
+    seen: set[int] = set()
+    stack = [int(blocker_id)]
+    while stack:
+        node = stack.pop()
+        if node == int(task_id):
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(
+            int(r["depends_on"])
+            for r in conn.execute("SELECT depends_on FROM links WHERE task_id = ?", (node,))
+        )
+    return False
+
+
+def _mirror_link(conn: sqlite3.Connection, blocker_id: int, task_id: int, actor_id: int, kind: str) -> None:
+    """Зависимость пишется и в словарь связей: там вид связи и автор."""
+    conn.execute(
+        "INSERT OR IGNORE INTO task_links (from_task, to_task, kind, created_by, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (int(blocker_id), int(task_id), kind, actor_id, now()),
+    )
+
+
 def depend(conn: sqlite3.Connection, task_id: int, blocker_id: int, actor_id: int) -> None:
     t, b = get_task(conn, task_id), get_task(conn, blocker_id)
     require(
@@ -856,11 +1570,63 @@ def depend(conn: sqlite3.Connection, task_id: int, blocker_id: int, actor_id: in
     )
     if task_id == blocker_id:
         raise BadInput("задача не может ждать сама себя")
+    if _would_cycle(conn, task_id, blocker_id):
+        raise BadInput(f"получается круг: {blocker_id} и так ждёт {task_id}")
+    _mirror_link(conn, blocker_id, task_id, actor_id, "blocks")
     conn.execute("INSERT OR IGNORE INTO links (task_id, depends_on) VALUES (?, ?)", (task_id, blocker_id))
     _event(conn, task_id, actor_id, "depends", f"ждёт {blocker_id}")
     if b["closed_at"] is None and t["closed_at"] is None:
         reason = f"ждёт {blocker_id}: {b['title']}"
         move_to_blocked_reason(conn, task_id, actor_id, reason)
+
+
+def unlink(
+    conn: sqlite3.Connection, task_id: int, blocker_id: int, actor_id: int
+) -> tuple[dict[str, Any], bool]:
+    """Снимает зависимость (`/depends 12 -`).
+
+    Колонка сама не меняется: задача остаётся в «Блоке». Если это был последний
+    открытый блокер, авто-причина «ждёт N: …» теряет источник и становится
+    причиной человека — текст сохраняется, но требует редактирования, и об этом
+    говорит второй ответ.
+    """
+    t = _guard_edit(conn, task_id, actor_id)
+    area_id = area_for_board(conn, int(t["board_id"]))
+    if conn.execute(
+        "SELECT 1 FROM links WHERE task_id = ? AND depends_on = ?", (task_id, blocker_id)
+    ).fetchone() is None:
+        raise NotFound(f"задача {task_id} не ждёт {blocker_id}")
+    conn.execute("DELETE FROM links WHERE task_id = ? AND depends_on = ?", (task_id, blocker_id))
+    conn.execute(
+        "DELETE FROM task_links WHERE from_task = ? AND to_task = ? AND kind = 'blocks'",
+        (blocker_id, task_id),
+    )
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "unlink", f"снята зависимость от {blocker_id}")
+    current = column(conn, int(t["column_id"]))
+    if current["kind"] != "blocked":
+        return get_task(conn, task_id), False
+    open_blockers = conn.execute(
+        "SELECT COUNT(*) FROM links l JOIN tasks b ON b.id = l.depends_on "
+        "WHERE l.task_id = ? AND b.closed_at IS NULL",
+        (task_id,),
+    ).fetchone()
+    if int(open_blockers[0] or 0):
+        return get_task(conn, task_id), False
+    reason = str(t["blocked_reason"] or "")
+    if not reason.startswith(f"ждёт {blocker_id}"):
+        return get_task(conn, task_id), False
+    _audit(
+        conn,
+        area_id,
+        actor_id,
+        "unlink",
+        "task",
+        int(task_id),
+        {"reason": reason},
+        {"reason": reason, "manual": True},
+    )
+    return get_task(conn, task_id), True
 
 
 def move_to_blocked_reason(
@@ -913,9 +1679,20 @@ def set_priority(conn: sqlite3.Connection, task_id: int, actor_id: int, priority
     return get_task(conn, task_id)
 
 
+def _is_helper(conn: sqlite3.Connection, task_id: int, actor_id: int) -> bool:
+    """Помощник задачи: тот, кто в списке участников или в старой таблице helpers."""
+    row = conn.execute(
+        "SELECT 1 FROM task_helpers WHERE task_id = ? AND user_id = ? "
+        "UNION SELECT 1 FROM task_participants WHERE task_id = ? AND user_id = ? AND removed_at IS NULL",
+        (task_id, actor_id, task_id, actor_id),
+    ).fetchone()
+    return row is not None
+
+
 def _guard_edit(conn: sqlite3.Connection, task_id: int, actor_id: int) -> dict[str, Any]:
     t = get_task(conn, task_id)
-    if t["assignee_id"] == actor_id:
+    # Помощник может править задачу так же, как её исполнитель.
+    if t["assignee_id"] == actor_id or _is_helper(conn, task_id, actor_id):
         action = "task.update.self"
     elif t["assignee_id"] is None:
         action = "task.update.free"
@@ -939,6 +1716,9 @@ def set_due(conn: sqlite3.Connection, task_id: int, actor_id: int, due_at: int |
     t = _guard_edit(conn, task_id, actor_id)
     _undo(conn, actor_id, t, "due")
     conn.execute("UPDATE tasks SET due_at = ?, updated_at = ? WHERE id = ?", (due_at, now(), task_id))
+    # Новый срок — новый отсчёт: отметки прошлой рассылки убираются, иначе
+    # «через 24 часа» не придёт, а «просрочено» останется от старого срока.
+    conn.execute("DELETE FROM reminders WHERE task_id = ?", (task_id,))
     _event(conn, task_id, actor_id, "due", str(due_at))
     return get_task(conn, task_id)
 
@@ -961,6 +1741,7 @@ def reorder(conn: sqlite3.Connection, task_id: int, actor_id: int, up: bool) -> 
 
 
 def delete_task(conn: sqlite3.Connection, task_id: int, actor_id: int) -> str:
+    """Смерть задачи: строка удаляется, но полный снимок остаётся в undo."""
     t = get_task(conn, task_id)
     area_id = area_for_board(conn, int(t["board_id"]))
     if t["created_by"] == actor_id:
@@ -969,18 +1750,22 @@ def delete_task(conn: sqlite3.Connection, task_id: int, actor_id: int) -> str:
         require(conn, actor_id, area_id, "task.delete.any")
     conn.execute(
         "INSERT INTO undo (user_id, task_id, kind, before, created_at) VALUES (?, ?, 'delete', ?, ?)",
-        (actor_id, task_id, _snapshot(t), now()),
+        (actor_id, task_id, _snapshot(conn, t), now()),
     )
     conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+    _audit(conn, area_id, actor_id, "delete", "task", int(task_id), {"title": t["title"]}, None)
     return t["title"]
 
 
 def undo_last(conn: sqlite3.Connection, user_id: int) -> str:
+    """Отменяет последнее изменение пользователя: поля задачи и её спутники."""
     row = conn.execute(
         "SELECT * FROM undo WHERE user_id = ? AND undone = 0 ORDER BY id DESC LIMIT 1", (user_id,)
     ).fetchone()
     if row is None:
         raise NotFound("нечего отменять")
+    snap = _read_snapshot(row["before"])
+    before = snap["task"]
     t = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["task_id"],)).fetchone()
     if row["kind"] == "create":
         if t is not None:
@@ -988,30 +1773,33 @@ def undo_last(conn: sqlite3.Connection, user_id: int) -> str:
         conn.execute("UPDATE undo SET undone = 1 WHERE id = ?", (row["id"],))
         return f"задача {row['task_id']} удалена"
     if t is None:
-        before = json.loads(row["before"])
+        # Задачи больше нет: возвращаем её с тем же заголовком и всеми спутниками.
         cur = conn.execute(
-            "INSERT INTO tasks (board_id, column_id, title, notes, priority, assignee_id, "
-            "created_by, due_at, blocked_reason, position, created_at, updated_at, closed_at) "
-            "VALUES ((SELECT board_id FROM columns WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (board_id, column_id, title, notes, priority, assignee_id, created_by, "
+            "due_at, blocked_reason, position, created_at, updated_at, closed_at, type_id, theme_id) "
+            "VALUES ((SELECT board_id FROM columns WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 before["column_id"],
                 before["column_id"],
-                "восстановленная задача",
-                None,
-                before["priority"],
-                before["assignee_id"],
+                before.get("title") or f"задача {row['task_id']}",
+                before.get("notes"),
+                before.get("priority", 1),
+                before.get("assignee_id"),
                 user_id,
-                before["due_at"],
-                before["blocked_reason"],
-                before["position"],
+                before.get("due_at"),
+                before.get("blocked_reason"),
+                before.get("position", 1.0),
                 now(),
                 now(),
-                before["closed_at"],
+                before.get("closed_at"),
+                before.get("type_id"),
+                before.get("theme_id"),
             ),
         )
+        task_id = _last_id(cur)
+        _restore_children(conn, task_id, snap["children"])
         conn.execute("UPDATE undo SET undone = 1 WHERE id = ?", (row["id"],))
-        return f"задача восстановлена как {_last_id(cur)}"
-    before = json.loads(row["before"])
+        return f"задача восстановлена как {task_id}"
     conn.execute(
         "UPDATE tasks SET column_id = ?, position = ?, priority = ?, assignee_id = ?, due_at = ?, "
         "blocked_reason = ?, closed_at = ?, title = ?, notes = ?, updated_at = ? WHERE id = ?",
@@ -1023,8 +1811,8 @@ def undo_last(conn: sqlite3.Connection, user_id: int) -> str:
             before["due_at"],
             before["blocked_reason"],
             before["closed_at"],
-            before["title"],
-            before["notes"],
+            before.get("title") or t["title"],
+            before.get("notes") if before.get("notes") is not None else t["notes"],
             now(),
             row["task_id"],
         ),
@@ -1036,8 +1824,15 @@ def undo_last(conn: sqlite3.Connection, user_id: int) -> str:
 
 # --- ярлыки, заметки, чек-листы, вложения -----------------------------
 
+# Цвет ярлыка выбирается только из этого списка; порядок — от нейтрального к тёмному.
+LABEL_COLORS = ("⚪", "🔴", "🟠", "🟡", "🟢", "🔵", "🟣", "⚫")
 
-def add_label(conn: sqlite3.Connection, task_id: int, name: str, actor_id: int) -> None:
+
+def add_label(
+    conn: sqlite3.Connection, task_id: int, name: str, actor_id: int, *, explicit: bool = False
+) -> None:
+    """Ярлык на задаче. Неявный рождается при первом использовании, явный — словарём области."""
+    _guard_edit(conn, task_id, actor_id)
     name = name.lstrip("#").strip().lower()
     if not name:
         return
@@ -1046,16 +1841,114 @@ def add_label(conn: sqlite3.Connection, task_id: int, name: str, actor_id: int) 
     if row:
         label_id = int(row["id"])
     else:
-        label_id = _last_id(conn.execute("INSERT INTO labels (area_id, name) VALUES (?, ?)", (area_id, name)))
+        cur = conn.execute(
+            "INSERT INTO labels (area_id, name, explicit) VALUES (?, ?, ?)",
+            (area_id, name, 1 if explicit else 0),
+        )
+        label_id = _last_id(cur)
     conn.execute("INSERT OR IGNORE INTO task_labels (task_id, label_id) VALUES (?, ?)", (task_id, label_id))
     _event(conn, task_id, actor_id, "label", name)
 
 
-def remove_label(conn: sqlite3.Connection, task_id: int, name: str) -> None:
-    conn.execute(
-        "DELETE FROM task_labels WHERE task_id = ? AND label_id IN (SELECT id FROM labels WHERE name = ?)",
-        (task_id, name.lstrip("#").lower()),
+def remove_label(conn: sqlite3.Connection, task_id: int, name: str, actor_id: int) -> None:
+    """Снимает ярлык с задачи; пустой неявный ярлык уходит и из словаря области."""
+    t = _guard_edit(conn, task_id, actor_id)
+    area_id = area_for_board(conn, int(t["board_id"]))
+    row = conn.execute(
+        "SELECT id, name, explicit FROM labels WHERE area_id = ? AND name = ?",
+        (area_id, name.lstrip("#").strip().lower()),
+    ).fetchone()
+    if row is None:
+        raise NotFound("такого ярлыка в области нет")
+    label_id = int(row["id"])
+    conn.execute("DELETE FROM task_labels WHERE task_id = ? AND label_id = ?", (task_id, label_id))
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "label", "- " + str(row["name"]))
+    if not int(row["explicit"] or 0):
+        _prune_label(conn, label_id)
+
+
+def _prune_label(conn: sqlite3.Connection, label_id: int) -> None:
+    """Ярлик без задач и без явного создания — не остаётся в словаре."""
+    if conn.execute("SELECT 1 FROM task_labels WHERE label_id = ?", (label_id,)).fetchone() is None:
+        conn.execute("DELETE FROM labels WHERE id = ?", (label_id,))
+
+
+def list_labels(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
+    """Словарь ярлыков области: имя, цвет, Usage-счёт, явно создан или нет."""
+    rows = conn.execute(
+        "SELECT l.id, l.name, l.color, l.explicit, "
+        "(SELECT COUNT(*) FROM task_labels tl WHERE tl.label_id = l.id) AS usage "
+        "FROM labels l WHERE l.area_id = ? ORDER BY l.name",
+        (area_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def create_label(conn: sqlite3.Connection, area_id: int, name: str, actor_id: int) -> dict[str, Any]:
+    """Явно созданный ярлык словаря: он переживает пустые задачи."""
+    require(conn, actor_id, area_id, "label.manage")
+    name = name.lstrip("#").strip().lower()
+    if not name:
+        raise BadInput("нужно имя ярлыка")
+    try:
+        cur = conn.execute("INSERT INTO labels (area_id, name, explicit) VALUES (?, ?, 1)", (area_id, name))
+    except sqlite3.IntegrityError as exc:
+        raise BadInput(f"ярлык «{name}» уже есть") from exc
+    return label(conn, _last_id(cur))
+
+
+def rename_label(conn: sqlite3.Connection, label_id: int, name: str, actor_id: int) -> dict[str, Any]:
+    """Переименование ярлыка — право админа, задачи с ним не теряются."""
+    row = label(conn, label_id)
+    require(conn, actor_id, int(row["area_id"]), "label.manage")
+    name = name.lstrip("#").strip().lower()
+    if not name:
+        raise BadInput("нужно имя ярлыка")
+    try:
+        conn.execute("UPDATE labels SET name = ?, explicit = 1 WHERE id = ?", (name, label_id))
+    except sqlite3.IntegrityError as exc:
+        raise BadInput(f"ярлык «{name}» уже есть") from exc
+    return label(conn, label_id)
+
+
+def delete_label(conn: sqlite3.Connection, label_id: int, actor_id: int) -> dict[str, Any]:
+    """Ярлык уходит из словаря вместе со связками к задачам."""
+    row = label(conn, label_id)
+    require(conn, actor_id, int(row["area_id"]), "label.manage")
+    _audit(
+        conn,
+        int(row["area_id"]),
+        actor_id,
+        "delete",
+        "label",
+        int(label_id),
+        {"name": row["name"], "color": row["color"]},
+        None,
     )
+    conn.execute("DELETE FROM labels WHERE id = ?", (label_id,))
+    return dict(row)
+
+
+def set_label_color(conn: sqlite3.Connection, label_id: int, color: str, actor_id: int) -> dict[str, Any]:
+    """Цвет ярлыка — из фиксированного набора, право админа."""
+    row = label(conn, label_id)
+    require(conn, actor_id, int(row["area_id"]), "label.manage")
+    if color not in LABEL_COLORS:
+        raise BadInput("цвет: " + " ".join(LABEL_COLORS))
+    conn.execute("UPDATE labels SET color = ? WHERE id = ?", (color, label_id))
+    return label(conn, label_id)
+
+
+def label(conn: sqlite3.Connection, label_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM labels WHERE id = ?", (label_id,)).fetchone()
+    if row is None:
+        raise NotFound("такого ярлыка нет")
+    out = dict(row)
+    out["usage"] = int(
+        conn.execute("SELECT COUNT(*) FROM task_labels WHERE label_id = ?", (label_id,)).fetchone()[0]
+    )
+    return out
 
 
 def labels_of(conn: sqlite3.Connection, task_id: int) -> list[str]:
@@ -1070,9 +1963,12 @@ def labels_of(conn: sqlite3.Connection, task_id: int) -> list[str]:
 
 
 def add_note(conn: sqlite3.Connection, task_id: int, actor_id: int, body: str) -> dict[str, Any]:
+    """Заметка к задаче: право на комментарий."""
     body = (body or "").strip()
     if not body:
         raise BadInput("пустая заметка")
+    task = get_task(conn, task_id)
+    require(conn, actor_id, area_for_board(conn, int(task["board_id"])), "task.comment")
     cur = conn.execute(
         "INSERT INTO comments (task_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
         (task_id, actor_id, body, now()),
@@ -1080,6 +1976,27 @@ def add_note(conn: sqlite3.Connection, task_id: int, actor_id: int, body: str) -
     _touch(conn, task_id)
     _event(conn, task_id, actor_id, "note", body[:80])
     return dict(conn.execute("SELECT * FROM comments WHERE id = ?", (_last_id(cur),)).fetchone())
+
+
+def delete_note(conn: sqlite3.Connection, note_id: int, actor_id: int) -> dict[str, Any]:
+    """Своя заметка — участнику и выше, чужая — руководителю и выше."""
+    row = conn.execute("SELECT * FROM comments WHERE id = ?", (note_id,)).fetchone()
+    if row is None:
+        raise NotFound("такой заметки нет")
+    task = get_task(conn, int(row["task_id"]))
+    action = "note.delete.own" if int(row["author_id"]) == int(actor_id) else "note.delete.any"
+    require(conn, actor_id, area_for_board(conn, int(task["board_id"])), action)
+    conn.execute("DELETE FROM comments WHERE id = ?", (note_id,))
+    _touch(conn, int(row["task_id"]))
+    _event(conn, int(row["task_id"]), actor_id, "note", "− " + str(row["body"])[:80])
+    return dict(row)
+
+
+def note(conn: sqlite3.Connection, note_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM comments WHERE id = ?", (note_id,)).fetchone()
+    if row is None:
+        raise NotFound("такой заметки нет")
+    return dict(row)
 
 
 def notes_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
@@ -1094,6 +2011,7 @@ def notes_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
 def add_attachment(
     conn: sqlite3.Connection, task_id: int, actor_id: int, file_id: str, kind: str, caption: str | None = None
 ) -> None:
+    require(conn, actor_id, area_for_board(conn, get_task(conn, task_id)["board_id"]), "task.attach")
     conn.execute(
         "INSERT INTO attachments (task_id, file_id, kind, caption, created_by, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -1108,17 +2026,29 @@ def attachments_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any
     ]
 
 
-def add_check(conn: sqlite3.Connection, task_id: int, text: str) -> dict[str, Any]:
+def _guard_check(conn: sqlite3.Connection, task_id: int, actor_id: int | None) -> None:
+    """Чек-лист живёт правами задачи: кто может править задачу, тот правит и пункты."""
+    if actor_id is not None:
+        _guard_edit(conn, task_id, actor_id)
+
+
+def add_check(
+    conn: sqlite3.Connection, task_id: int, text: str, actor_id: int | None = None
+) -> dict[str, Any]:
+    _guard_check(conn, task_id, actor_id)
     last = conn.execute("SELECT MAX(position) FROM checks WHERE task_id = ?", (task_id,)).fetchone()[0]
     cur = conn.execute(
-        "INSERT INTO checks (task_id, text, position) VALUES (?, ?, ?)",
-        (task_id, text.strip(), int(last or 0) + 1),
+        "INSERT INTO checks (task_id, text, position, created_by) VALUES (?, ?, ?, ?)",
+        (task_id, text.strip(), int(last or 0) + 1, actor_id),
     )
     _touch(conn, task_id)
     return dict(conn.execute("SELECT * FROM checks WHERE id = ?", (_last_id(cur),)).fetchone())
 
 
-def toggle_check(conn: sqlite3.Connection, task_id: int, index: int) -> dict[str, Any]:
+def toggle_check(
+    conn: sqlite3.Connection, task_id: int, index: int, actor_id: int | None = None
+) -> dict[str, Any]:
+    _guard_check(conn, task_id, actor_id)
     rows = conn.execute("SELECT * FROM checks WHERE task_id = ? ORDER BY position", (task_id,)).fetchall()
     if not 1 <= index <= len(rows):
         raise NotFound(f"в чек-листе {len(rows)} пунктов")
@@ -1126,6 +2056,23 @@ def toggle_check(conn: sqlite3.Connection, task_id: int, index: int) -> dict[str
     conn.execute("UPDATE checks SET done = ? WHERE id = ?", (0 if row["done"] else 1, row["id"]))
     _touch(conn, task_id)
     return dict(conn.execute("SELECT * FROM checks WHERE id = ?", (row["id"],)).fetchone())
+
+
+def delete_check(
+    conn: sqlite3.Connection, task_id: int, index: int, actor_id: int | None = None
+) -> dict[str, Any]:
+    """Снимает пункт чек-листа. Своим считает тот, кто его добавил."""
+    _guard_check(conn, task_id, actor_id)
+    rows = conn.execute("SELECT * FROM checks WHERE task_id = ? ORDER BY position", (task_id,)).fetchall()
+    if not 1 <= index <= len(rows):
+        raise NotFound(f"в чек-листе {len(rows)} пунктов")
+    row = dict(rows[index - 1])
+    if actor_id is not None and row["created_by"] is not None and int(row["created_by"]) != int(actor_id):
+        require(conn, actor_id, area_for_board(conn, get_task(conn, task_id)["board_id"]), "note.delete.any")
+    conn.execute("DELETE FROM checks WHERE id = ?", (int(row["id"]),))
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "check", "− " + str(row["text"]))
+    return row
 
 
 def checks_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
@@ -1232,6 +2179,30 @@ def reopen_theme(conn: sqlite3.Connection, theme_id: int, actor_id: int) -> dict
     return theme(conn, theme_id)
 
 
+def delete_theme(conn: sqlite3.Connection, theme_id: int, actor_id: int) -> dict[str, Any]:
+    """Тема уходит из словаря, только если в ней нет задач: с задачами — closed."""
+    row = conn.execute("SELECT * FROM themes WHERE id = ?", (theme_id,)).fetchone()
+    if row is None:
+        raise NotFound("нет такой темы")
+    used = int(conn.execute("SELECT COUNT(*) FROM tasks WHERE theme_id = ?", (theme_id,)).fetchone()[0])
+    if used:
+        raise BadInput("в теме есть задачи: сначала перенесите их или закройте тему")
+    if int(row["creator_id"]) != int(actor_id):
+        require(conn, actor_id, int(row["area_id"]), "theme.delete")
+    _audit(
+        conn,
+        int(row["area_id"]),
+        actor_id,
+        "delete",
+        "theme",
+        int(theme_id),
+        {"title": row["title"]},
+        None,
+    )
+    conn.execute("DELETE FROM themes WHERE id = ?", (int(theme_id),))
+    return dict(row)
+
+
 def themes_finished(conn: sqlite3.Connection, cooldown: int = 7 * 86400) -> list[dict[str, Any]]:
     """Открытые темы, где все задачи закрыты: бот должен спросить, что с ними делать.
 
@@ -1313,6 +2284,77 @@ def remove_helper(conn: sqlite3.Connection, task_id: int, actor_id: int, user_id
     _touch(conn, task_id)
     _event(conn, task_id, actor_id, "helper", "− " + display_name(conn, user_id))
     return get_task(conn, task_id)
+
+
+# --- участники задачи --------------------------------------------------
+
+PARTICIPANT_ROLES = ("executor", "helper", "watcher", "requester")
+
+
+def participants_of(
+    conn: sqlite3.Connection, task_id: int, *, include_removed: bool = False
+) -> list[dict[str, Any]]:
+    """Живые участники задачи; история (removed_at) видна только по просьбе."""
+    sql = "SELECT * FROM task_participants WHERE task_id = ?"
+    if not include_removed:
+        sql += " AND removed_at IS NULL"
+    rows = conn.execute(sql + " ORDER BY added_at, user_id", (task_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_participant(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, user_id: int, role: str = "watcher"
+) -> dict[str, Any]:
+    """Добавить наблюдателя/заказчика; человек должен быть в составе области."""
+    task = _guard_edit(conn, task_id, actor_id)
+    if role not in PARTICIPANT_ROLES:
+        raise BadInput("роли участников: исполнитель, помощник, наблюдатель, заказчик")
+    area_id = area_for_board(conn, int(task["board_id"]))
+    if role_of(conn, user_id, area_id) is None:
+        raise BadInput("человека нет в составе области")
+    if int(task["assignee_id"] or 0) == int(user_id) and role != "executor":
+        raise BadInput("это и есть исполнитель задачи")
+    row = conn.execute(
+        "SELECT removed_at FROM task_participants WHERE task_id = ? AND user_id = ?",
+        (task_id, user_id),
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO task_participants (task_id, user_id, role, added_by, added_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (task_id, int(user_id), role, actor_id, now()),
+        )
+    elif row["removed_at"] is not None:
+        conn.execute(
+            "UPDATE task_participants SET role = ?, removed_at = NULL, notified = 0 "
+            "WHERE task_id = ? AND user_id = ?",
+            (role, task_id, int(user_id)),
+        )
+    else:
+        raise BadInput("человек уже в списке участников")
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "participant", f"{role} {display_name(conn, user_id)}")
+    return get_task(conn, task_id)
+
+
+def remove_participant(conn: sqlite3.Connection, task_id: int, actor_id: int, user_id: int) -> dict[str, Any]:
+    """Снять участника: человек уходит сам, или его снимает тот, кто может править задачу."""
+    task = get_task(conn, task_id)
+    if int(actor_id) != int(user_id):
+        _guard_edit(conn, task_id, actor_id)
+    row = conn.execute(
+        "SELECT removed_at FROM task_participants WHERE task_id = ? AND user_id = ?",
+        (task_id, int(user_id)),
+    ).fetchone()
+    if row is None or row["removed_at"] is not None:
+        raise NotFound("этого человека нет в списке участников")
+    conn.execute(
+        "UPDATE task_participants SET removed_at = ? WHERE task_id = ? AND user_id = ?",
+        (now(), task_id, int(user_id)),
+    )
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "participant", "− " + display_name(conn, user_id))
+    return task
 
 
 def link_tasks(conn: sqlite3.Connection, task_id: int, other_id: int, actor_id: int, direction: str) -> None:
@@ -1524,6 +2566,256 @@ def digest(conn: sqlite3.Connection, board_id: int, ts: int | None = None) -> di
         "closed_yesterday": int(closed_today),
         "stale": stale_tasks(conn, board_id, 5.0, ts)[:5],
     }
+
+
+# --- сохранённые фильтры (view) ---------------------------------------
+
+VIEW_FILTER_KEYS = ("board_id", "column", "assignee_id", "label", "priority", "q", "only_open")
+VIEW_SORTS = ("position", "priority", "due", "updated", "id")
+VIEW_SHARE_ROLES = ("view", "edit")
+
+
+def list_views(
+    conn: sqlite3.Connection,
+    area_id: int,
+    actor_id: int,
+    *,
+    include_archived: bool = False,
+) -> list[dict[str, Any]]:
+    """Фильтры этого человека: свои и те, что ему поделили; архивные — по просьбе."""
+    sql = (
+        "SELECT v.*, COALESCE(s.role, 'owner') AS share_role FROM task_views v "
+        "LEFT JOIN view_shares s ON s.view_id = v.id AND s.user_id = ? "
+        "WHERE v.area_id = ? AND (v.owner_id = ? OR s.user_id = ?)"
+    )
+    params: list[Any] = [int(actor_id), int(area_id), int(actor_id), int(actor_id)]
+    if not include_archived:
+        sql += " AND v.archived_at IS NULL"
+    rows = conn.execute(sql + " ORDER BY v.name", params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _view_filters(raw: Any) -> dict[str, Any]:
+    """Фильтры view: только известные ключи, значения как есть."""
+    filters = _setting_dict(raw if isinstance(raw, str) else json.dumps(raw))
+    unknown = [key for key in filters if key not in VIEW_FILTER_KEYS]
+    if unknown:
+        raise BadInput("фильтры: " + ", ".join(VIEW_FILTER_KEYS))
+    return filters
+
+
+def view(conn: sqlite3.Connection, view_id: int, actor_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM task_views WHERE id = ?", (int(view_id),)).fetchone()
+    if row is None:
+        raise NotFound("фильтр не найден")
+    view_row = dict(row)
+    if int(row["owner_id"]) == int(actor_id):
+        return dict(row)
+    share = conn.execute(
+        "SELECT role FROM view_shares WHERE view_id = ? AND user_id = ?",
+        (int(view_id), int(actor_id)),
+    ).fetchone()
+    if share is None:
+        raise Forbidden("этот фильтр не твой")
+    view_row["share_role"] = str(share["role"])
+    return view_row
+
+
+def _can_manage_view(conn: sqlite3.Connection, view_row: dict[str, Any], actor_id: int) -> bool:
+    return view_row.get("share_role") == "owner" or allowed(
+        role_of(conn, int(actor_id), int(view_row["area_id"])), "view.manage"
+    )
+
+
+def _view_audit(
+    conn: sqlite3.Connection,
+    view_row: dict[str, Any],
+    actor_id: int,
+    action: str,
+    before: Any = None,
+    after: Any = None,
+) -> None:
+    """Строка журнала про сохранённый фильтр."""
+    _audit(
+        conn,
+        int(view_row["area_id"]),
+        int(actor_id),
+        action,
+        "view",
+        int(view_row["id"]),
+        before,
+        after,
+    )
+
+
+def create_view(
+    conn: sqlite3.Connection,
+    area_id: int,
+    actor_id: int,
+    name: str,
+    filters: dict[str, Any],
+    *,
+    scope: str = "personal",
+    board_id: int | None = None,
+    sort: str = "position",
+    row_limit: int = 50,
+) -> dict[str, Any]:
+    """Сохранённый фильтр: закреплённая лента — это view, поэтому объект тот же."""
+    require(conn, actor_id, int(area_id), "view.create")
+    name = (name or "").strip().lower()
+    if not name:
+        raise BadInput("нужно название фильтра")
+    if scope not in ("personal", "board", "team"):
+        raise BadInput("область фильтра: личный, борд, команда")
+    if sort not in VIEW_SORTS:
+        raise BadInput("сортировка: " + ", ".join(VIEW_SORTS))
+    filters = _view_filters(filters)
+    try:
+        cur = conn.execute(
+            "INSERT INTO task_views (area_id, board_id, name, owner_id, scope, filters, sort, "
+            "row_limit, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(area_id),
+                int(board_id) if board_id is not None else None,
+                name,
+                int(actor_id),
+                scope,
+                json.dumps(filters, ensure_ascii=False),
+                sort,
+                min(int(row_limit), 200),
+                now(),
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise BadInput("такое имя фильтра в этой области уже есть") from exc
+    view_id = _last_id(cur)
+    row = dict(conn.execute("SELECT * FROM task_views WHERE id = ?", (view_id,)).fetchone())
+    _view_audit(conn, row, int(actor_id), "create", None, {"name": name, "filters": filters})
+    return row
+
+
+def share_view(
+    conn: sqlite3.Connection, view_id: int, actor_id: int, user_id: int, role: str = "view"
+) -> dict[str, Any]:
+    """Поделиться фильтром: сам владелец, или тот, кто управляет фильтрами области."""
+    view_row = view(conn, view_id, actor_id)
+    if not _can_manage_view(conn, view_row, actor_id):
+        raise Forbidden("делиться может владелец фильтра")
+    if role not in VIEW_SHARE_ROLES:
+        raise BadInput("доступ к фильтру: просмотр или правка")
+    if role_of(conn, int(user_id), int(view_row["area_id"])) is None:
+        raise BadInput("человека нет в составе области")
+    conn.execute(
+        "INSERT OR REPLACE INTO view_shares (view_id, user_id, role, shared_at) VALUES (?, ?, ?, ?)",
+        (int(view_id), int(user_id), role, now()),
+    )
+    _view_audit(conn, view_row, int(actor_id), "share", None, {"user": int(user_id), "role": role})
+    return dict(conn.execute("SELECT * FROM task_views WHERE id = ?", (int(view_id),)).fetchone())
+
+
+def unshare_view(conn: sqlite3.Connection, view_id: int, actor_id: int, user_id: int) -> None:
+    view_row = view(conn, view_id, actor_id)
+    conn.execute("DELETE FROM view_shares WHERE view_id = ? AND user_id = ?", (int(view_id), int(user_id)))
+    _view_audit(conn, view_row, int(actor_id), "unshare", {"user": int(user_id)}, None)
+
+
+def archive_view(conn: sqlite3.Connection, view_id: int, actor_id: int) -> dict[str, Any]:
+    """Убрать фильтр из списка: строка остаётся, её можно восстановить."""
+    view_row = view(conn, view_id, actor_id)
+    if not _can_manage_view(conn, view_row, actor_id):
+        raise Forbidden("архивировать может владелец фильтра")
+    if view_row.get("archived_at") is not None:
+        raise BadInput("фильтр уже в архиве")
+    ts = now()
+    conn.execute("UPDATE task_views SET archived_at = ? WHERE id = ?", (ts, int(view_id)))
+    _view_audit(conn, view_row, int(actor_id), "archive", None, {"archived_at": ts})
+    return dict(conn.execute("SELECT * FROM task_views WHERE id = ?", (int(view_id),)).fetchone())
+
+
+def delete_view(conn: sqlite3.Connection, view_id: int, actor_id: int) -> dict[str, Any]:
+    """Фильтр удаляется: владелец или тот, кто управляет фильтрами области."""
+    view_row = view(conn, view_id, actor_id)
+    if not _can_manage_view(conn, view_row, actor_id):
+        raise Forbidden("удалить может владелец фильтра")
+    _view_audit(conn, view_row, int(actor_id), "delete", {"name": view_row["name"]}, None)
+    conn.execute("DELETE FROM task_views WHERE id = ?", (int(view_id),))
+    return view_row
+
+
+def run_view(
+    conn: sqlite3.Connection, view_id: int, actor_id: int, *, limit: int | None = None
+) -> list[dict[str, Any]]:
+    """Запустить фильтр: только read; фильтр автора — это его задачи."""
+    view_row = view(conn, view_id, actor_id)
+    filters = _view_filters(view_row["filters"])
+    sql = (
+        "SELECT t.*, c.name AS column_name, c.kind AS column_kind FROM tasks t "
+        "JOIN columns c ON c.id = t.column_id WHERE t.board_id IN "
+        "(SELECT id FROM boards WHERE area_id = ?)"
+    )
+    params: list[Any] = [int(view_row["area_id"])]
+    if filters.get("board_id") is not None:
+        sql += " AND t.board_id = ?"
+        params.append(int(filters["board_id"]))
+    if filters.get("column"):
+        name = str(filters["column"]).strip().lower()
+        sql += " AND (c.kind = ? OR lower(c.name) = ?)"
+        params.extend([name, name])
+    if filters.get("assignee_id") is not None:
+        sql += " AND t.assignee_id = ?"
+        params.append(int(filters["assignee_id"]))
+    elif str(view_row["scope"]) == "personal":
+        sql += " AND t.assignee_id = ?"
+        params.append(int(actor_id))
+    if filters.get("label"):
+        sql += (
+            " AND EXISTS (SELECT 1 FROM task_labels tl JOIN labels l ON l.id = tl.label_id "
+            "WHERE tl.task_id = t.id AND lower(l.name) = ?)"
+        )
+        params.append(str(filters["label"]).strip().lower().lstrip("#"))
+    if filters.get("priority") is not None:
+        sql += " AND t.priority = ?"
+        params.append(int(filters["priority"]))
+    if filters.get("q"):
+        like = f"%{str(filters['q']).strip().lower()}%"
+        sql += " AND (lower(t.title) LIKE ? OR lower(COALESCE(t.notes, '')) LIKE ?)"
+        params.extend([like, like])
+    if filters.get("only_open", True):
+        sql += " AND t.closed_at IS NULL"
+    order = {
+        "position": "t.position, t.id",
+        "priority": "t.priority DESC, t.position",
+        "due": "(t.due_at IS NULL), t.due_at",
+        "updated": "t.updated_at DESC",
+        "id": "t.id DESC",
+    }[str(view_row["sort"]) or "position"]
+    cap = min(int(limit or view_row["row_limit"] or 50), 200)
+    rows = conn.execute(sql + f" ORDER BY {order} LIMIT ?", [*params, cap]).fetchall()
+    conn.execute("UPDATE task_views SET last_used_at = ? WHERE id = ?", (now(), int(view_id)))
+    return [dict(r) for r in rows]
+
+
+def record_usage(
+    conn: sqlite3.Connection,
+    action: str,
+    target_type: str,
+    target_id: int | None,
+    actor_id: int,
+    *,
+    area_id: int | None = None,
+    board_id: int | None = None,
+) -> None:
+    """Первое использование объекта — строка журнала; отдельной таблицы usage нет."""
+    audit(
+        conn,
+        "usage",
+        target_type,
+        target_id,
+        actor_id=actor_id,
+        area_id=area_id,
+        board_id=board_id,
+        after={"command": action},
+    )
 
 
 # --- напоминания ------------------------------------------------------
