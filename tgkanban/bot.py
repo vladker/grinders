@@ -197,6 +197,15 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
     )
     rows.append(
         [
+            InlineKeyboardButton(text="📝 комментарий", callback_data=f"nt:{t['id']}"),
+            InlineKeyboardButton(text="👤 назначить", callback_data=f"as:{t['id']}"),
+            InlineKeyboardButton(text="⛔ блок", callback_data=f"bl:{t['id']}"),
+            InlineKeyboardButton(text="✅ разблок", callback_data=f"ub:{t['id']}"),
+            InlineKeyboardButton(text="🔗 связь", callback_data=f"dp:{t['id']}"),
+        ]
+    )
+    rows.append(
+        [
             InlineKeyboardButton(text="⬆", callback_data=f"ro:{t['id']}:-1"),
             InlineKeyboardButton(text="⬇", callback_data=f"ro:{t['id']}:1"),
             InlineKeyboardButton(text="🏷 ярлык", callback_data=f"lb:{t['id']}"),
@@ -2771,6 +2780,21 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             await bot.send_message(chat_id, ask)
             await cb.answer("ждём ответ")
             return
+        if head in ("nt", "as", "bl", "dp"):
+            task_id = int(rest)
+            flow_set(chat_id, f"{head}n:{task_id}")
+            ask = {
+                "nt": f"комментарий к #{task_id}? напиши текст — ляжет заметкой на задачу",
+                "as": f"назначить на #{task_id}? напиши @username",
+                "bl": f"заблокировать #{task_id}? напиши причину",
+                "dp": f"#{task_id} ждёт какую задачу? номер (минус снимет связь)",
+            }[head]
+            await bot.send_message(chat_id, ask)
+            await cb.answer("ждём ответ")
+            return
+        if head == "ub":
+            await _cb_action(cb, bot, lambda: board.unblock_task(st().conn, int(rest), who))
+            return
         task_id, tail = _split_tail(rest)
         if head == "mv":
             await _cb_action(cb, bot, lambda: board.move_task(st().conn, task_id, who, step=int(tail or "1")))
@@ -3110,6 +3134,14 @@ ASKS: dict[str, tuple[str, str, str]] = {
     "board": ("как назвать доску?", "board", "create"),
     "use": ("на какую доску перевести этот чат? список — кнопкой «доски области»", "board", "use"),
     "theme": ("как назвать тему?", "theme", ""),
+    "unblock": ("снять блок: номер задачи, например «12»", "unblock", ""),
+    "depends": ("связь: номер задачи и блокёр — «12 8»; «12 -8» — снять", "depends", ""),
+    "archive": ("в архив: номер задачи, например «12»", "archive", ""),
+    "bulk": ("массой: «close 3 5 7», «assign @ivan 3 5», «prio высокий 3 5»", "bulk", ""),
+    "flowadd": ("правило перехода: «add Очередь В_работе исполнитель», «del 2»", "flow", ""),
+    "hookadd": ("вебхук: «add URL create,move,close» или «del 3»", "hook", ""),
+    "apikeyadd": ("ключ API: «create Имя» или «del 3»", "apikey", ""),
+    "history": ("история задачи: номер, например «12»", "history", ""),
 }
 
 # хвост аргументов для шагов меню, где команде нужен ключ (все участники сразу)
@@ -3165,6 +3197,7 @@ def menu_main() -> InlineKeyboardMarkup:
             [_btn("📊 где борд", "do:focus"), _btn("👥 загрузка людей", "do:load")],
             [_btn("📅 сроки и вехи", "do:calendar"), _btn("🌡 heatmap", "do:pic:heat")],
             [_btn("👥 люди и роли", "mn:people"), _btn("🗂 доски и области", "mn:boards")],
+            [_btn("🧰 профи: связь, масса, вебхуки", "mn:tools")],
             [_btn("📊 сводка", "do:digest"), _btn("📤 выгрузить", "do:export:csv")],
             [_btn("🖼 борд картинкой", "do:pic:"), _btn("💾 копия в файлы", "do:backup:")],
             [_btn("↩️ отменить шаг", "do:undo"), _btn("🗂 история отмен", "do:undo:list")],
@@ -3185,6 +3218,21 @@ def menu_tasks() -> InlineKeyboardMarkup:
             [_btn("🏷 ярлык", "ask:label"), _btn("📏 лимит колонки", "ask:limit")],
             [_btn("📌 закрепить колонку", "ask:pin"), _btn("📤 карточку человеку", "ask:share")],
             [_btn("🏷 словарь ярлыков", "do:labels"), _btn("🗂 типы задач", "do:type")],
+            [_btn("⬅ назад", "mn:root")],
+        ]
+    )
+
+
+def menu_tools() -> InlineKeyboardMarkup:
+    return _kb(
+        [
+            [_btn("⛔ снять блок", "ask:unblock"), _btn("🔗 связь задач", "ask:depends")],
+            [_btn("🗄 что в архиве", "do:archive"), _btn("📦 массой", "ask:bulk")],
+            [_btn("🕓 история задачи", "ask:history"), _btn("🧾 мои фильтры", "do:views")],
+            [_btn("🚦 правила переходов", "do:flow"), _btn("✏️ правило", "ask:flowadd")],
+            [_btn("🪝 вебхуки", "do:hook"), _btn("✏️ вебхук", "ask:hookadd")],
+            [_btn("🔑 ключи API", "do:apikey"), _btn("✏️ ключ", "ask:apikeyadd")],
+            [_btn("📊 журнал области", "do:usage"), _btn("🧩 мои шаблоны", "do:tpl")],
             [_btn("⬅ назад", "mn:root")],
         ]
     )
@@ -3248,6 +3296,10 @@ async def _menu_action(cb: CallbackQuery, bot: Bot, head: str, rest: str) -> Non
             await message.edit_text("люди и роли", reply_markup=menu_people())
         elif rest == "boards":
             await message.edit_text("доски и области", reply_markup=menu_boards())
+        elif rest == "tools":
+            await message.edit_text(
+                "инструменты для тех, кто рулит бордом", reply_markup=menu_tools()
+            )
         elif rest == "help":
             await message.edit_text(render.help_text(), reply_markup=menu_help())
         elif rest == "flood":
@@ -3308,7 +3360,15 @@ async def on_text(message: Message, bot: Bot) -> None:
     if str(row["action"]).startswith("aqa:"):
         await _status_answer(message, bot, chat_id, str(row["action"]), text)
         return
-    for mark, name in (("esn:", "est"), ("spn:", "spent"), ("shn:", "share")):
+    for mark, name in (
+        ("esn:", "est"),
+        ("spn:", "spent"),
+        ("shn:", "share"),
+        ("ntn:", "note"),
+        ("asn:", "assign"),
+        ("bln:", "block"),
+        ("dpn:", "depends"),
+    ):
         if str(row["action"]).startswith(mark):
             await _task_text(message, bot, chat_id, str(row["action"]), name)
             return

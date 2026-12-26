@@ -794,6 +794,39 @@ async def test_menu_buttons_time_and_overview():
     assert board.on_vacation(conn, 1, now())
 
 
+async def test_card_flows_note_block_depends():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("первая"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("вторая"))
+    await layer.on_callback(callback(bot, "nt:1"), bot)
+    await layer.on_text(msg(bot, "ждём доступ к тестам"), bot)
+    assert any("ждём доступ" in str(n["body"]) for n in board.notes_of(conn, 1))
+    await layer.on_callback(callback(bot, "bl:1"), bot)
+    await layer.on_text(msg(bot, "нет сервера"), bot)
+    assert board.get_task(conn, 1)["blocked_reason"]
+    await layer.on_callback(callback(bot, "ub:1"), bot)
+    assert board.get_task(conn, 1)["blocked_reason"] is None
+    await layer.on_callback(callback(bot, "dp:1"), bot)
+    await layer.on_text(msg(bot, "2"), bot)
+    link = conn.execute(
+        "SELECT 1 FROM task_links WHERE kind = 'blocks' "
+        "AND ((from_task = 2 AND to_task = 1) OR (from_task = 1 AND to_task = 2))"
+    ).fetchone()
+    assert link is not None
+
+
+async def test_tools_submenu_and_bulk_button():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("одноразовая"))
+    await layer.on_callback(callback(bot, "mn:tools"), bot)
+    await layer.on_callback(callback(bot, "ask:bulk"), bot)
+    await layer.on_text(msg(bot, "close 1"), bot)
+    assert board.get_task(conn, 1)["closed_at"] is not None
+    await layer.on_callback(callback(bot, "ask:archive"), bot)
+    await layer.on_text(msg(bot, "1"), bot)
+    assert board.get_task(conn, 1)["archived_at"] is not None
+
+
 def utc_ts(day: int, hour: int) -> int:
     return int(datetime(2026, 12, day, hour, 0, tzinfo=UTC).timestamp())
 
