@@ -1003,6 +1003,18 @@ def test_open_tasks_by_member(conn):
     assert ids == [int(hers)]
 
 
+def test_quiet_windows():
+    def ts(day: int, hour: int) -> int:
+        return int(datetime(2026, 12, day, hour, 0, tzinfo=UTC).timestamp())
+
+    assert lifecycle.quiet(ts(26, 12), UTC)  # суббота днём
+    assert lifecycle.quiet(ts(27, 23), UTC)  # воскресенье
+    assert lifecycle.quiet(ts(23, 23), UTC)  # ночь среды
+    assert lifecycle.quiet(ts(24, 3), UTC)  # предутренний час
+    assert not lifecycle.quiet(ts(23, 12), UTC)  # рабочий день
+    assert not lifecycle.quiet(ts(28, 9), UTC)  # утро понедельника — уже рабочее
+
+
 # --- фаза 4: приёмка, время, отпуск, передача ----------------------------
 
 

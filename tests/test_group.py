@@ -207,7 +207,8 @@ async def test_kanban_and_task_state_from_chat():
     assert len(sent_texts(session)) > before
 
 
-async def test_due_reminder_reaches_assignee_once():
+async def test_due_reminder_reaches_assignee_once(monkeypatch):
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)  # рабочее окно
     conn, bot, session = fresh()
     await three_people_posted(conn, bot)
     task_id = task_id_by_title(conn, "вторая задача")
@@ -234,7 +235,8 @@ async def test_due_reminder_reaches_assignee_once():
     assert len(reminders_to(2)) == 1
 
 
-async def test_late_reminder_goes_to_chat_at_most_once_a_day():
+async def test_late_reminder_goes_to_chat_at_most_once_a_day(monkeypatch):
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)  # рабочее окно
     conn, bot, session = fresh()
     await three_people_posted(conn, bot)
     task_id = task_id_by_title(conn, "вторая задача")

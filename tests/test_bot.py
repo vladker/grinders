@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -183,7 +184,8 @@ async def test_next_grabs_the_top_of_the_queue():
     assert slug_of(conn, taken[0]["id"]) == "doing"
 
 
-async def test_due_reminder_fires_once():
+async def test_due_reminder_fires_once(monkeypatch):
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)  # рабочее окно
     conn, bot, session = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("обычная без срока"))
     await layer.cmd_add(msg(bot, "/add"), bot, args("просроченная срок сегодня"))
@@ -790,6 +792,49 @@ async def test_menu_buttons_time_and_overview():
     await layer.on_callback(callback(bot, "ask:away"), bot)
     await layer.on_text(msg(bot, "09.02"), bot)
     assert board.on_vacation(conn, 1, now())
+
+
+def utc_ts(day: int, hour: int) -> int:
+    return int(datetime(2026, 12, day, hour, 0, tzinfo=UTC).timestamp())
+
+
+async def test_quiet_holds_notices_until_working_hours():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("отчёт"))
+    await layer.cmd_invite(msg(bot, "/invite"), bot, args("@ivan"))
+    with tx(conn):
+        inv = conn.execute("SELECT id FROM invites ORDER BY id DESC LIMIT 1").fetchone()
+        board.accept_invite(conn, int(inv["id"]), 2)
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("1 @ivan"))
+    assert lifecycle.pending(conn)
+    before = len(sent_texts(session))
+    await layer.flush_notifications(bot, layer.st(), utc_ts(26, 15))  # суббота 18:00 МСК
+    assert len(sent_texts(session)) == before
+    assert lifecycle.pending(conn)
+    await layer.flush_notifications(bot, layer.st(), utc_ts(28, 10))  # понедельник день
+    assert len(sent_texts(session)) > before
+    assert not lifecycle.pending(conn)
+
+
+async def test_quiet_tick_stays_silent_on_weekend(monkeypatch):
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("просроченная"))
+    conn.execute("UPDATE tasks SET due_at = ? WHERE id = 1", (now() - 3600,))
+    sat = utc_ts(26, 15)  # суббота 18:00 МСК
+    monkeypatch.setattr(layer, "now", lambda: sat)
+    before = len(session.calls)
+    await layer.tick(bot, layer.st())
+    assert len(session.calls) == before  # ни напоминаний, ни уведомлений, ни сводок
+
+
+async def test_digest_quiet_on_weekend():
+    _, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    before = len(sent_texts(session))
+    await layer.send_digests(bot, layer.st(), utc_ts(26, 6))  # суббота 09:00 МСК
+    assert len(sent_texts(session)) == before
+    await layer.send_digests(bot, layer.st(), utc_ts(28, 6))  # понедельник 09:00 МСК
+    assert len(sent_texts(session)) > before
 
 
 async def test_review_button_and_gate():

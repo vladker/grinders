@@ -27,6 +27,12 @@
 ## Рабочий цикл: ZenBook → GitHub → MSI
 
 - Разработка ведётся на ZenBook (`DESKTOP-68M7BSJ`, tailnet `zen`, `100.76.145.114`).
+- Перед коммитом — приёмка на **тестовом боте**: `.\preprod.ps1` (ruff+pytest,
+  `tgkanban check` и smoke `run --once` на чистой БД с тестовым токеном).
+  Токен — в `grinders/.env.test` (в git не класть!), источник — заметка Joplin
+  «Grinders test». Тестовый токен ≠ боевой, поэтому smoke безопасен, пока
+  боевой бот поллит на MSI. Если путь до Telegram с ZenBook лежит — gate
+  краснеет, это ок: пуш возможен, но смоук докатить, когда сеть вернётся.
 - После коммита — пуш в GitHub (см. «Репозитории и пуш» выше), затем на MSI
   (`DESKTOP-BBKSO9S`, tailnet `100.106.109.120`, репозиторий
   `C:\Users\vldkr\Documents\vibelab\grinders`, ветка `main`):

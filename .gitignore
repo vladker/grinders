@@ -1,4 +1,4 @@
-.venv/
+﻿.venv/
 __pycache__/
 *.pyc
 .env
@@ -20,3 +20,4 @@ backups/
 # состояние харнеса
 .pi/fabric/
 .pi/loops/
+.env.test

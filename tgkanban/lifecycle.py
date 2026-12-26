@@ -118,6 +118,19 @@ def set_policy(
     )
 
 
+# Тихое окно: выходные весь день, ночь — с 22:00 до 09:00 по местному
+# времени борда. В это время бот не шлёт напоминания, уведомлений,
+# стендапов и сводок; очереди копят и догоняют в ближайшее рабочее окно.
+QUIET_FROM_HOUR = 22
+QUIET_TO_HOUR = 9
+
+
+def quiet(ts: int, tz: ZoneInfo) -> bool:
+    """Сейчас тишина: суббота/воскресенье или ночь."""
+    local = datetime.fromtimestamp(ts, tz)
+    return local.weekday() >= 5 or local.hour >= QUIET_FROM_HOUR or local.hour < QUIET_TO_HOUR
+
+
 def run_retention(conn: sqlite3.Connection, ts: int | None = None) -> dict[str, int]:
     """Один проход смотрителя: по каждой политике своё действие; счётчики в ответ."""
     ts = ts or now()

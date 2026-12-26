@@ -102,6 +102,22 @@ uv run python -m tgkanban run
 скрытое окно с перенаправлением логов в файл); на Linux — systemd, пример в
 tgkanban/README.md.
 
+## Приёмка перед продом (тестовый бот)
+
+Перед пушем и деплоем на dev-машине (ZenBook) прогоняется `preprod.ps1`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File preprod.ps1
+```
+
+Она делает: `ruff` + `pytest` → `tgkanban check` (проверка пути до Telegram
+живым токеном) → smoke `tgkanban run --once` на чистой базе `.tmp/preprod.db`.
+Токен берётся из `grinders/.env.test` (в git не лежит); это **тестовый** бот
+(заметка Joplin «Grinders test»), поэтому smoke безопасен, даже пока боевой
+бот поллит на MSI. Gate красный = в прод не катим; единственное оправдание
+пуша при красном gate — лежит сеть до Telegram с dev-машины (смоук докатить
+позже).
+
 ## Обновление уже развёрнутого ПК (нативный uv)
 
 Если бот уже установлен нативно — Python 3.12+ и `uv`, без Docker (так стоит,

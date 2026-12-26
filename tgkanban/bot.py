@@ -2879,25 +2879,27 @@ async def tick(bot: Bot, state: State) -> None:
     born = board.recurrence_catchup(state.conn, ts, state.tz)
     if born:
         log.info("повторяющиеся серии пополнились: %d задач", born)
-    for task, kind in board.due_reminders(state.conn, ts):
-        due_at = render.stamp(int(task["due_at"]), state.tz)
-        text = f"⏰ #{task['id']} {render.esc(task['title'])} · срок {due_at}"
-        target = int(task["assignee_id"] or 0) or chat_of_board(state.conn, int(task["board_id"]))
-        if task["assignee_id"] is not None and board.on_vacation(state.conn, int(target), ts):
-            continue  # в отпуске не трогаем; напоминание догонит после отпуска
-        try:
-            if target:
-                await bot.send_message(target, text)
-        except (TelegramForbiddenError, TelegramBadRequest) as exc:
-            log.info("напоминание %s не дошло: %s", task["id"], exc)
-        board.mark_reminder(state.conn, int(task["id"]), kind, ts)
-    await flush_notifications(bot, state)
+    if not lifecycle.quiet(ts, state.tz):  # выходные и ночь: ни звонка
+        for task, kind in board.due_reminders(state.conn, ts):
+            due_at = render.stamp(int(task["due_at"]), state.tz)
+            text = f"⏰ #{task['id']} {render.esc(task['title'])} · срок {due_at}"
+            target = int(task["assignee_id"] or 0) or chat_of_board(state.conn, int(task["board_id"]))
+            if task["assignee_id"] is not None and board.on_vacation(state.conn, int(target), ts):
+                continue  # в отпуске не трогаем; напоминание догонит после отпуска
+            try:
+                if target:
+                    await bot.send_message(target, text)
+            except (TelegramForbiddenError, TelegramBadRequest) as exc:
+                log.info("напоминание %s не дошло: %s", task["id"], exc)
+            board.mark_reminder(state.conn, int(task["id"]), kind, ts)
+    await flush_notifications(bot, state, ts)
     await flush_webhooks(state)
     await send_standups(bot, state, ts)
     await send_digests(bot, state, ts)
     await auto_backup(bot, state, ts)
     keep_house(state, ts)
-    await ask_finished_themes(bot)
+    if not lifecycle.quiet(ts, state.tz):
+        await ask_finished_themes(bot)
 
 
 RETENTION_LAST = "retention_last"
@@ -2915,6 +2917,8 @@ def keep_house(state: State, ts: int) -> None:
 
 async def send_digests(bot: Bot, state: State, ts: int) -> None:
     """Сводка по расписанию каждого борда; отметка живёт в настройках борда."""
+    if lifecycle.quiet(ts, state.tz):
+        return  # в выходные и ночью сводки не будят чат
     local = datetime.fromtimestamp(ts, state.tz)
     today = local.strftime("%Y-%m-%d")
     rows = state.conn.execute(
@@ -2941,9 +2945,11 @@ async def send_digests(bot: Bot, state: State, ts: int) -> None:
         )
 
 
-async def flush_notifications(bot: Bot, state: State) -> None:
+async def flush_notifications(bot: Bot, state: State, ts: int | None = None) -> None:
     """Личные уведомления очереди (назначили, упомянули) уходят в личку."""
-    ts = now()
+    ts = ts or now()
+    if lifecycle.quiet(ts, state.tz):
+        return  # выходные и ночь: очередь терпеливо ждёт
     for note in lifecycle.pending(state.conn):
         if board.on_vacation(state.conn, int(note["user_id"]), ts):
             continue  # в отпуске очередь ждёт
@@ -2984,6 +2990,8 @@ STANDUP_LAST = "standup_last"
 
 async def send_standups(bot: Bot, state: State, ts: int) -> None:
     """Утренний стендап в личку тем, кто поставил /notify standup ЧЧ:ММ."""
+    if lifecycle.quiet(ts, state.tz):
+        return  # стендап — это про рабочие дни
     local = datetime.fromtimestamp(ts, state.tz)
     today = local.strftime("%Y-%m-%d")
     people = state.conn.execute(
@@ -3667,8 +3675,8 @@ async def auto_backup(bot: Bot, state: State, ts: int) -> None:
     manifest = backup.dump(state.conn, backup.BACKUP_DIR, tz=state.tz, why="по расписанию")
     backup.set_setting(state.conn, backup.BACKUP_LAST, today)
     chat = state.conn.execute("SELECT chat_id FROM chat_board LIMIT 1").fetchone()
-    if chat is None:
-        return
+    if chat is None or lifecycle.quiet(ts, state.tz):
+        return  # сама копия полезна и ночью, а трезвонить в чат — нечего
     try:
         await bot.send_message(int(chat["chat_id"]), f"💾 копия досок: {manifest['path']}")
     except (TelegramForbiddenError, TelegramBadRequest) as exc:
