@@ -915,7 +915,7 @@ async def cmd_back(message: Message, bot: Bot, command: CommandObject) -> None:
 
 @router.message(Command("ask"))
 async def cmd_ask(message: Message, bot: Bot, command: CommandObject) -> None:
-    """Запрос статуса у исполнителя: /ask @ivan [о чём спросить].
+    """Запрос статуса: /ask @ivan [о чём] или /ask all — по всем сразу.
 
     Человеку в личку уходит список его открытых задач с кнопками; ответ по
     каждой сохраняется заметкой на задаче и прилетает заказчику.
@@ -925,28 +925,57 @@ async def cmd_ask(message: Message, bot: Bot, command: CommandObject) -> None:
         return
     parts = (command.args or "").split(None, 1)
     if not parts:
-        await message.answer("/ask @ivan нужен статус — спрошу его в личке по всем его задачам")
+        await message.answer(
+            "/ask @ivan нужен статус — спрошу в личке по всем его задачам · /ask all — по всем сразу"
+        )
         return
     who = int(ctx.who.id)
     handle = parts[0].lstrip("@")
+    intro = parts[1].strip() if len(parts) > 1 else "как продвигается?"
+    try:
+        with tx(st().conn):
+            board.require(st().conn, who, ctx.area_id, "task.update.any")
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    if handle.lower() in ("all", "все", "всех", "всеми"):
+        asked, missed, total = 0, [], 0
+        for person_id in board.open_assignees(st().conn, ctx.area_id):
+            tasks = board.open_tasks_by(st().conn, ctx.area_id, person_id)
+            total += len(tasks)
+            if await _ask_person(bot, person_id, who, tasks, intro):
+                asked += 1
+            else:
+                missed.append(str(board.display_name(st().conn, person_id)))
+        if not asked:
+            await message.answer("никто из исполнителей не отвечает боту — запросы не дойдут")
+            return
+        tail = f"; не дошло до: {render.esc(', '.join(missed))}" if missed else ""
+        await message.answer(f"спросил {asked} чел. суммарно по {total} задачам{tail}")
+        return
     person = board.user_by_username(st().conn, handle)
     if person is None:
         await message.answer(f"я ещё не видел @{handle}: пусть человек напишет мне /start")
         return
     target = int(person["tg_user_id"])
-    try:
-        with tx(st().conn):
-            board.require(st().conn, who, ctx.area_id, "task.update.any")
-            tasks = board.open_tasks_by(st().conn, ctx.area_id, target)
-    except board.BoardError as exc:
-        await message.answer(str(exc))
-        return
+    with tx(st().conn):
+        tasks = board.open_tasks_by(st().conn, ctx.area_id, target)
     if not tasks:
         await message.answer(f"на {render.esc(board.display_name(st().conn, target))} открытых задач нет")
         return
-    intro = parts[1].strip() if len(parts) > 1 else "как продвигается?"
+    if not await _ask_person(bot, target, who, tasks, intro):
+        await message.answer(f"{board.display_name(st().conn, target)} не отвечает боту — запрос не дойдёт")
+        return
+    await message.answer(
+        f"спросил {render.esc(board.display_name(st().conn, target))} "
+        f"по {len(tasks)} задачам — он ответит в личке"
+    )
+
+
+async def _ask_person(bot: Bot, target: int, asker: int, tasks: list[dict[str, Any]], intro: str) -> bool:
+    """Личка с задачами и кнопками: True, если человек её получил."""
     lines = [
-        f"❓ {render.esc(board.display_name(st().conn, who))} спрашивает про задачи\n"
+        f"❓ {render.esc(board.display_name(st().conn, asker))} спрашивает про задачи\n"
         f"{render.esc(intro)}",
     ]
     for t in tasks[:10]:
@@ -959,7 +988,7 @@ async def cmd_ask(message: Message, bot: Bot, command: CommandObject) -> None:
     rows = [
         [
             InlineKeyboardButton(
-                text=f"#{t['id']} {str(t['title'])[:24]}", callback_data=f"aq:{int(t['id'])}:{who}"
+                text=f"#{t['id']} {str(t['title'])[:24]}", callback_data=f"aq:{int(t['id'])}:{asker}"
             )
         ]
         for t in tasks[:10]
@@ -969,12 +998,8 @@ async def cmd_ask(message: Message, bot: Bot, command: CommandObject) -> None:
             target, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
         )
     except (TelegramForbiddenError, TelegramBadRequest):
-        await message.answer(f"{board.display_name(st().conn, target)} не отвечает боту — запрос не дойдёт")
-        return
-    await message.answer(
-        f"спросил {render.esc(board.display_name(st().conn, target))} "
-        f"по {len(tasks)} задачам — он ответит в личке"
-    )
+        return False
+    return True
 
 
 async def _status_answer(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
@@ -3024,7 +3049,7 @@ ASKS: dict[str, tuple[str, str, str]] = {
     "due": ("срок: номер и дата, например «12 завтра»", "due", ""),
     "assign": ("исполнитель: номер и @username, например «12 @anna»", "assign", ""),
     "block": ("блокировка: номер и причина, например «12 ждём сервер»", "block", ""),
-    "status": ("о ком спрашиваем? напиши @username — например @ivan", "ask", ""),
+    "status": ("о ком спрашиваем? @username — или напиши «все», чтобы спросить каждого", "ask", ""),
     "label": ("ярлык: номер и имя, например «12 hotfix»", "label", ""),
     "check": ("пункт чек-листа: номер и текст, например «12 проверить на трёх машинах»", "check", "add"),
     "limit": ("лимит колонки: колонка и число, например «doing 3»", "limit", ""),

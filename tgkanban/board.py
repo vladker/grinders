@@ -3229,6 +3229,17 @@ def mine(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def open_assignees(conn: sqlite3.Connection, area_id: int) -> list[int]:
+    """Люди с открытыми задачами в области — для запроса статуса по всем."""
+    rows = conn.execute(
+        "SELECT DISTINCT t.assignee_id FROM tasks t JOIN boards b ON b.id = t.board_id "
+        "WHERE b.area_id = ? AND t.assignee_id IS NOT NULL AND t.closed_at IS NULL "
+        "AND t.archived_at IS NULL",
+        (int(area_id),),
+    ).fetchall()
+    return [int(r[0]) for r in rows]
+
+
 def open_tasks_by(conn: sqlite3.Connection, area_id: int, user_id: int) -> list[dict[str, Any]]:
     """Открытые задачи человека в области — для запроса статуса у исполнителя."""
     rows = conn.execute(

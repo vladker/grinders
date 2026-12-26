@@ -762,6 +762,20 @@ async def test_ask_status_flow_by_pm():
     assert ("status", 1) in [(r["kind"], int(r["user_id"])) for r in rows]
 
 
+async def test_ask_all_asks_every_assignee():
+    _, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("экспорт"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("отчёт"))
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("1 @ivan"))
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("2 @ann"))
+    await layer.cmd_ask(msg(bot, "/ask"), bot, args("all нужен статус"))
+    asks = [t for t in sent_texts(session) if "❓" in t]
+    assert len(asks) == 2
+    assert any("экспорт" in t for t in asks)
+    assert any("отчёт" in t for t in asks)
+    assert any("спросил 2 чел." in t for t in sent_texts(session))
+
+
 async def test_review_button_and_gate():
     conn, bot, _ = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("релиз"))
