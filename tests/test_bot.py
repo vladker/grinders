@@ -717,3 +717,65 @@ async def test_notify_command_switches_pref():
     await layer.cmd_notify(msg(bot, "/notify"), args("off"))
     await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
     assert lifecycle.enqueue(conn, 1, "assign", {"task": 1, "title": "дело"}, 1) is None
+
+
+# --- фаза 4: приёмка, время, отпуск, передача, масса ----------------------
+
+
+async def test_review_button_and_gate():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("релиз"))
+    await layer.cmd_invite(msg(bot, "/invite"), bot, args("@ivan"))
+    with tx(conn):
+        inv = conn.execute("SELECT id FROM invites ORDER BY id DESC LIMIT 1").fetchone()
+        board.accept_invite(conn, int(inv["id"]), 2)
+    await layer.cmd_review(msg(bot, "/review"), bot, args("1 @ivan"))
+    assert board.get_task(conn, 1)["accept_by_id"] == 2
+    with pytest.raises(board.Forbidden), tx(conn):
+        board.close_task(conn, 1, 1)  # не приёмщик
+    with tx(conn):
+        board.close_task(conn, 1, 2)
+    assert board.get_task(conn, 1)["closed_at"] is not None
+    await layer.cmd_review(msg(bot, "/review"), bot, args("1 -"))
+    assert board.get_task(conn, 1)["accept_by_id"] is None
+
+
+async def test_est_and_spent_commands():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("работа"))
+    await layer.cmd_est(msg(bot, "/est"), bot, args("1 2ч"))
+    await layer.cmd_spent(msg(bot, "/spent"), bot, args("1 45м"))
+    await layer.cmd_spent(msg(bot, "/spent"), bot, args("1 30м"))
+    task = board.get_task(conn, 1)
+    assert task["planned_min"] == 120
+    assert task["spent_min"] == 75
+    assert "потрачено 1ч15м" in sent_texts(session)[-1]
+
+
+async def test_away_and_give():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("1 @ivan"))
+    await layer.cmd_invite(msg(bot, "/invite"), bot, args("@ivan"))
+    with tx(conn):
+        inv = conn.execute("SELECT id FROM invites ORDER BY id DESC LIMIT 1").fetchone()
+        board.accept_invite(conn, int(inv["id"]), 2)
+    await layer.cmd_away(msg(bot, "/away"), bot, args("@ivan 20.01"))
+    assert board.on_vacation(conn, 2, layer.now())
+    await layer.cmd_give(msg(bot, "/give"), bot, args("@ivan @ann"))
+    assert board.get_task(conn, 1)["assignee_id"] == 1
+    assert "передано 1" in sent_texts(session)[-1]
+    await layer.cmd_away(msg(bot, "/away"), bot, args("@ivan нет"))
+    assert not board.on_vacation(conn, 2, layer.now())
+
+
+async def test_bulk_close_reports_each_task():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("одна"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("вторая"))
+    await layer.cmd_bulk(msg(bot, "/bulk"), bot, args("close 1 2 99"))
+    last = sent_texts(session)[-1]
+    assert "#1 ок" in last
+    assert "#2 ок" in last
+    assert "#99" in last
+    assert board.get_task(conn, 1)["closed_at"] is not None

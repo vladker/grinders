@@ -615,7 +615,14 @@ ALTER TABLE tasks ADD COLUMN spent_min INTEGER;
 ALTER TABLE area_members ADD COLUMN vacation INTEGER NOT NULL DEFAULT 0;
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6))
+# v7: заказчик приёмки — без него задача в done не пускает.
+_V7 = """
+ALTER TABLE tasks ADD COLUMN accept_by_id INTEGER REFERENCES users(tg_user_id) ON DELETE SET NULL;
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7),
+)
 
 
 def connect(path: str | os.PathLike[str] = DEFAULT_DB) -> sqlite3.Connection:

@@ -19,6 +19,7 @@ from tgkanban.board import (
     add_label,
     add_note,
     add_participant,
+    add_spent,
     archive_area,
     archive_board,
     archive_task,
@@ -75,6 +76,7 @@ from tgkanban.board import (
     move_task,
     next_task,
     notes_of,
+    on_vacation,
     participants_of,
     rebind_chat,
     recurrence_catchup,
@@ -87,13 +89,16 @@ from tgkanban.board import (
     role_of,
     run_view,
     search,
+    set_acceptance,
     set_due,
+    set_estimate,
     set_label_color,
     set_priority,
     set_recurrence,
     set_role,
     set_task_theme,
     set_theme_due,
+    set_vacation,
     set_wip,
     share_view,
     stale_tasks,
@@ -101,6 +106,7 @@ from tgkanban.board import (
     themes_finished,
     toggle_check,
     transfer_owner,
+    transfer_tasks,
     unarchive_area,
     unarchive_board,
     unarchive_task,
@@ -139,11 +145,12 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 6
+    assert schema_version(conn) == 7
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "planned_min" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    assert "accept_by_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "due_at" in [r[1] for r in conn.execute("PRAGMA table_info(themes)")]
     assert "vacation" in [r[1] for r in conn.execute("PRAGMA table_info(area_members)")]
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -866,3 +873,66 @@ def test_theme_due_milestone(conn):
 
 def theme_row_due(conn, theme_id: int):
     return conn.execute("SELECT due_at FROM themes WHERE id = ?", (theme_id,)).fetchone()[0]
+
+
+# --- фаза 4: приёмка, время, отпуск, передача ----------------------------
+
+
+def test_acceptance_gate_on_close(conn):
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="релиз")["id"]
+        assign(conn, t, ROOT, ANNA)
+        set_acceptance(conn, t, ROOT, ANNA)
+    with pytest.raises(Forbidden), tx(conn):
+        move_task(conn, t, ANNA, to="doing")  # не закрытие — можно
+        close_task(conn, t, ROOT)  # закрывать должен ANNA
+    with tx(conn):
+        close_task(conn, t, ANNA)
+    assert get_task(conn, t)["closed_at"] is not None
+    with tx(conn):  # возвращаем в работу и снимаем приёмку — закрывает любой
+        move_task(conn, t, ROOT, to="queue")
+        reopen = get_task(conn, t)
+        assert reopen["closed_at"] is None
+        set_acceptance(conn, t, ROOT, None)
+        close_task(conn, t, ROOT)
+    assert get_task(conn, t)["closed_at"] is not None
+
+
+def test_vacation_and_transfer(conn):
+    with tx(conn):
+        inv = invite(conn, 1, BOB, "manager", ROOT)
+        accept_invite(conn, int(inv["id"]), BOB)
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+        t1 = create_task(conn, board_id=BOARD, actor_id=ROOT, title="дело1")["id"]
+        t2 = create_task(conn, board_id=BOARD, actor_id=ROOT, title="дело2")["id"]
+        assign(conn, t1, ROOT, BOB)
+        assign(conn, t2, ROOT, BOB)
+        set_vacation(conn, 1, BOB, BOB, now() + 5 * 86400)
+    assert on_vacation(conn, BOB, now())
+    assert not on_vacation(conn, ANNA, now())
+    with pytest.raises(BadInput), tx(conn):
+        set_vacation(conn, 1, BOB, VERA, now() + 86400)  # vera не состоит — некому вешать отпуск
+    with tx(conn):
+        moved = transfer_tasks(conn, 1, ROOT, BOB, ANNA)
+    assert moved == 2
+    assert get_task(conn, t1)["assignee_id"] == ANNA
+    with tx(conn):
+        set_vacation(conn, 1, ROOT, BOB, None)
+    assert not on_vacation(conn, BOB, now())
+
+
+def test_estimate_and_spent(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="работа")["id"]
+        set_estimate(conn, t, ROOT, 120)
+        add_spent(conn, t, ROOT, 45)
+        add_spent(conn, t, ROOT, 30)
+    task = get_task(conn, t)
+    assert task["planned_min"] == 120
+    assert task["spent_min"] == 75
+    with tx(conn):
+        add_spent(conn, t, ROOT, None)
+    assert get_task(conn, t)["spent_min"] == 0

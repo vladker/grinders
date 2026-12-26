@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from tgkanban.times import get_tz, parse_due
+from tgkanban.times import get_tz, minutes_label, parse_due, parse_minutes
 
 TZ = ZoneInfo("Europe/Moscow")
 BASE = datetime(2026, 12, 9, 10, 0, tzinfo=TZ)
@@ -69,3 +69,25 @@ def test_bad_input_raises_human_error() -> None:
 def test_unknown_timezone_falls_back_to_utc() -> None:
     assert str(get_tz("Mars/Olympus_Mons")) == "UTC"
     assert str(get_tz("Europe/Moscow")) == "Europe/Moscow"
+
+
+@pytest.mark.parametrize(
+    ("spec", "want"),
+    [
+        ("2ч", 120),
+        ("90м", 90),
+        ("1ч30м", 90),
+        ("45", 45),
+        ("1.5ч", 90),
+        ("нет", None),
+    ],
+)
+def test_parse_minutes(spec: str, want: int | None) -> None:
+    assert parse_minutes(spec) == want
+
+
+def test_minutes_label() -> None:
+    assert minutes_label(95) == "1ч35м"
+    assert minutes_label(120) == "2ч"
+    assert minutes_label(45) == "45м"
+    assert minutes_label(None) == ""

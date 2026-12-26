@@ -79,6 +79,43 @@ def parse_due(spec: str | None, tz: ZoneInfo, base: datetime | None = None) -> i
     return int(naive.replace(tzinfo=tz).timestamp())
 
 
+# --- длительности --------------------------------------------------------
+
+
+def parse_minutes(spec: str | None) -> int | None:
+    """«2ч», «90м», «1ч30мин», «45» (минуты) -> минуты; «нет» -> None."""
+    s = (spec or "").strip().lower()
+    if not s or s in NONE_WORDS:
+        return None
+    m = re.fullmatch(
+        r"(?:(\d+(?:[.,]\d+)?)\s*(?:ч|час[аов]?|h|hours?|hour))?\s*"
+        r"(?:(\d+(?:[.,]\d+)?)\s*(?:м|мин[ут]?|min[s]?|minutes?)?)?",
+        s,
+    )
+    if not m or not (m.group(1) or m.group(2)):
+        raise ValueError(f"не понял время: {spec}. Примеры: 2ч, 90м, 1ч30м")
+    if s.isdigit():  # голое число — это минуты
+        return int(s)
+    hours = float(m.group(1).replace(",", ".")) if m.group(1) else 0.0
+    mins = float(m.group(2).replace(",", ".")) if m.group(2) else 0.0
+    total = round(hours * 60 + mins)
+    if total <= 0:
+        raise ValueError(f"не понял время: {spec}. Примеры: 2ч, 90м, 1ч30м")
+    return total
+
+
+def minutes_label(minutes: int | None) -> str:
+    """Минуты по-человечески: 95 -> «1ч35м»."""
+    if not minutes:
+        return ""
+    hours, mins = divmod(int(minutes), 60)
+    if hours and mins:
+        return f"{hours}ч{mins}м"
+    if hours:
+        return f"{hours}ч"
+    return f"{mins}м"
+
+
 # --- повторы -----------------------------------------------------------
 
 _WEEKDAYS = {

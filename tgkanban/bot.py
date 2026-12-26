@@ -40,7 +40,7 @@ from aiogram.types import (
 
 from . import backup, board, boardpic, lifecycle, render, tgnet
 from .db import now, tx
-from .times import get_tz, parse_due, recurrence_label
+from .times import get_tz, minutes_label, parse_due, parse_minutes, recurrence_label
 
 log = logging.getLogger("tgkanban")
 
@@ -63,6 +63,9 @@ MY_COMMANDS = [
     BotCommand(command="load", description="загрузка людей борда"),
     BotCommand(command="calendar", description="сроки и вехи тем: что горит"),
     BotCommand(command="notify", description="личные уведомления и стендап"),
+    BotCommand(command="review", description="приёмка: /review 12 @anna"),
+    BotCommand(command="away", description="отпуск: /away 20.01"),
+    BotCommand(command="bulk", description="массовые операции над задачами"),
     BotCommand(command="archive", description="архив задач: /archive, /archive 12"),
     BotCommand(command="views", description="сохранённые фильтры: список"),
     BotCommand(command="view", description="фильтр: создать, запустить, share"),
@@ -176,6 +179,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="⏫ приоритет", callback_data=f"pr:{t['id']}"),
             InlineKeyboardButton(text="🗂 тема", callback_data=f"thb:{t['id']}"),
             InlineKeyboardButton(text="🔁 повтор", callback_data=f"rp:{t['id']}"),
+            InlineKeyboardButton(text="🔎 приёмка", callback_data=f"ac:{t['id']}"),
             InlineKeyboardButton(text="⏰ завтра", callback_data=f"du:{t['id']}:завтра"),
             InlineKeyboardButton(text="🔗 ссылка", callback_data=f"lk:{t['id']}"),
         ]
@@ -233,7 +237,21 @@ def card_view(t: dict[str, Any]) -> str:
         theme=None if theme_row is None else str(theme_row["title"]),
         helpers=[board.display_name(conn, h["tg_user_id"]) for h in board.helpers_of(conn, task_id)],
         recurrence=recurrence_label(str(t["recurrence"])) if t.get("recurrence") else None,
+        accept=None if t.get("accept_by_id") is None else board.display_name(conn, int(t["accept_by_id"])),
+        effort=_effort_line(t),
     )
+
+
+def _effort_line(t: Any) -> str | None:
+    planned, spent = t.get("planned_min"), t.get("spent_min")
+    if not planned and not spent:
+        return None
+    parts = []
+    if planned:
+        parts.append(f"оценка {minutes_label(int(planned))}")
+    if spent:
+        parts.append(f"потрачено {minutes_label(int(spent))}")
+    return " · ".join(parts)
 
 
 async def send_link(bot: Bot, chat_id: int, task_id: int) -> None:
@@ -1310,6 +1328,257 @@ async def _repeat_text(message: Message, bot: Bot, chat_id: int, action: str, te
     await message.answer(f"#{task_id}: повтор — {label}" if label else f"#{task_id}: повтор снят")
 
 
+# --- приёмка, время, отпуск, передача, масса ------------------------------
+
+
+async def _set_accept_answer(message: Message, bot: Bot, task_id: int, who: int, target: str) -> None:
+    """Общая часть /review и ответа с кнопки «🔎 приёмка»."""
+    if target.strip().lower() in ("-", "нет", "снять", "off"):
+        person_id = None
+    else:
+        person = board.user_by_username(st().conn, target)
+        if person is None:
+            await message.answer(f"не знаю {target}: сначала /invite {target}")
+            return
+        person_id = int(person["tg_user_id"])
+    try:
+        with tx(st().conn):
+            t = board.set_acceptance(st().conn, task_id, who, person_id)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await after_change(bot, task_id)
+    if t["accept_by_id"] is None:
+        await message.answer(f"#{task_id}: приёмка снята")
+    else:
+        name = board.display_name(st().conn, int(t["accept_by_id"]))
+        await message.answer(f"#{task_id}: закрывает только {name}")
+
+
+@router.message(Command("review"))
+async def cmd_review(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Приёмка: /review 12 @anna · /review 12 -."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split(None, 1)
+    if not parts or not parts[0].isdigit():
+        await message.answer("/review 12 @anna — закрывать только заказчику · /review 12 - — снять")
+        return
+    await _set_accept_answer(message, bot, int(parts[0]), int(ctx.who.id), parts[1] if len(parts) > 1 else "")
+
+
+async def _accept_text(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
+    """Ответ на вопрос «кто принимает» с кнопки 🔎."""
+    task_id = int(action.split(":", 1)[1])
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        flow_clear(chat_id)
+        await message.answer("отменил", reply_markup=menu_main())
+        return
+    ctx = await scope(message)
+    if ctx is None:
+        flow_clear(chat_id)
+        return
+    flow_clear(chat_id)
+    await _set_accept_answer(message, bot, task_id, int(ctx.who.id), text)
+
+
+@router.message(Command("est"))
+async def cmd_est(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Оценка: /est 12 2ч · /est 12 нет."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split(None, 1)
+    if not parts or not parts[0].isdigit():
+        await message.answer("/est 12 2ч · 90м · 1ч30м · нет — снять оценку")
+        return
+    try:
+        minutes = parse_minutes(parts[1] if len(parts) > 1 else None)
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    try:
+        with tx(st().conn):
+            board.set_estimate(st().conn, int(parts[0]), int(ctx.who.id), minutes)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await after_change(bot, int(parts[0]))
+    label = minutes_label(minutes) if minutes else "снята"
+    await message.answer(f"#{parts[0]}: оценка {label}" if minutes else f"#{parts[0]}: оценка снята")
+
+
+@router.message(Command("spent"))
+async def cmd_spent(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Приписать время: /spent 12 1ч30м · /spent 12 нет — обнулить."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split(None, 1)
+    if not parts or not parts[0].isdigit():
+        await message.answer("/spent 12 1ч30м — добавить к потраченному · /spent 12 нет — обнулить")
+        return
+    task_id = int(parts[0])
+    try:
+        minutes = parse_minutes(parts[1] if len(parts) > 1 else None)
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    try:
+        with tx(st().conn):
+            t = board.add_spent(st().conn, task_id, int(ctx.who.id), minutes)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await after_change(bot, task_id)
+    if minutes is None:
+        await message.answer(f"#{task_id}: счётчик времени обнулён")
+    else:
+        await message.answer(
+            f"#{task_id}: потрачено {minutes_label(int(t['spent_min'] or 0))}"
+        )
+
+
+@router.message(Command("away"))
+async def cmd_away(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Отпуск: /away 20.01 · /away @anna 20.01 · /away нет."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    who = int(ctx.who.id)
+    parts = (command.args or "").split()
+    if not parts:
+        row = st().conn.execute(
+            "SELECT vacation FROM area_members WHERE area_id = ? AND user_id = ?",
+            (ctx.area_id, who),
+        ).fetchone()
+        if row and int(row["vacation"]) > now():
+            until = render.stamp(int(row["vacation"]), st().tz, "%d.%m")
+            await message.answer(f"ты в отпуске до {until} · /away нет — снять")
+        else:
+            await message.answer(
+                "отпуска нет: /away 20.01 — до даты · /away @anna 20.01 — про коллегу",
+                reply_markup=menu_main(),
+            )
+        return
+    target = who
+    if parts[0].startswith("@"):
+        person = board.user_by_username(st().conn, parts[0])
+        if person is None:
+            await message.answer(f"не знаю {parts[0]}: сначала /invite {parts[0]}")
+            return
+        target = int(person["tg_user_id"])
+        parts = parts[1:]
+    spec = parts[0] if parts else ""
+    try:
+        until = parse_due(spec, st().tz)
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    try:
+        with tx(st().conn):
+            board.set_vacation(st().conn, ctx.area_id, who, target, until)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    name = board.display_name(st().conn, target)
+    if until is None:
+        await message.answer(f"{name}: отпуск снят")
+        return
+    until_txt = render.stamp(int(until), st().tz, "%d.%m")
+    await message.answer(f"{name}: отпуск до {until_txt} · дела передаст /give {name} @ivan")
+
+
+@router.message(Command("give"))
+async def cmd_give(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Передача дел: /give @anna @ivan — все открытые задачи."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split()
+    if len(parts) < 2:
+        await message.answer("/give @anna @ivan — открытые задачи одной области другому")
+        return
+    src = board.user_by_username(st().conn, parts[0])
+    dst = board.user_by_username(st().conn, parts[1])
+    if src is None or dst is None:
+        await message.answer("сначала /invite обоих: /give @anna @ivan")
+        return
+    try:
+        with tx(st().conn):
+            moved = board.transfer_tasks(st().conn, ctx.area_id, int(ctx.who.id),
+                                         int(src["tg_user_id"]), int(dst["tg_user_id"]))
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(
+        f"{board.display_name(st().conn, int(src['tg_user_id']))} → "
+        f"{board.display_name(st().conn, int(dst['tg_user_id']))}: передано {moved}",
+        reply_markup=menu_main(),
+    )
+    await push_feeds(bot, ctx.board_id)
+
+
+@router.message(Command("bulk"))
+async def cmd_bulk(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Масса: /bulk close 3 5 7 · /bulk move «в работе» 3 5 · /bulk assign @ivan 3 5."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    who = int(ctx.who.id)
+    tokens = (command.args or "").split()
+    if not tokens:
+        await message.answer(
+            "/bulk close 3 5 7 · /bulk move в_работе 3 5 · /bulk prio высокий 3 5 · "
+            "/bulk assign @ivan 3 5 · /bulk unassign 3 5"
+        )
+        return
+    action = tokens[0].lower()
+    arg_parts, ids = [], []
+    for tok in tokens[1:]:
+        if tok.isdigit():
+            ids.append(int(tok))
+        else:
+            arg_parts.append(tok.replace("_", " "))
+    arg = " ".join(arg_parts)
+    if not ids:
+        await message.answer("укажи номера задач: /bulk close 3 5 7")
+        return
+    results = []
+    for task_id in ids:
+        try:
+            with tx(st().conn):
+                if action in ("close", "закрой", "готово"):
+                    board.close_task(st().conn, task_id, who)
+                elif action in ("move", "перенеси"):
+                    board.move_task(st().conn, task_id, who, to=arg)
+                elif action in ("prio", "приоритет"):
+                    level = board.PRIO_ALIASES.get(arg.lower())
+                    if level is None:
+                        raise board.BadInput("приоритет: низкий, обычный, высокий, критичный")
+                    board.set_priority(st().conn, task_id, who, level)
+                elif action in ("assign", "назначь"):
+                    person = board.user_by_username(st().conn, arg)
+                    if person is None:
+                        raise board.BadInput(f"не знаю {arg}: сначала /invite {arg}")
+                    board.assign(st().conn, task_id, who, int(person["tg_user_id"]))
+                elif action in ("unassign", "сними"):
+                    board.assign(st().conn, task_id, who, None)
+                else:
+                    await message.answer(
+                        "масса умеет: close, move, prio, assign, unassign"
+                    )
+                    return
+            results.append(f"#{task_id} ок")
+        except board.BoardError as exc:
+            results.append(f"#{task_id}: {exc}")
+    for task_id in ids:
+        with contextlib.suppress(board.BoardError):
+            await after_change(bot, task_id)
+    await message.answer("\n".join(results))
+
+
 @router.message(Command("export"))
 async def cmd_export(message: Message, command: CommandObject) -> None:
     ctx = await scope(message)
@@ -2035,6 +2304,13 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             )
             await cb.answer("ждём правило повтора")
             return
+        if head == "ac":
+            flow_set(chat_id, f"apn:{int(rest)}")
+            await bot.send_message(
+                chat_id, f"кто принимает #{int(rest)}? «@anna» или «нет» — снять приёмку"
+            )
+            await cb.answer("ждём заказчика приёмки")
+            return
         task_id, tail = _split_tail(rest)
         if head == "mv":
             await _cb_action(cb, bot, lambda: board.move_task(st().conn, task_id, who, step=int(tail or "1")))
@@ -2147,6 +2423,8 @@ async def tick(bot: Bot, state: State) -> None:
         due_at = render.stamp(int(task["due_at"]), state.tz)
         text = f"⏰ #{task['id']} {render.esc(task['title'])} · срок {due_at}"
         target = int(task["assignee_id"] or 0) or chat_of_board(state.conn, int(task["board_id"]))
+        if task["assignee_id"] is not None and board.on_vacation(state.conn, int(target), ts):
+            continue  # в отпуске не трогаем; напоминание догонит после отпуска
         try:
             if target:
                 await bot.send_message(target, text)
@@ -2204,7 +2482,10 @@ async def send_digests(bot: Bot, state: State, ts: int) -> None:
 
 async def flush_notifications(bot: Bot, state: State) -> None:
     """Личные уведомления очереди (назначили, упомянули) уходят в личку."""
+    ts = now()
     for note in lifecycle.pending(state.conn):
+        if board.on_vacation(state.conn, int(note["user_id"]), ts):
+            continue  # в отпуске очередь ждёт
         try:
             await bot.send_message(
                 int(note["user_id"]), render.notice_text(str(note["kind"]), note["payload"])
@@ -2228,6 +2509,8 @@ async def send_standups(bot: Bot, state: State, ts: int) -> None:
     ).fetchall()
     for row in people:
         uid = int(row["user_id"])
+        if board.on_vacation(state.conn, uid, ts):
+            continue
         prefs = board.settings_for(state.conn, "standup", uid)
         at = str(prefs.get("at", ""))
         if not at or at != local.strftime("%H:%M"):
@@ -2477,6 +2760,9 @@ async def on_text(message: Message, bot: Bot) -> None:
         return
     if str(row["action"]).startswith("rpn:"):
         await _repeat_text(message, bot, chat_id, str(row["action"]), text)
+        return
+    if str(row["action"]).startswith("apn:"):
+        await _accept_text(message, bot, chat_id, str(row["action"]), text)
         return
     prompt = ASKS.get(str(row["action"]))
     flow_clear(chat_id)
@@ -3453,6 +3739,12 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "undo": cmd_undo,
     "archive": cmd_archive,
     "repeat": cmd_repeat,
+    "review": cmd_review,
+    "est": cmd_est,
+    "spent": cmd_spent,
+    "away": cmd_away,
+    "give": cmd_give,
+    "bulk": cmd_bulk,
     "view": cmd_view,
     "views": cmd_views,
     "export": cmd_export,

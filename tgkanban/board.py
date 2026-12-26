@@ -1288,6 +1288,7 @@ _SNAPSHOT_FIELDS = (
     "recurrence_next",
     "planned_min",
     "spent_min",
+    "accept_by_id",
 )
 
 # Спутники в children: имя таблицы и как её читать.
@@ -1473,6 +1474,8 @@ def move_task(
     target = pick_column(conn, board_id, to) if to else shift_column(conn, current, int(step or 0))
     if target["id"] == current["id"]:
         raise BadMove(f"задача и так в «{current['name']}»")
+    if target["is_done"] and t["accept_by_id"] is not None:
+        _check_acceptance(conn, t, actor_id)
     if t["assignee_id"] == actor_id:
         action = "task.update.self"
     elif t["assignee_id"] is None:
@@ -1512,6 +1515,119 @@ def close_task(
     conn: sqlite3.Connection, task_id: int, actor_id: int
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return move_task(conn, task_id, actor_id, to="done")
+
+
+# --- приёмка ------------------------------------------------------------
+
+
+def _check_acceptance(conn: sqlite3.Connection, t: dict[str, Any], actor_id: int) -> None:
+    """Закрыть может только заказчик приёмки; остальные ждут."""
+    if int(t["accept_by_id"]) != int(actor_id):
+        who = display_name(conn, int(t["accept_by_id"]))
+        raise Forbidden(f"задачу принимает {who} — пусть закрывает сам или снимите приёмку")
+
+
+def _member(conn: sqlite3.Connection, user_id: int, area_id: int) -> None:
+    """Участник области обязателен: чужого не назначить и не уволить в отпуске."""
+    row = conn.execute(
+        "SELECT 1 FROM area_members WHERE area_id = ? AND user_id = ?", (int(area_id), int(user_id))
+    ).fetchone()
+    if row is None:
+        raise BadInput(f"{display_name(conn, user_id)} не состоит в области")
+
+
+def set_acceptance(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, user_id: int | None
+) -> dict[str, Any]:
+    """Заказчик приёмки: без него задачу не закрыть; None снимает требование."""
+    _guard_edit(conn, task_id, actor_id)
+    if user_id is not None:
+        t0 = get_task(conn, task_id)
+        _member(conn, int(user_id), area_for_board(conn, int(t0["board_id"])))
+    conn.execute(
+        "UPDATE tasks SET accept_by_id = ?, updated_at = ? WHERE id = ?",
+        (user_id, now(), int(task_id)),
+    )
+    _event(
+        conn, int(task_id), actor_id, "accept",
+        "" if user_id is None else display_name(conn, int(user_id)),
+    )
+    return get_task(conn, task_id)
+
+
+def set_estimate(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, minutes: int | None
+) -> dict[str, Any]:
+    """Оценка задачи в минутах; None снимает."""
+    _guard_edit(conn, task_id, actor_id)
+    conn.execute(
+        "UPDATE tasks SET planned_min = ?, updated_at = ? WHERE id = ?",
+        (minutes, now(), int(task_id)),
+    )
+    _event(conn, int(task_id), actor_id, "est", "" if minutes is None else str(minutes))
+    return get_task(conn, task_id)
+
+
+def add_spent(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, minutes: int | None
+) -> dict[str, Any]:
+    """Приписать потраченное время; None обнуляет счётчик."""
+    _guard_edit(conn, task_id, actor_id)
+    if minutes is None:
+        total: int | None = 0
+    else:
+        t = get_task(conn, task_id)
+        total = int(t["spent_min"] or 0) + int(minutes)
+    conn.execute("UPDATE tasks SET spent_min = ?, updated_at = ? WHERE id = ?", (total, now(), int(task_id)))
+    _event(conn, int(task_id), actor_id, "spent", str(total))
+    return get_task(conn, task_id)
+
+
+# --- отпуск и передача дел ------------------------------------------------
+
+
+def set_vacation(
+    conn: sqlite3.Connection, area_id: int, actor_id: int, target_id: int, until: int | None
+) -> None:
+    """Отпуск участника до даты: его не трогают напоминания, очередь обходит."""
+    if int(actor_id) != int(target_id):
+        require(conn, actor_id, int(area_id), "wip.set")
+    _member(conn, int(target_id), int(area_id))
+    conn.execute(
+        "UPDATE area_members SET vacation = ? WHERE area_id = ? AND user_id = ?",
+        (int(until or 0), int(area_id), int(target_id)),
+    )
+
+
+def on_vacation(conn: sqlite3.Connection, user_id: int | None, ts: int) -> bool:
+    if user_id is None:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM area_members WHERE user_id = ? AND vacation > ? LIMIT 1",
+        (int(user_id), int(ts)),
+    ).fetchone()
+    return row is not None
+
+
+def transfer_tasks(
+    conn: sqlite3.Connection, area_id: int, actor_id: int, from_id: int, to_id: int
+) -> int:
+    """Все открытые задачи from_id в области переходят к to_id."""
+    if int(actor_id) != int(from_id):
+        require(conn, actor_id, int(area_id), "wip.set")
+    _member(conn, int(to_id), int(area_id))
+    rows = conn.execute(
+        "SELECT t.id FROM tasks t JOIN columns c ON c.id = t.column_id "
+        "JOIN boards b ON b.id = c.board_id "
+        "WHERE b.area_id = ? AND t.assignee_id = ? AND t.closed_at IS NULL "
+        "AND t.archived_at IS NULL",
+        (int(area_id), int(from_id)),
+    ).fetchall()
+    for row in rows:
+        conn.execute("UPDATE tasks SET assignee_id = ?, updated_at = ? WHERE id = ?",
+                     (int(to_id), now(), int(row["id"])))
+        _event(conn, int(row["id"]), actor_id, "assign", display_name(conn, int(to_id)))
+    return len(rows)
 
 
 # --- повторяющиеся задачи ----------------------------------------------
@@ -1966,9 +2082,9 @@ def _undo_row(conn: sqlite3.Connection, user_id: int, row: dict[str, Any]) -> st
         cur = conn.execute(
             "INSERT INTO tasks (board_id, column_id, title, notes, priority, assignee_id, created_by, "
             "due_at, blocked_reason, position, created_at, updated_at, closed_at, type_id, theme_id, "
-            "archived_at, recurrence, recurrence_next, planned_min, spent_min) "
+            "archived_at, recurrence, recurrence_next, planned_min, spent_min, accept_by_id) "
             "VALUES ((SELECT board_id FROM columns WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?)",
+            "?, ?, ?, ?, ?, ?, ?)",
             (
                 before["column_id"],
                 before["column_id"],
@@ -1990,6 +2106,7 @@ def _undo_row(conn: sqlite3.Connection, user_id: int, row: dict[str, Any]) -> st
                 before.get("recurrence_next"),
                 before.get("planned_min"),
                 before.get("spent_min"),
+                before.get("accept_by_id"),
             ),
         )
         task_id = _last_id(cur)

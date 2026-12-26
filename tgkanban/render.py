@@ -84,6 +84,8 @@ def card_text(
     theme: str | None = None,
     helpers: list[str] | None = None,
     recurrence: str | None = None,
+    accept: str | None = None,
+    effort: str | None = None,
 ) -> str:
     """Карточка задачи: то, что человек читает с телефона."""
     icon = KIND_ICON.get(str(column["kind"]), "📄")
@@ -103,6 +105,10 @@ def card_text(
         lines.append(f"🗂 <b>тема:</b> {esc(theme)}")
     if recurrence:
         lines.append(f"🔁 повтор: {esc(recurrence)}")
+    if accept:
+        lines.append(f"🔎 <b>принимает:</b> {esc(accept)}")
+    if effort:
+        lines.append(f"⏱ {esc(effort)}")
     if channel:
         lines.append(f"📮 сдавать результат: {esc(channel)}")
     if helpers:
@@ -435,6 +441,17 @@ def help_text() -> str:
             "уведомления",
             "/notify on|off — лички «тебя назначили» и «тебя упомянули» · "
             "/notify standup 09:30 — утренний стендап в личку · /notify standup off",
+        ),
+        (
+            "приёмка и время",
+            "/review 12 @anna — закрывает только заказчик (кнопка «🔎 приёмка») · "
+            "/review 12 - — снять · /est 12 2ч — оценка · /spent 12 1ч30м — приписать время",
+        ),
+        (
+            "отпуск и масса",
+            "/away 20.01 — отпуск: напоминания ждут · /away нет — снять · "
+            "/give @anna @ivan — передать все открытые дела · "
+            "/bulk close 3 5 7 · /bulk move в_работе 3 · /bulk assign @ivan 3 · /bulk prio высокий 3",
         ),
         ("связи", "/depends 12 8 · /depends 12 -8 — снять зависимость · /stale 5 · /find отчёт"),
         (
