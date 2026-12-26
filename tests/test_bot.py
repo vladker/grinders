@@ -15,7 +15,7 @@ from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Ph
 
 from tgkanban import board
 from tgkanban import bot as layer
-from tgkanban.db import connect, migrate, now
+from tgkanban.db import connect, migrate, now, tx
 
 CHAT = Chat.model_construct(id=-100042, type="supergroup", title="Отдел разработки")
 
@@ -647,3 +647,38 @@ async def test_undo_list_button_chooses_step():
     with pytest.raises(board.NotFound):
         board.get_task(conn, 2)
     assert board.get_task(conn, 1)["title"] == "первая"
+
+
+# --- фаза 2: повторы и вехи тем ----------------------------------------
+
+
+async def test_repeat_command_respawns_series():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сводка"))
+    await layer.cmd_repeat(msg(bot, "/repeat"), bot, args("1 каждый день"))
+    task = board.get_task(conn, 1)
+    assert task["recurrence"] == "день"
+    assert task["recurrence_next"] is not None
+    with tx(conn):
+        board.close_task(conn, 1, 1)
+    alive = conn.execute(
+        "SELECT id FROM tasks WHERE title = 'сводка' AND closed_at IS NULL"
+    ).fetchall()
+    assert len(alive) == 1
+
+
+async def test_repeat_button_asks_rule():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("ритуал"))
+    await layer.on_callback(callback(bot, "rp:1"), bot)
+    await layer.on_text(msg(bot, "по будням"), bot)
+    assert board.get_task(conn, 1)["recurrence"] == "будни"
+
+
+async def test_theme_due_command():
+    conn, bot, session = fresh()
+    await layer.cmd_theme(msg(bot, "/theme"), bot, args("Релиз"))
+    await layer.cmd_theme(msg(bot, "/theme"), bot, args("due Релиз 15.03"))
+    assert conn.execute("SELECT due_at FROM themes").fetchone()[0] is not None
+    await layer.cmd_themes(msg(bot, "/themes"), args(""))
+    assert "📅" in sent_texts(session)[-1]

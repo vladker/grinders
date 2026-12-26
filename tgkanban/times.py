@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
+import calendar
 import re
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 NONE_WORDS = {"none", "нет", "убрать", "снять", "-"}
@@ -59,4 +60,94 @@ def parse_due(spec: str | None, tz: ZoneInfo, base: datetime | None = None) -> i
     else:
         raise ValueError(f"не понял срок: {spec}. Примеры: завтра, послезавтра, 12.12")
     naive = datetime.combine(target, DAY_END)
+    return int(naive.replace(tzinfo=tz).timestamp())
+
+
+# --- повторы -----------------------------------------------------------
+
+_WEEKDAYS = {
+    "пн": 1, "понедельник": 1,
+    "вт": 2, "вторник": 2,
+    "ср": 3, "среда": 3,
+    "чт": 4, "четверг": 4,
+    "пт": 5, "пятница": 5,
+    "сб": 6, "суббота": 6,
+    "вс": 7, "воскресенье": 7,
+}
+_WEEK_NAMES = {1: "пн", 2: "вт", 3: "ср", 4: "чт", 5: "пт", 6: "сб", 7: "вс"}
+_REC_DAYS = re.compile(r"^(?:каждые|через)\s+(\d+)\s*(?:дн\w?|д|days?)$")
+_REC_EACH = re.compile(r"^каждый\s+(\S+)$")
+
+
+def parse_recurrence(spec: str | None) -> str | None:
+    """Правило повтора из человеческой строки; «нет» и пустота снимают повтор."""
+    s = (spec or "").strip().lower()
+    if not s or s in NONE_WORDS:
+        return None
+    if s in ("каждый день", "ежедневно", "каждодневно", "день"):
+        return "день"
+    if s in ("по будням", "каждый будний день", "будни"):
+        return "будни"
+    if s in ("каждый месяц", "ежемесячно", "месяц"):
+        return "месяц"
+    if m := _REC_DAYS.match(s):
+        return f"дни:{int(m.group(1))}"
+    if s in _WEEKDAYS:
+        return f"неделя:{_WEEKDAYS[s]}"
+    if m := _REC_EACH.match(s):
+        if m.group(1) in _WEEKDAYS:  # «каждый понедельник»
+            return f"неделя:{_WEEKDAYS[m.group(1)]}"
+        if m.group(1) in ("день", "месяц"):
+            return None  # «каждый день/месяц» разобраны выше
+    raise ValueError(
+        f"не понял повтор: {spec}. Примеры: каждый день, по будням, каждый пн, каждые 3 дня"
+    )
+
+
+def recurrence_label(rule: str | None) -> str:
+    """Правило по-человечески — для карточки и ленты."""
+    if not rule:
+        return ""
+    kind, _, arg = rule.partition(":")
+    if kind == "день":
+        return "каждый день"
+    if kind == "будни":
+        return "по будням"
+    if kind == "месяц":
+        return "каждый месяц"
+    if kind == "дни":
+        return f"каждые {arg} дн."
+    if kind == "неделя":
+        return f"каждый {_WEEK_NAMES.get(int(arg), '?')}"
+    return rule
+
+
+def next_occurrence(rule: str, base_ts: int, tz: ZoneInfo) -> int:
+    """Следующий заход после base_ts: та же отметка времени, следующий подходящий день."""
+    local = datetime.fromtimestamp(int(base_ts), tz)
+    clock = local.time()
+    if clock < time(8, 0) or clock > time(21, 0):
+        clock = time(9, 0)  # ночной или поздний базис превращаем в утро
+    day = local.date()
+    kind, _, arg = rule.partition(":")
+    if kind == "день":
+        nxt = day + timedelta(days=1)
+    elif kind == "будни":
+        nxt = day + timedelta(days=1)
+        while nxt.weekday() >= 5:
+            nxt += timedelta(days=1)
+    elif kind == "дни":
+        nxt = day + timedelta(days=max(int(arg), 1))
+    elif kind == "неделя":
+        target = int(arg)
+        nxt = day + timedelta(days=1)
+        while nxt.isoweekday() != target:
+            nxt += timedelta(days=1)
+    elif kind == "месяц":
+        year, month = (day.year, day.month + 1) if day.month < 12 else (day.year + 1, 1)
+        last = calendar.monthrange(year, month)[1]
+        nxt = date(year, month, min(day.day, last))
+    else:
+        raise ValueError(f"неизвестное правило повтора: {rule}")
+    naive = datetime.combine(nxt, clock)
     return int(naive.replace(tzinfo=tz).timestamp())

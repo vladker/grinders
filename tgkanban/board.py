@@ -17,8 +17,10 @@ import json
 import re
 import sqlite3
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .db import now
+from .times import next_occurrence, parse_recurrence
 
 
 class BoardError(Exception):
@@ -1282,6 +1284,10 @@ _SNAPSHOT_FIELDS = (
     "theme_id",
     "type_id",
     "archived_at",
+    "recurrence",
+    "recurrence_next",
+    "planned_min",
+    "spent_min",
 )
 
 # Спутники в children: имя таблицы и как её читать.
@@ -1497,6 +1503,8 @@ def move_task(
     freed: list[dict[str, Any]] = []
     if target["is_done"]:
         freed = _release_dependents(conn, task_id, actor_id)
+        if t["recurrence"] is not None:
+            _spawn_recurrence(conn, t)
     return get_task(conn, task_id), freed
 
 
@@ -1504,6 +1512,116 @@ def close_task(
     conn: sqlite3.Connection, task_id: int, actor_id: int
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return move_task(conn, task_id, actor_id, to="done")
+
+
+# --- повторяющиеся задачи ----------------------------------------------
+
+
+def set_recurrence(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, spec: str | None,
+    tz: ZoneInfo | None = None,
+) -> dict[str, Any]:
+    """Назначает правило повтора; «нет» снимает его вместе с следующим заходом."""
+    t = _guard_edit(conn, task_id, actor_id)
+    try:
+        rule = parse_recurrence(spec)
+    except ValueError as exc:
+        raise BadInput(str(exc)) from exc
+    if rule is None:
+        conn.execute(
+            "UPDATE tasks SET recurrence = NULL, recurrence_next = NULL, updated_at = ? WHERE id = ?",
+            (now(), int(task_id)),
+        )
+        _event(conn, int(task_id), actor_id, "repeat", "нет")
+        return get_task(conn, task_id)
+    base = int(t["due_at"]) if t["due_at"] is not None else now()
+    nxt = next_occurrence(rule, base, tz or ZoneInfo("UTC"))
+    conn.execute(
+        "UPDATE tasks SET recurrence = ?, recurrence_next = ?, updated_at = ? WHERE id = ?",
+        (rule, nxt, now(), int(task_id)),
+    )
+    _event(conn, int(task_id), actor_id, "repeat", rule)
+    return get_task(conn, task_id)
+
+
+def _alive_recurrence(conn: sqlite3.Connection, t: dict[str, Any]) -> bool:
+    """Живой экземпляр серии: та же доска, заголовок и правило, ещё не закрыт."""
+    row = conn.execute(
+        "SELECT 1 FROM tasks WHERE board_id = ? AND title = ? AND recurrence = ? "
+        "AND closed_at IS NULL LIMIT 1",
+        (int(t["board_id"]), str(t["title"]), str(t["recurrence"])),
+    ).fetchone()
+    return row is not None
+
+
+def _repeat_target(conn: sqlite3.Connection, board_id: int) -> dict[str, Any]:
+    """Колонка для нового экземпляра: очередь, иначе бэклог, иначе первая."""
+    for kind in ("queue", "backlog"):
+        row = conn.execute(
+            "SELECT * FROM columns WHERE board_id = ? AND kind = ? ORDER BY position LIMIT 1",
+            (board_id, kind),
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+    return columns_of(conn, board_id)[0]
+
+
+def _spawn_recurrence(conn: sqlite3.Connection, t: dict[str, Any]) -> dict[str, Any] | None:
+    """Закрытие экземпляра рождает следующий: та же доска, ярлыки и тема, срок — следующий заход."""
+    rule = str(t["recurrence"])
+    if _alive_recurrence(conn, t):
+        return None
+    tz = ZoneInfo("UTC")
+    nxt = int(t["recurrence_next"]) if t["recurrence_next"] is not None else next_occurrence(rule, now(), tz)
+    target = _repeat_target(conn, int(t["board_id"]))
+    cur = conn.execute(
+        "INSERT INTO tasks (board_id, column_id, title, notes, priority, assignee_id, created_by, "
+        "due_at, position, created_at, updated_at, theme_id, recurrence, recurrence_next) "
+        "VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            int(t["board_id"]),
+            int(target["id"]),
+            str(t["title"]),
+            t["notes"],
+            int(t["priority"]),
+            int(t["created_by"]),
+            nxt,
+            _insert_position(conn, int(target["id"]), int(t["priority"])),
+            now(),
+            now(),
+            t["theme_id"],
+            rule,
+            next_occurrence(rule, nxt, tz),
+        ),
+    )
+    task_id = _last_id(cur)
+    for name in labels_of(conn, int(t["id"])):
+        conn.execute(
+            "INSERT OR IGNORE INTO task_labels (task_id, label_id) "
+            "SELECT ?, id FROM labels WHERE area_id = ? AND name = ?",
+            (task_id, area_for_board(conn, int(t["board_id"])), name),
+        )
+    _event(conn, task_id, int(t["created_by"]), "repeat", rule)
+    return get_task(conn, task_id)
+
+
+def recurrence_catchup(conn: sqlite3.Connection, ts: int, tz: ZoneInfo | None = None) -> int:
+    """Страховка в tick: закрытая серия без живого экземпляра догоняется по расписанию."""
+    spawned = 0
+    zone = tz or ZoneInfo("UTC")
+    for row in conn.execute(
+        "SELECT * FROM tasks WHERE recurrence IS NOT NULL AND closed_at IS NOT NULL"
+    ).fetchall():
+        t = dict(row)
+        if t["recurrence_next"] is None:
+            base = int(t["due_at"]) if t["due_at"] is not None else int(t["closed_at"])
+            t["recurrence_next"] = next_occurrence(str(t["recurrence"]), base, zone)
+            conn.execute(
+                "UPDATE tasks SET recurrence_next = ? WHERE id = ?", (t["recurrence_next"], int(t["id"]))
+            )
+        if int(t["recurrence_next"]) <= ts and not _alive_recurrence(conn, t) and _spawn_recurrence(conn, t):
+            spawned += 1
+    return spawned
 
 
 def _release_dependents(conn: sqlite3.Connection, closed_id: int, actor_id: int) -> list[dict[str, Any]]:
@@ -1847,8 +1965,10 @@ def _undo_row(conn: sqlite3.Connection, user_id: int, row: dict[str, Any]) -> st
         # Задачи больше нет: возвращаем её с тем же заголовком и всеми спутниками.
         cur = conn.execute(
             "INSERT INTO tasks (board_id, column_id, title, notes, priority, assignee_id, created_by, "
-            "due_at, blocked_reason, position, created_at, updated_at, closed_at, type_id, theme_id) "
-            "VALUES ((SELECT board_id FROM columns WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "due_at, blocked_reason, position, created_at, updated_at, closed_at, type_id, theme_id, "
+            "archived_at, recurrence, recurrence_next, planned_min, spent_min) "
+            "VALUES ((SELECT board_id FROM columns WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?)",
             (
                 before["column_id"],
                 before["column_id"],
@@ -1865,6 +1985,11 @@ def _undo_row(conn: sqlite3.Connection, user_id: int, row: dict[str, Any]) -> st
                 before.get("closed_at"),
                 before.get("type_id"),
                 before.get("theme_id"),
+                before.get("archived_at"),
+                before.get("recurrence"),
+                before.get("recurrence_next"),
+                before.get("planned_min"),
+                before.get("spent_min"),
             ),
         )
         task_id = _last_id(cur)
@@ -2248,6 +2373,19 @@ def reopen_theme(conn: sqlite3.Connection, theme_id: int, actor_id: int) -> dict
     conn.execute(
         "UPDATE themes SET status = 'open', closed_at = NULL, asked_at = NULL WHERE id = ?", (theme_id,)
     )
+    return theme(conn, theme_id)
+
+
+def set_theme_due(
+    conn: sqlite3.Connection, theme_id: int, actor_id: int, due_at: int | None
+) -> dict[str, Any]:
+    """Веха: срок темы; «нет» снимает дату."""
+    row = conn.execute("SELECT * FROM themes WHERE id = ?", (theme_id,)).fetchone()
+    if row is None:
+        raise NotFound("нет такой темы")
+    if int(row["creator_id"]) != int(actor_id):
+        require(conn, actor_id, int(row["area_id"]), "theme.delete")
+    conn.execute("UPDATE themes SET due_at = ? WHERE id = ?", (due_at, int(theme_id)))
     return theme(conn, theme_id)
 
 

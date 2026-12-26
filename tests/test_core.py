@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -76,6 +77,7 @@ from tgkanban.board import (
     notes_of,
     participants_of,
     rebind_chat,
+    recurrence_catchup,
     remove_label,
     remove_participant,
     rename_area,
@@ -88,8 +90,10 @@ from tgkanban.board import (
     set_due,
     set_label_color,
     set_priority,
+    set_recurrence,
     set_role,
     set_task_theme,
+    set_theme_due,
     set_wip,
     share_view,
     stale_tasks,
@@ -105,7 +109,8 @@ from tgkanban.board import (
     undo_last,
     unlink,
 )
-from tgkanban.db import connect, migrate, schema_version, tx
+from tgkanban.db import connect, migrate, now, schema_version, tx
+from tgkanban.times import next_occurrence, parse_recurrence
 
 ROOT, ANNA, BOB, VERA = 1, 2, 3, 4
 BOARD = 1
@@ -134,9 +139,13 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 5
+    assert schema_version(conn) == 6
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    assert "planned_min" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    assert "due_at" in [r[1] for r in conn.execute("PRAGMA table_info(themes)")]
+    assert "vacation" in [r[1] for r in conn.execute("PRAGMA table_info(area_members)")]
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"themes", "task_helpers"} <= tables
     assert conn.execute("SELECT COUNT(*) FROM flows").fetchone()[0] == 0
@@ -787,3 +796,73 @@ def test_view_archived_filter(conn):
     with tx(conn):
         deep = create_view(conn, area, ROOT, "глубокий", {"assignee_id": ROOT, "archived": True})
     assert [int(x["id"]) for x in run_view(conn, int(deep["id"]), ROOT)] == [t]
+
+
+# --- фаза 2: повторы задач и вехи тем -----------------------------------
+
+
+def test_recurrence_rules():
+    assert parse_recurrence("каждый пн") == "неделя:1"
+    assert parse_recurrence("каждые 3 дня") == "дни:3"
+    assert parse_recurrence("по будням") == "будни"
+    assert parse_recurrence("каждый месяц") == "месяц"
+    assert parse_recurrence("нет") is None
+    with pytest.raises(ValueError):
+        parse_recurrence("как-то так")
+    friday = int(datetime(2026, 12, 25, 10, 0, tzinfo=UTC).timestamp())
+    after = next_occurrence("будни", friday, UTC)
+    assert datetime.fromtimestamp(after, UTC).date() == date(2026, 12, 28)  # понедельник
+    after = next_occurrence("неделя:3", friday, UTC)
+    assert datetime.fromtimestamp(after, UTC).date() == date(2026, 12, 30)  # среда
+    jan31 = int(datetime(2026, 1, 31, 9, 30, tzinfo=UTC).timestamp())
+    after = next_occurrence("месяц", jan31, UTC)
+    assert datetime.fromtimestamp(after, UTC).date() == date(2026, 2, 28)  # 31 февраля не бывает
+
+
+def test_recurring_task_respawns_on_close(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="статистика", labels=("ежевка",))["id"]
+        set_recurrence(conn, t, ROOT, "каждый день")
+        close_task(conn, t, ROOT)
+    assert get_task(conn, t)["closed_at"] is not None
+    alive = [x for x in board_tasks(conn, BOARD) if x["title"] == "статистика"]
+    assert len(alive) == 1
+    born = alive[0]
+    assert int(born["id"]) != int(t)
+    assert born["due_at"] is not None
+    assert born["recurrence"] == "день"
+    assert born["assignee_id"] is None
+    assert labels_of(conn, int(born["id"])) == ["ежевка"]
+    with tx(conn):  # второе закрытие не множит серию
+        close_task(conn, int(born["id"]), ROOT)
+        assert len([x for x in board_tasks(conn, BOARD) if x["title"] == "статистика"]) == 1
+
+
+def test_recurrence_catchup_after_lost_instance(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="протокол")["id"]
+        set_recurrence(conn, t, ROOT, "каждый день")
+        close_task(conn, t, ROOT)
+    assert recurrence_catchup(conn, now() + 10 * 86400) == 0  # живой экземпляр есть
+    with tx(conn):
+        born = next(x for x in board_tasks(conn, BOARD) if x["title"] == "протокол")
+        delete_task(conn, int(born["id"]), ROOT)
+    assert recurrence_catchup(conn, now() + 10 * 86400) == 1
+    assert len([x for x in board_tasks(conn, BOARD) if x["title"] == "протокол"]) == 1
+
+
+def test_theme_due_milestone(conn):
+    area = area_id_of(conn)
+    with tx(conn):
+        made = create_theme(conn, area_id=area, actor_id=ROOT, title="Релиз 2.0")
+        set_theme_due(conn, int(made["id"]), ROOT, 1_800_000_000)
+    assert theme_row_due(conn, int(made["id"])) == 1_800_000_000
+    with pytest.raises(Forbidden), tx(conn):
+        set_theme_due(conn, int(made["id"]), BOB, 1_900_000_000)
+    with tx(conn):
+        set_theme_due(conn, int(made["id"]), ROOT, None)
+    assert theme_row_due(conn, int(made["id"])) is None
+
+
+def theme_row_due(conn, theme_id: int):
+    return conn.execute("SELECT due_at FROM themes WHERE id = ?", (theme_id,)).fetchone()[0]

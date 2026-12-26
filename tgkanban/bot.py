@@ -40,7 +40,7 @@ from aiogram.types import (
 
 from . import backup, board, boardpic, lifecycle, render, tgnet
 from .db import now, tx
-from .times import get_tz, parse_due
+from .times import get_tz, parse_due, recurrence_label
 
 log = logging.getLogger("tgkanban")
 
@@ -58,6 +58,7 @@ MY_COMMANDS = [
     BotCommand(command="theme", description="тема задачи: /theme 12 Название"),
     BotCommand(command="themes", description="темы области: список с прогрессом"),
     BotCommand(command="labels", description="ярлыки области: словарь и цвета"),
+    BotCommand(command="repeat", description="повтор задачи: /repeat 12 каждый пн"),
     BotCommand(command="archive", description="архив задач: /archive, /archive 12"),
     BotCommand(command="views", description="сохранённые фильтры: список"),
     BotCommand(command="view", description="фильтр: создать, запустить, share"),
@@ -170,6 +171,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="👤 на себя", callback_data=f"me:{t['id']}"),
             InlineKeyboardButton(text="⏫ приоритет", callback_data=f"pr:{t['id']}"),
             InlineKeyboardButton(text="🗂 тема", callback_data=f"thb:{t['id']}"),
+            InlineKeyboardButton(text="🔁 повтор", callback_data=f"rp:{t['id']}"),
             InlineKeyboardButton(text="⏰ завтра", callback_data=f"du:{t['id']}:завтра"),
             InlineKeyboardButton(text="🔗 ссылка", callback_data=f"lk:{t['id']}"),
         ]
@@ -226,6 +228,7 @@ def card_view(t: dict[str, Any]) -> str:
         channel=t["result_channel"],
         theme=None if theme_row is None else str(theme_row["title"]),
         helpers=[board.display_name(conn, h["tg_user_id"]) for h in board.helpers_of(conn, task_id)],
+        recurrence=recurrence_label(str(t["recurrence"])) if t.get("recurrence") else None,
     )
 
 
@@ -1230,6 +1233,55 @@ async def cmd_view(message: Message, command: CommandObject) -> None:
     await message.answer("\n".join(lines))
 
 
+@router.message(Command("repeat"))
+async def cmd_repeat(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Повтор задачи: /repeat 12 каждый пн · /repeat 12 нет."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split(None, 1)
+    if not parts or not parts[0].isdigit():
+        await message.answer(
+            "повтор: /repeat 12 каждый день · по будням · каждый пн · каждые 3 дня · "
+            "каждый месяц · нет"
+        )
+        return
+    task_id = int(parts[0])
+    spec = parts[1] if len(parts) > 1 else "нет"
+    try:
+        with tx(st().conn):
+            t = board.set_recurrence(st().conn, task_id, int(ctx.who.id), spec, st().tz)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await after_change(bot, task_id)
+    label = recurrence_label(str(t["recurrence"])) if t["recurrence"] else ""
+    await message.answer(f"#{task_id}: повтор — {label}" if label else f"#{task_id}: повтор снят")
+
+
+async def _repeat_text(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
+    """Ответ на вопрос «как повторять» с кнопки 🔁."""
+    task_id = int(action.split(":", 1)[1])
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        flow_clear(chat_id)
+        await message.answer("отменил", reply_markup=menu_main())
+        return
+    ctx = await scope(message)
+    if ctx is None:
+        flow_clear(chat_id)
+        return
+    try:
+        with tx(st().conn):
+            t = board.set_recurrence(st().conn, task_id, int(ctx.who.id), text, st().tz)
+    except board.BoardError as exc:
+        await message.answer(f"{exc}\nнапиши правило ещё раз или «отмена»")
+        return
+    flow_clear(chat_id)
+    await after_change(bot, task_id)
+    label = recurrence_label(str(t["recurrence"])) if t["recurrence"] else ""
+    await message.answer(f"#{task_id}: повтор — {label}" if label else f"#{task_id}: повтор снят")
+
+
 @router.message(Command("export"))
 async def cmd_export(message: Message, command: CommandObject) -> None:
     ctx = await scope(message)
@@ -1839,6 +1891,13 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             await push_feeds(bot, ctx.board_id)
             await cb.answer("задача в архиве" if head == "ar" else "вернул из архива")
             return
+        if head == "rp":
+            flow_set(chat_id, f"rpn:{int(rest)}")
+            await bot.send_message(
+                chat_id, f"как повторять #{int(rest)}? «каждый пн», «каждые 3 дня», «нет»"
+            )
+            await cb.answer("ждём правило повтора")
+            return
         task_id, tail = _split_tail(rest)
         if head == "mv":
             await _cb_action(cb, bot, lambda: board.move_task(st().conn, task_id, who, step=int(tail or "1")))
@@ -1944,6 +2003,9 @@ async def _ping_invites(bot: Bot, user_id: int, invite_id: int | None = None) ->
 
 async def tick(bot: Bot, state: State) -> None:
     ts = now()
+    born = board.recurrence_catchup(state.conn, ts, state.tz)
+    if born:
+        log.info("повторяющиеся серии пополнились: %d задач", born)
     for task, kind in board.due_reminders(state.conn, ts):
         due_at = render.stamp(int(task["due_at"]), state.tz)
         text = f"⏰ #{task['id']} {render.esc(task['title'])} · срок {due_at}"
@@ -2210,6 +2272,9 @@ async def on_text(message: Message, bot: Bot) -> None:
         return
     if str(row["action"]).startswith("thnew:"):
         await _theme_new_text(message, bot, chat_id, str(row["action"]), text)
+        return
+    if str(row["action"]).startswith("rpn:"):
+        await _repeat_text(message, bot, chat_id, str(row["action"]), text)
         return
     prompt = ASKS.get(str(row["action"]))
     flow_clear(chat_id)
@@ -2875,10 +2940,14 @@ async def cmd_themes(message: Message, command: CommandObject) -> None:
     lines, rows = [], []
     for item in items:
         closed = item["status"] == "closed"
-        lines.append(
+        line = (
             f"{'🔒' if closed else '🗂'} <b>{render.esc(str(item['title']))}</b> #{item['id']}: "
             f"{item['open']} в работе, {item['closed']} готово"
         )
+        if item.get("due_at") is not None:
+            mark = "🔴" if int(item["due_at"]) < now() else "📅"
+            line += f" · {mark} до {render.stamp(int(item['due_at']), st().tz, '%d.%m')}"
+        lines.append(line)
         row = [
             _btn(
                 "🔓 открыть" if closed else "🔒 закрыть",
@@ -2932,6 +3001,21 @@ async def cmd_theme(message: Message, bot: Bot, command: CommandObject) -> None:
             await message.answer(str(exc))
             return
         await message.answer(f"тема «{render.esc(str(found['title']))}» удалена", reply_markup=menu_main())
+        return
+    if head.lower() == "due":
+        bits = rest.split(None, 1)
+        try:
+            found = _pick_theme(st().conn, ctx.area_id, bits[0] if bits else "")
+            when = None
+            if len(bits) > 1 and bits[1].strip().lower() not in ("нет", "-"):
+                when = parse_due(bits[1].strip(), st().tz)
+            with tx(st().conn):
+                board.set_theme_due(st().conn, int(found["id"]), who, when)
+        except (board.BoardError, ValueError) as exc:
+            await message.answer(str(exc))
+            return
+        mark = f"срок {render.stamp(when, st().tz, '%d.%m.%Y')}" if when is not None else "срок снят"
+        await message.answer(f"тема «{render.esc(str(found['title']))}»: {mark}", reply_markup=menu_main())
         return
     if head.isdigit():
         task_id = int(head)
@@ -3166,6 +3250,7 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "limit": cmd_limit,
     "undo": cmd_undo,
     "archive": cmd_archive,
+    "repeat": cmd_repeat,
     "view": cmd_view,
     "views": cmd_views,
     "export": cmd_export,

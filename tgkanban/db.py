@@ -598,7 +598,24 @@ DROP TABLE undo;
 ALTER TABLE undo_v5 RENAME TO undo;
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5))
+# v6 собираем целиком: повторы, вехи тем, учёт времени и отпуск — одна перестройка.
+_V6 = """
+-- Повторяющиеся задачи: правило повтора и время следующего экземпляра.
+ALTER TABLE tasks ADD COLUMN recurrence TEXT;
+ALTER TABLE tasks ADD COLUMN recurrence_next INTEGER;
+
+-- Веха: срок у темы — команды планируют именно датами.
+ALTER TABLE themes ADD COLUMN due_at INTEGER;
+
+-- Оценка и фактическое время на задаче.
+ALTER TABLE tasks ADD COLUMN planned_min INTEGER;
+ALTER TABLE tasks ADD COLUMN spent_min INTEGER;
+
+-- Отпуск участника: в это время его не назначают напоминания и очередь.
+ALTER TABLE area_members ADD COLUMN vacation INTEGER NOT NULL DEFAULT 0;
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6))
 
 
 def connect(path: str | os.PathLike[str] = DEFAULT_DB) -> sqlite3.Connection:

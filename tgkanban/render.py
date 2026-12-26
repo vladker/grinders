@@ -83,6 +83,7 @@ def card_text(
     channel: str | None = None,
     theme: str | None = None,
     helpers: list[str] | None = None,
+    recurrence: str | None = None,
 ) -> str:
     """Карточка задачи: то, что человек читает с телефона."""
     icon = KIND_ICON.get(str(column["kind"]), "📄")
@@ -100,6 +101,8 @@ def card_text(
         lines.append(f"⛔ {esc(task['blocked_reason'])}")
     if theme:
         lines.append(f"🗂 <b>тема:</b> {esc(theme)}")
+    if recurrence:
+        lines.append(f"🔁 повтор: {esc(recurrence)}")
     if channel:
         lines.append(f"📮 сдавать результат: {esc(channel)}")
     if helpers:
@@ -152,6 +155,8 @@ def feed_text(
         due = ""
         if t["due_at"] is not None:
             due = " 🔴" if int(t["due_at"]) < ts else f" ⏰{stamp(t['due_at'], tz, '%d.%m')}"
+        if t.get("recurrence"):
+            due += " 🔁"
         lines.append(f"{dot} <b>#{t['id']}</b> {esc(str(t['title'])[:70])} · {esc(who)}{due}")
     return "\n".join(lines)
 
@@ -284,7 +289,13 @@ def help_text() -> str:
             "темы",
             "/theme Релиз — создать · /theme 12 Релиз — создать и привязать · "
             "/theme 12 - — снять · /theme delete Релиз — удалить пустую · "
+            "/theme due Релиз 15.03 — веха темы · "
             "/themes all — и закрытые тоже · кнопка «🗂 тема» на карточке",
+        ),
+        (
+            "повторы",
+            "/repeat 12 каждый день · по будням · каждый пн · каждые 3 дня · каждый месяц · "
+            "нет — снять · закрыл экземпляр — следующий завод сам",
         ),
         ("связи", "/depends 12 8 · /depends 12 -8 — снять зависимость · /stale 5 · /find отчёт"),
         (
