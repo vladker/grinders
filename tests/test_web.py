@@ -1,0 +1,117 @@
+"""Web-слой: Mini App авторизация по подписи initData и данные для борда."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import time
+from types import SimpleNamespace
+from urllib.parse import urlencode
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from tgkanban import api, board
+from tgkanban.board import (
+    add_check,
+    add_default_columns,
+    create_area,
+    create_subtask,
+    create_task,
+    ensure_user,
+    set_due,
+)
+from tgkanban.db import connect, migrate, tx
+
+TOKEN = "42:TESTTOKEN"  # noqa: S105 — тестовый токен, не секрет
+ROOT, ANNA = 1, 2
+
+
+def initdata(user_id: int, token: str = TOKEN) -> str:
+    """Честная подпись WebApp initData — как делает Telegram."""
+    payload = {
+        "auth_date": str(int(time.time())),
+        "query_id": "AAF-test",
+        "user": json.dumps({"id": user_id, "first_name": "Test", "username": "test"}),
+    }
+    check = "\n".join(f"{k}={payload[k]}" for k in sorted(payload))
+    secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
+    digest = hmac.new(secret, check.encode("utf-8"), hashlib.sha256).hexdigest()
+    return urlencode({**payload, "hash": digest})
+
+
+@pytest.fixture
+def conn():
+    c = connect(":memory:")
+    migrate(c)
+    for uid, name in ((ROOT, "root"), (ANNA, "anna")):
+        ensure_user(c, uid, name, name.title())
+    with tx(c):
+        area = create_area(c, "Разработка", ROOT)
+        c.execute("INSERT INTO boards (area_id, name) VALUES (?, 'Основной')", (area["id"],))
+        board_id = c.execute("SELECT id FROM boards WHERE area_id = ?", (area["id"],)).fetchone()["id"]
+        add_default_columns(c, board_id)
+        c.execute("INSERT INTO chat_board (chat_id, board_id) VALUES (?, ?)", (-100123, board_id))
+        task = create_task(c, board_id=board_id, actor_id=ROOT, title="собрать борд", assignee_id=ANNA)
+        set_due(c, int(task["id"]), ROOT, int(time.time()) - 100)
+        add_check(c, int(task["id"]), "найти колонки")
+        create_subtask(c, int(task["id"]), ROOT, "выбрать цвета")
+    return c
+
+
+@pytest.fixture
+async def client(conn, monkeypatch):
+    monkeypatch.setenv("TG_BOT_TOKEN", TOKEN)
+    app = api.create_app(SimpleNamespace(conn=conn))
+    async with TestClient(TestServer(app)) as c:
+        yield c
+
+
+async def test_index_serves_the_board(client):
+    resp = await client.get("/")
+    assert resp.status == 200
+    assert "text/html" in resp.headers["Content-Type"]
+    assert "tgkanban" in await resp.text()
+
+
+async def test_data_requires_valid_signature(client):
+    assert (await client.get("/api/web/data")).status == 401
+    broken = initdata(ROOT).replace("&hash=", "&hush=")
+    resp = await client.get("/api/web/data", params={"tma": broken})
+    assert resp.status == 401
+
+
+async def test_web_data_shows_columns_and_rollups(client):
+    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT)})
+    assert resp.status == 200
+    data = await resp.json()
+    assert data["me"] == "@root"
+    assert data["board"]["name"] == "Основной"
+    by_name = {c["name"]: c for c in data["columns"]}
+    task = by_name["Очередь"]["tasks"][0]
+    assert task["title"] == "собрать борд"
+    assert task["late"] is True
+    assert task["sub"] == {"total": 1, "done": 0, "planned_min": 0, "spent_min": 0}
+    assert task["checks"] == {"total": 1, "done": 0}
+
+
+async def test_web_task_detail_and_outsider(client):
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn_of(client), BOARD_REF) if t["title"] == "собрать борд"
+    )
+    resp = await client.get("/api/web/task", params={"tma": initdata(ROOT), "id": task_id})
+    assert resp.status == 200
+    d = await resp.json()
+    assert d["assignee"] == "@anna"
+    assert d["checks"][0]["text"] == "найти колонки"
+    assert d["subtasks"][0]["title"] == "выбрать цвета"
+    out = await client.get("/api/web/task", params={"tma": initdata(999), "id": task_id})
+    assert out.status == 403
+
+
+def conn_of(client) -> object:
+    return client.app["state"].conn
+
+
+BOARD_REF = 1

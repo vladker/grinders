@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>борд · tgkanban</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+/* основа — тёмная палитра Linear: #151517 / #28282B / #F5F5F5 */
+:root{
+  --bg:#151517; --surface:#28282B; --card:#1E1F22; --line:#3A3B40;
+  --text:#F5F5F5; --muted:#9B9DA4; --accent:#5E6AD2;
+  --p-low:#7A8699; --p-high:#F0A24B; --p-crit:#F0614C;
+  --ok:#4CAF76; --late:#F0614C; --soon:#F0A24B;
+  --r:10px;
+}
+*{box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{
+  background:var(--bg); color:var(--text);
+  font:15px/1.45 -apple-system,"Segoe UI",Roboto,system-ui,sans-serif;
+  overscroll-behavior:none; -webkit-font-smoothing:antialiased;
+}
+header{
+  position:sticky; top:0; z-index:5; padding:calc(10px + env(safe-area-inset-top)) 16px 8px;
+  background:linear-gradient(var(--bg) 75%,transparent);
+}
+.crumb{font-size:11.5px; color:var(--muted); letter-spacing:.04em; text-transform:uppercase}
+.pick{display:flex; align-items:center; gap:7px; margin-top:2px; cursor:pointer}
+.pick h1{font-size:20px; font-weight:700}
+.pick .chev{width:18px; height:18px; border-radius:5px; background:var(--surface);
+  display:grid; place-items:center; color:var(--muted); font-size:11px}
+.me{position:absolute; right:16px; top:calc(14px + env(safe-area-inset-top));
+  font-size:12px; color:var(--muted)}
+main{
+  display:flex; gap:12px; align-items:flex-start; overflow-x:auto; overflow-y:hidden;
+  padding:4px 16px calc(16px + env(safe-area-inset-bottom)); height:calc(100vh - 76px);
+  scroll-snap-type:x proximity; scrollbar-width:none;
+}
+main::-webkit-scrollbar{display:none}
+.lane{flex:0 0 min(84vw,330px); scroll-snap-align:start; max-height:100%;
+  display:flex; flex-direction:column}
+.lane-h{display:flex; align-items:center; gap:7px; padding:6px 4px; font-size:13px;
+  font-weight:600; color:var(--muted); position:sticky; top:0}
+.lane-h .n{margin-left:auto; font-size:11.5px; padding:1px 7px; border-radius:99px;
+  background:var(--surface); color:var(--muted)}
+.lane-h .n.over{color:var(--late)}
+.cards{display:flex; flex-direction:column; gap:8px; overflow-y:auto; padding:2px 1px 12px;
+  scrollbar-width:thin; scrollbar-color:var(--line) transparent}
+.card{
+  background:var(--card); border:1px solid var(--line); border-left:3px solid var(--pc,transparent);
+  border-radius:var(--r); padding:10px 12px; cursor:pointer;
+  transition:transform .15s cubic-bezier(.2,.8,.3,1), background .15s;
+}
+.card:active{transform:scale(.98); background:var(--surface)}
+.card .t{font-size:14.5px; font-weight:550}
+.card .id{color:var(--muted); font-weight:400; font-size:12.5px; margin-right:5px}
+.card .meta{display:flex; flex-wrap:wrap; gap:4px 10px; margin-top:7px;
+  font-size:12px; color:var(--muted)}
+.m{white-space:nowrap}
+.m.late{color:var(--late)} .m.soon{color:var(--soon)} .m.blk{color:var(--late)}
+.m.ok{color:var(--ok)}
+.m .lb{color:var(--accent)}
+.empty{padding:14px 4px; font-size:13px; color:var(--muted)}
+/* bottom sheet — как в Linear (shots/1627): выезжает снизу, жест вниз закрывает */
+.backdrop{position:fixed; inset:0; background:rgba(0,0,0,.55); opacity:0; pointer-events:none;
+  transition:opacity .25s ease; z-index:9}
+.backdrop.on{opacity:1; pointer-events:auto}
+.sheet{
+  position:fixed; left:0; right:0; bottom:0; z-index:10; max-height:84vh; display:flex; flex-direction:column;
+  background:var(--surface); border-radius:16px 16px 0 0;
+  transform:translateY(102%); transition:transform .32s cubic-bezier(.32,.72,0,1);
+  padding-bottom:env(safe-area-inset-bottom);
+}
+.sheet.on{transform:translateY(0)}
+.grab{width:36px; height:4px; border-radius:99px; background:var(--line); margin:8px auto 2px; flex:none}
+.sheet-body{overflow-y:auto; padding:8px 18px 24px}
+.sheet h2{font-size:17px; margin-bottom:2px; padding-right:8px}
+.sheet .sub{font-size:12.5px; color:var(--muted); margin-bottom:14px}
+.row{display:flex; gap:8px; font-size:14px; padding:5px 0; border-bottom:1px solid #2F3033}
+.row:last-child{border-bottom:none}
+.row .k{flex:none; width:104px; color:var(--muted); font-size:13px}
+.row .v{min-width:0; overflow-wrap:anywhere}
+.desc{font-size:14px; color:#D6D7DB; margin:12px 0; white-space:pre-wrap; overflow-wrap:anywhere}
+.note{font-size:13.5px; color:#D6D7DB; background:#212226; border:1px solid var(--line);
+  border-radius:8px; padding:8px 10px; margin:6px 0}
+.note b{color:var(--muted); font-weight:500; font-size:12px; display:block; margin-bottom:2px}
+h3.sec{font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted);
+  margin:16px 0 6px}
+.pickrow{display:flex; align-items:center; gap:10px; padding:12px 4px; font-size:15px;
+  border-bottom:1px solid #2F3033; cursor:pointer}
+.pickrow .area{margin-left:auto; font-size:12px; color:var(--muted)}
+.pickrow.cur{color:var(--accent)}
+.state{position:fixed; inset:0; display:none; place-items:center; z-index:20; background:var(--bg);
+  text-align:center; padding:32px}
+.state .box{max-width:340px}
+.state h2{font-size:17px; margin-bottom:8px}
+.state p{font-size:13.5px; color:var(--muted)}
+.state a{color:var(--accent)}
+.skel{height:74px; border-radius:var(--r); background:linear-gradient(100deg,var(--card) 40%,var(--surface) 50%,var(--card) 60%);
+  background-size:200% 100%; animation:sh 1.2s infinite linear; margin-bottom:8px}
+@keyframes sh{to{background-position:-200% 0}}
+@media (prefers-reduced-motion:reduce){.sheet,.backdrop,.card{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <div class="crumb" id="crumb"></div>
+  <div class="pick" id="pick"><h1 id="bname">…</h1><span class="chev">▾</span></div>
+  <div class="me" id="me"></div>
+</header>
+<main id="lanes"></main>
+
+<div class="backdrop" id="backdrop"></div>
+<section class="sheet" id="sheet" aria-hidden="true">
+  <div class="grab"></div>
+  <div class="sheet-body" id="sheet-body"></div>
+</section>
+
+<div class="state" id="state"><div class="box" id="state-box"></div></div>
+
+<script>
+const tg = window.Telegram && Telegram.WebApp ? Telegram.WebApp : null;
+if (tg) { tg.ready(); try { tg.setHeaderColor('#151517'); tg.setBackgroundColor('#151517'); } catch(e){} }
+const haptic = (style) => { try { if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred(style||'light'); } catch(e){} };
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = ts => ts ? new Date(ts*1000).toLocaleDateString('ru-RU',{day:'2-digit',month:'short'}) : '';
+const PRIO_COLOR = ['var(--p-low)','transparent','var(--p-high)','var(--p-crit)'];
+const KIND_DOT = {backlog:'#6E7178', queue:'#5E6AD2', doing:'#F0A24B', blocked:'#F0614C', review:'#9B7BD4', done:'#4CAF76'};
+
+async function api(path, params) {
+  const q = new URLSearchParams(params||{});
+  const tma = (tg && tg.initData) || new URLSearchParams(location.search).get('tma') || '';
+  if (tma) q.set('tma', tma);
+  const r = await fetch(path + '?' + q, {headers: {'Accept':'application/json'}});
+  if (r.status === 401 || r.status === 403) { const e = await r.json().catch(()=>({})); throw Object.assign(new Error(e.error||'нет доступа'), {shown:true, soft:r.status===403}); }
+  return r.json();
+}
+
+function showError(err) {
+  const soft = err && err.soft;
+  $('state-box').innerHTML = `<h2>${soft ? 'нет доступа' : 'нужен Telegram'}</h2><p>${esc(err && err.message || '')}.
+    откройте бота <a href="https://t.me/kanban_grinders_bot">@kanban_grinders_bot</a> и нажмите «🖥 борд».</p>`;
+  $('state').style.display = 'grid';
+}
+
+function cardHtml(t) {
+  const m = [];
+  if (t.assignee) m.push(`<span class="m">👤 ${esc(t.assignee)}</span>`);
+  if (t.due_at) m.push(`<span class="m ${t.late?'late':'soon'}">⏰ ${fmt(t.due_at)}</span>`);
+  if (t.blocked) m.push(`<span class="m blk">⛔ ${esc(t.blocked.slice(0,40))}</span>`);
+  if (t.sub.total) m.push(`<span class="m ${t.sub.done===t.sub.total?'ok':''}">🧩 ${t.sub.done}/${t.sub.total}</span>`);
+  if (t.checks.total) m.push(`<span class="m ${t.checks.done===t.checks.total?'ok':''}">☑️ ${t.checks.done}/${t.checks.total}</span>`);
+  if (t.helpers) m.push(`<span class="m">👥 ${t.helpers}</span>`);
+  if (t.notes) m.push(`<span class="m">💬 ${t.notes}</span>`);
+  const labels = t.labels.map(l=>`<span class="m"><span class="lb">#${esc(l)}</span></span>`).join('');
+  return `<div class="card" data-id="${t.id}" style="--pc:${PRIO_COLOR[t.priority]||'transparent'}">
+    <div class="t"><span class="id">#${t.id}</span>${esc(t.title)}</div>
+    ${m.length||t.labels.length ? `<div class="meta">${m.join('')}${labels}</div>` : ''}
+  </div>`;
+}
+
+let DATA = null;
+function renderBoard() {
+  $('crumb').textContent = DATA.board.area || '';
+  $('bname').textContent = DATA.board.name;
+  $('me').textContent = DATA.me;
+  $('lanes').innerHTML = DATA.columns.map(c => {
+    const over = c.wip != null && c.count > c.wip ? ' over' : '';
+    const cards = c.tasks.map(cardHtml).join('') || '<div class="empty">пусто</div>';
+    return `<div class="lane"><div class="lane-h">
+      <span style="color:${KIND_DOT[c.kind]||'var(--muted)'}">●</span>${esc(c.name)}
+      <span class="n${over}">${c.count}${c.wip!=null?' / '+c.wip:''}</span></div>
+      <div class="cards">${cards}</div></div>`;
+  }).join('');
+}
+
+async function loadBoard(boardId) {
+  const p = {}; if (boardId) p.board = boardId;
+  try { DATA = await api('/api/web/data', p); renderBoard(); } catch(e) { if (!e.shown) console.error(e); showError(e); }
+}
+
+/* --- bottom sheet (эталон Linear shots/1627) --- */
+let sheetY = 0, dragging = false;
+function openSheet(html) {
+  $('sheet-body').innerHTML = html;
+  $('sheet').classList.add('on'); $('backdrop').classList.add('on');
+  $('sheet').setAttribute('aria-hidden','false');
+  $('sheet').style.transform = '';
+  haptic('light');
+}
+function closeSheet() {
+  $('sheet').classList.remove('on'); $('backdrop').classList.remove('on');
+  $('sheet').setAttribute('aria-hidden','true');
+  $('sheet').style.transform = '';
+}
+$('backdrop').addEventListener('click', closeSheet);
+const sheetEl = $('sheet');
+sheetEl.addEventListener('pointerdown', e => {
+  if (sheetEl.querySelector('.sheet-body').scrollTop > 0) return;
+  dragging = true; sheetY = e.clientY; sheetEl.style.transition = 'none';
+});
+addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const dy = Math.max(0, e.clientY - sheetY);
+  sheetEl.style.transform = `translateY(${dy}px)`;
+});
+addEventListener('pointerup', e => {
+  if (!dragging) return;
+  dragging = false; sheetEl.style.transition = '';
+  if (e.clientY - sheetY > 70) closeSheet(); else sheetEl.style.transform = '';
+});
+
+async function openTask(id) {
+  openSheet('<div class="skel"></div><div class="skel"></div>');
+  let d; try { d = await api('/api/web/task', {id}); } catch(e) { openSheet(`<h2>#${id}</h2><p class="sub">${esc(e.message)}</p>`); return; }
+  const rows = [];
+  rows.push(['колонка', esc(d.column)]);
+  rows.push(['приоритет', esc(d.prio_label)]);
+  if (d.assignee) rows.push(['исполнитель', esc(d.assignee)]);
+  if (d.due_at) rows.push(['срок', `<span class="v ${d.late?'':''}" style="color:${d.late?'var(--late)':'inherit'}">${new Date(d.due_at*1000).toLocaleString('ru-RU')}</span>`]);
+  if (d.theme) rows.push(['тема', esc(d.theme)]);
+  if (d.type) rows.push(['тип', esc(d.type)]);
+  if (d.helpers.length) rows.push(['помогают', esc(d.helpers.join(', '))]);
+  if (d.labels.length) rows.push(['ярлыки', d.labels.map(l=>`<span style="color:var(--accent)">#${esc(l)}</span>`).join(' ')]);
+  const checks = d.checks.length ? `<h3 class="sec">чек-лист ${d.checks.filter(c=>c.done).length}/${d.checks.length}</h3>` +
+      d.checks.map(c=>`<div class="row"><div class="v">${c.done?'✅':'⬜'} ${esc(c.text)}</div></div>`).join('') : '';
+  const subs = d.subtasks.length ? `<h3 class="sec">подзадачи ${d.subtasks.filter(s=>s.done).length}/${d.subtasks.length}</h3>` +
+      d.subtasks.map(s=>`<div class="row"><div class="v">${s.done?'✅':'⬜'} #${s.id} ${esc(s.title)}</div></div>`).join('') : '';
+  const notes = d.notes.length ? `<h3 class="sec">заметки</h3>` +
+      d.notes.slice().reverse().map(n=>`<div class="note"><b>${esc(n.author)} · ${fmt(n.at)}</b>${esc(n.body)}</div>`).join('') : '';
+  openSheet(`<h2><span style="color:var(--muted);font-weight:400">#${d.id}</span> ${esc(d.title)}</h2>
+    ${d.blocked ? `<div class="sub" style="color:var(--late)">⛔ ${esc(d.blocked)}</div>` : ''}
+    <div>${rows.map(r=>`<div class="row"><div class="k">${r[0]}</div><div class="v">${r[1]}</div></div>`).join('')}</div>
+    ${d.description ? `<div class="desc">${esc(d.description)}</div>` : ''}
+    ${checks}${subs}${notes}`);
+}
+
+function openPicker() {
+  const rows = DATA.boards.map(b => `<div class="pickrow${b.id===DATA.board.id?' cur':''}" data-board="${b.id}">
+    ${b.id===DATA.board.id?'●&nbsp;':''}${esc(b.name)}<span class="area">${esc(b.area)}</span></div>`).join('');
+  openSheet(`<h2>сменить борд</h2><div style="margin-top:8px">${rows}</div>`);
+}
+
+document.addEventListener('click', e => {
+  const card = e.target.closest('.card');
+  if (card) { openTask(card.dataset.id); return; }
+  const pick = e.target.closest('.pickrow');
+  if (pick) { closeSheet(); loadBoard(pick.dataset.board); }
+});
+$('pick').addEventListener('click', openPicker);
+addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+
+$('lanes').innerHTML = '<div class="lane"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>'.repeat(2);
+loadBoard();
+</script>
+</body>
+</html>
