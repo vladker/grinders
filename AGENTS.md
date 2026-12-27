@@ -40,8 +40,11 @@
   По SSH: `ssh vldkr@100.106.109.120`. Команды — в `DEPLOY.md`, раздел
   «Обновление уже развёрнутого ПК (нативный uv)».
 - `deploy.ps1` сам делает `uv sync`, `tgkanban check`, остановку старой цепочки
-  и перезапуск через `data\start-hidden.vbs`; автозапуск — ярлык
-  `Startup\tgkanban.lnk` (нужен запущенный INCY, иначе Telegram недоступен).
+  и перезапуск через `data\start-hidden.vbs`. Автозапуск на MSI — задачи
+  планировщика под SYSTEM: `tgkanban-autostart` (boot + watchdog раз в 5 мин,
+  `data\autostart-guard.ps1`) и `incy-gui` (INCY GUI при загрузке; профиль
+  INCY скопирован в systemprofile — на MSI никто не входит в систему,
+  автологин MS-учётки с PIN не работает).
 
 Ограничения:
 

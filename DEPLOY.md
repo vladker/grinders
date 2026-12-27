@@ -155,8 +155,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1
 ssh vldkr@<tailnet-IP> "cd <путь до grinders>; git pull --ff-only; powershell -NoProfile -ExecutionPolicy Bypass -File deploy.ps1"
 ```
 
-Автозапуск после перезагрузки — ярлык в папке Startup (`tgkanban.lnk`);
-`deploy.ps1` его не трогает, он только перезапускает процесс.
+Автозапуск после перезагрузки — планировщик задач: задача `tgkanban-autostart`
+(SYSTEM, старт при загрузке + watchdog раз в 5 минут, скрипт
+`data\autostart-guard.ps1`) — работает, даже если на ПК никто не входит в
+систему; прежний ярлык `Startup\tgkanban.lnk` удалён. Для INCY на MSI есть
+задача `incy-gui` (SYSTEM): GUI поднимается при загрузке и раз в 5 минут,
+подписка скопирована в профиль SYSTEM
+(`C:\Windows\System32\config\systemprofile\AppData\{Roaming,Local}\incy`).
+`deploy.ps1` эти задачи не трогает, он только перезапускает процесс бота.
 
 ## Заметка для агента (OpenCode)
 
