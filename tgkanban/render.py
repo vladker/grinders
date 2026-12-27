@@ -376,7 +376,8 @@ def load_text(board_name: str, people: list[dict[str, Any]], tz: ZoneInfo, ts: i
         bar = "█" * min(int(person["open"]), 12)
         late = f" · 🔴 {person['late']} просрочено" if person["late"] else ""
         soon = f" · ⏰ {person['due_within_days']} до срока" if person.get("due_within_days") else ""
-        lines.append(f"{esc(person['name'])} — {person['open']} {bar}{late}{soon}")
+        helping = f" · 👥 {person['helping']} помогает" if person.get("helping") else ""
+        lines.append(f"{esc(person['name'])} — {person['open']} {bar}{late}{soon}{helping}")
     lines.append("")
     lines.append(f"<i>срез на {stamp(ts, tz, '%d.%m %H:%M')}</i>")
     return "\n".join(lines)
@@ -490,6 +491,8 @@ def notice_text(kind: str, payload: dict[str, Any]) -> str:
     task = payload.get("task")
     if kind == "assign":
         return f"👤 тебя назначил на #{task} «{title}» {esc(str(payload.get('actor', '')))}"
+    if kind == "helper":
+        return f"👥 тебя добавил соисполнителем в #{task} «{title}» {esc(str(payload.get('actor', '')))}"
     if kind == "mention":
         return f"💬 тебя упомянул в #{task} «{title}» {esc(str(payload.get('actor', '')))}"
     if kind == "back":
@@ -542,7 +545,9 @@ _HELP_BLOCKS: list[tuple[str, str]] = [
             "/check 12 add пункт · /check 12 2 отметить · /check 12 del 2 снять · "
             "/block 12 причина · /back 12 причина — вернуть задачу выдавшему (с заметкой) · "
             "/ask @ivan статус — спросить у человека по всем его задачам · /ask all — по всем "
-            "сразу (кнопка в /menu → люди)",
+            "сразу (кнопка в /menu → люди) · "
+            "/helper 12 @anna — соисполнитель: может править задачу и считается в /load "
+            "как на полноценной; повторное нажатие снимает · кнопка «👥 соисполнители» на карточке",
         ),
         ("сроки", "/due 12 завтра · /prio 12 высокий · /label 12 hotfix"),
         (

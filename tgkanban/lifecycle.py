@@ -539,11 +539,20 @@ def workload(conn: sqlite3.Connection, user_id: int, days: int = 5, ts: int | No
         "WHERE t.assignee_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL",
         (user_id,),
     ).fetchall()
-    late = [r for r in open_tasks if is_late(dict(r), ts)]
-    soon = [r for r in open_tasks if r["due_at"] and int(r["due_at"]) <= ts + int(days) * 86400]
+    # соисполнительство: помогать — такая же загрузка, как вести задачу самому
+    helping = conn.execute(
+        "SELECT t.*, c.name AS column_name FROM tasks t JOIN columns c ON c.id = t.column_id "
+        "JOIN task_helpers h ON h.task_id = t.id AND h.user_id = ? "
+        "WHERE t.closed_at IS NULL AND t.archived_at IS NULL",
+        (user_id,),
+    ).fetchall()
+    all_tasks = list(open_tasks) + list(helping)
+    late = [r for r in all_tasks if is_late(dict(r), ts)]
+    soon = [r for r in all_tasks if r["due_at"] and int(r["due_at"]) <= ts + int(days) * 86400]
     return {
         "user_id": user_id,
-        "open": len(open_tasks),
+        "open": len(all_tasks),
+        "helping": len(helping),
         "late": len(late),
         "due_within_days": len(soon),
     }

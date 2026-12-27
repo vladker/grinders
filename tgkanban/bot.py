@@ -67,6 +67,7 @@ MY_COMMANDS = [
     BotCommand(command="note", description="комментарий к задаче"),
     BotCommand(command="edit", description="переименовать задачу: /edit 12 новое имя"),
     BotCommand(command="watch", description="следить за задачей: /watch 12"),
+    BotCommand(command="helper", description="соисполнитель задачи: /helper 12 @anna"),
     BotCommand(command="back", description="вернуть задачу выдавшему: /back 12 причина"),
     BotCommand(command="theme", description="тема задачи: /theme 12 Название"),
     BotCommand(command="themes", description="темы области: список с прогрессом"),
@@ -230,6 +231,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="✏️ название", callback_data=f"ed:{t['id']}"),
             InlineKeyboardButton(text="📄 описание", callback_data=f"de:{t['id']}"),
             InlineKeyboardButton(text="📋 дублировать", callback_data=f"dpl:{t['id']}"),
+            InlineKeyboardButton(text="👥 соисполнители", callback_data=f"hm:{t['id']}"),
             InlineKeyboardButton(text="🔔 следить", callback_data=f"wt:{t['id']}"),
         ]
     )
@@ -942,6 +944,68 @@ async def cmd_assign(message: Message, bot: Bot, command: CommandObject) -> None
             )
 
     await mutate(message, bot, _assign_and_notice, task_id)
+
+
+def _helper_keyboard(ctx: Ctx, task_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Кнопки соисполнителей: ✅ — уже помогает, жми снова, чтобы снять."""
+    helpers = {int(h["tg_user_id"]) for h in board.helpers_of(st().conn, task_id)}
+    assignee = int(board.get_task(st().conn, task_id)["assignee_id"] or 0)
+    rows = []
+    for person in board.members(st().conn, ctx.area_id)[:16]:
+        uid = int(person["user_id"])
+        if uid == assignee:
+            continue
+        mark = "✅ " if uid in helpers else ""
+        name = render.plain(board.display_name(st().conn, uid))
+        rows.append([_btn(f"{mark}{name}", f"hmt:{task_id}:{uid}")])
+    rows.append([_btn("✖ готово", "hmd:done")])
+    who = ", ".join(
+        render.esc(n) for n in sorted(board.display_name(st().conn, uid) for uid in helpers)
+    ) or "<i>пока никто</i>"
+    text = (
+        f"<b>👥 соисполнители #{task_id}</b>\nсейчас помогают: {who}\n"
+        "жми человека — добавится, жми снова — снимется"
+    )
+    return text, _kb(rows)
+
+
+@router.message(Command("helper"))
+async def cmd_helper(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Соисполнитель: /helper 12 @anna — добавить (или снять, если уже); /helper 12 — кнопки."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    args = (command.args or "").split(None, 1)
+    if not args or not args[0].isdigit():
+        await message.answer("/helper 12 @anna — добавить или снять · /helper 12 — выбрать кнопками")
+        return
+    task_id, who = _id_of(args[0]), int(ctx.who.id)
+    target = (args[1] if len(args) > 1 else "").strip()
+    if not target:
+        text, keys = _helper_keyboard(ctx, task_id)
+        await message.answer(text, reply_markup=keys)
+        return
+    person = board.user_by_username(st().conn, target)
+    if person is None:
+        await message.answer(f"не знаю {target}: сначала /invite {target}")
+        return
+    uid = int(person["tg_user_id"])
+    already = uid in {int(h["tg_user_id"]) for h in board.helpers_of(st().conn, task_id)}
+
+    def _helper_toggle() -> None:
+        if already:
+            board.remove_helper(st().conn, task_id, who, uid)
+            return
+        board.add_helper(st().conn, task_id, who, uid)
+        if uid != who:
+            task = board.get_task(st().conn, task_id)
+            lifecycle.enqueue(
+                st().conn, uid, "helper",
+                {"task": task_id, "title": task["title"], "actor": board.display_name(st().conn, who)},
+                task_id,
+            )
+
+    await mutate(message, bot, _helper_toggle, task_id)
 
 
 @router.message(Command("back"))
@@ -2367,14 +2431,16 @@ async def cmd_load(message: Message) -> None:
         return
     ts = now()
     holders = st().conn.execute(
-        "SELECT DISTINCT assignee_id FROM tasks "
-        "WHERE board_id = ? AND closed_at IS NULL AND archived_at IS NULL AND assignee_id IS NOT NULL",
-        (ctx.board_id,),
+        "SELECT DISTINCT assignee_id AS uid FROM tasks "
+        "WHERE board_id = ? AND closed_at IS NULL AND archived_at IS NULL AND assignee_id IS NOT NULL "
+        "UNION SELECT h.user_id FROM task_helpers h JOIN tasks t ON t.id = h.task_id "
+        "WHERE t.board_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL",
+        (ctx.board_id, ctx.board_id),
     ).fetchall()
     people = []
     for row in holders:
-        person = lifecycle.workload(st().conn, int(row["assignee_id"]), 5, ts)
-        person["name"] = board.display_name(st().conn, int(row["assignee_id"]))
+        person = lifecycle.workload(st().conn, int(row["uid"]), 5, ts)
+        person["name"] = board.display_name(st().conn, int(row["uid"]))
         people.append(person)
     people.sort(key=lambda p: (-int(p["open"]), -int(p["late"])))
     current = board.board_for_chat(st().conn, int(message.chat.id)) or {}
@@ -3188,6 +3254,50 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             return
         if head == "bqa":
             await _blocked_question(cb, bot, chat_id, rest)
+            return
+        if head == "hm":
+            text, keys = _helper_keyboard(ctx, task_id)
+            await bot.send_message(chat_id, text, reply_markup=keys)
+            await cb.answer()
+            return
+        if head in ("hmt", "hmd"):
+            if head == "hmd":
+                if cb.message is not None:
+                    with suppress(Exception):
+                        await cb.message.edit_text("соисполнители обновлены", reply_markup=None)
+                await cb.answer()
+                return
+            tid, _, uid = rest.partition(":")
+            if not (tid.isdigit() and uid.isdigit()):
+                await cb.answer("не понял нажатие")
+                return
+            target_uid, actor = int(uid), int(cb.from_user.id)
+            already = target_uid in {
+                int(h["tg_user_id"]) for h in board.helpers_of(st().conn, int(tid))
+            }
+            try:
+                with tx(st().conn):
+                    if already:
+                        board.remove_helper(st().conn, int(tid), actor, target_uid)
+                    else:
+                        board.add_helper(st().conn, int(tid), actor, target_uid)
+                        if target_uid != actor:
+                            task = board.get_task(st().conn, int(tid))
+                            lifecycle.enqueue(
+                                st().conn, target_uid, "helper",
+                                {"task": int(tid), "title": task["title"],
+                                 "actor": board.display_name(st().conn, actor)},
+                                int(tid),
+                            )
+            except board.BoardError as exc:
+                await cb.answer(str(exc), show_alert=True)
+                return
+            await after_change(bot, int(tid), [])
+            text, keys = _helper_keyboard(ctx, int(tid))
+            if cb.message is not None:
+                with suppress(Exception):
+                    await cb.message.edit_text(text, reply_markup=keys)
+            await cb.answer("снял" if already else "добавил")
             return
         if head == "pn":
             await _person_card(cb, bot, chat_id, ctx.area_id, int(rest))
@@ -5006,6 +5116,7 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "prio": cmd_prio,
     "due": cmd_due,
     "assign": cmd_assign,
+    "helper": cmd_helper,
     "back": cmd_back,
     "ask": cmd_ask,
     "block": cmd_block,

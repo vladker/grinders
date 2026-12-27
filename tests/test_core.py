@@ -21,6 +21,7 @@ from tgkanban.board import (
     add_area_member,
     add_check,
     add_default_columns,
+    add_helper,
     add_label,
     add_note,
     add_participant,
@@ -106,6 +107,7 @@ from tgkanban.board import (
     participants_of,
     rebind_chat,
     recurrence_catchup,
+    remove_helper,
     remove_label,
     remove_participant,
     rename_area,
@@ -1483,3 +1485,33 @@ def test_long_blocked_question_once(conn):
         move_task(conn, int(t["id"]), ROOT, to="blocked")
     conn.execute("UPDATE tasks SET updated_at = ?", (NOW - 6 * 86400,))
     assert [int(r["id"]) for r in long_blocked(conn, 5.0, NOW)] == [int(t["id"])]
+
+
+def test_helper_can_edit_and_counts_in_workload(conn):
+    with tx(conn):
+        add_area_member(conn, 1, BOB, "member", ROOT)
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="пилим вместе", assignee_id=ANNA)
+        add_helper(conn, int(t["id"]), ROOT, BOB)
+    assert [int(h["tg_user_id"]) for h in helpers_of(conn, int(t["id"]))] == [BOB]
+    with tx(conn):  # помощник правит задачу наравне с исполнителем
+        set_due(conn, int(t["id"]), BOB, NOW + 3600)
+    assert get_task(conn, int(t["id"]))["due_at"] == NOW + 3600
+    load = lifecycle.workload(conn, BOB, 5, NOW)
+    assert load["open"] == 1
+    assert load["helping"] == 1
+    with tx(conn):
+        remove_helper(conn, int(t["id"]), ROOT, BOB)
+    assert helpers_of(conn, int(t["id"])) == []
+    assert lifecycle.workload(conn, BOB, 5, NOW)["open"] == 0
+    with tx(conn), pytest.raises(Forbidden):  # после снятия помощник задачу не тронет
+        set_due(conn, int(t["id"]), BOB, NOW + 7200)
+
+
+def test_helper_not_assignee_and_area_member(conn):
+    with tx(conn):
+        add_area_member(conn, 1, ANNA, "member", ROOT)
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="роль", assignee_id=ANNA)
+        with pytest.raises(BadInput):
+            add_helper(conn, int(t["id"]), ROOT, ANNA)  # это и так ответственный
+        with pytest.raises(BadInput):
+            add_helper(conn, int(t["id"]), ROOT, 999)  # нет такого в области
