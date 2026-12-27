@@ -142,6 +142,14 @@ async def test_api_host_defaults_to_localhost(monkeypatch):
     assert api.host_from_env() == ANY_HOST
 
 
+async def test_tunnel_host_env_override(monkeypatch):
+    """metrics cloudflared можно искать на другой машине."""
+    monkeypatch.delenv("TGKANBAN_TUNNEL_HOST", raising=False)
+    assert api.tunnel_host_from_env() == "127.0.0.1"
+    monkeypatch.setenv("TGKANBAN_TUNNEL_HOST", "100.76.145.114")
+    assert api.tunnel_host_from_env() == "100.76.145.114"
+
+
 def conn_of(client) -> object:
     return client.app["state"].conn
 

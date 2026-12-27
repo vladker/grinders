@@ -38,6 +38,13 @@ def web_url_from_env() -> str:
 TUNNEL_METRICS_PORTS = tuple(range(20241, 20246))
 
 
+def tunnel_host_from_env() -> str:
+    """Где искать metrics cloudflared: по умолчанию localhost, а если быстрый
+    туннель крутится на другой машине — её адрес (например, tailnet-IP).
+    """
+    return os.environ.get("TGKANBAN_TUNNEL_HOST", "").strip() or "127.0.0.1"
+
+
 async def tunnel_url() -> str:
     """Адрес быстрого туннеля cloudflared («», если туннеля нет).
 
@@ -46,11 +53,12 @@ async def tunnel_url() -> str:
     адрес читаем у самого cloudflared, а не храним в конфиге.
     """
     timeout = aiohttp.ClientTimeout(total=1)
+    host = tunnel_host_from_env()
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for port in TUNNEL_METRICS_PORTS:
                 try:
-                    async with session.get(f"http://127.0.0.1:{port}/quick-tunnel") as resp:
+                    async with session.get(f"http://{host}:{port}/quick-tunnel") as resp:
                         if resp.status != 200:
                             continue
                         text = (await resp.text()).strip().rstrip("/")
