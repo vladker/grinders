@@ -1018,6 +1018,56 @@ async def _ask_person(bot: Bot, target: int, asker: int, tasks: list[dict[str, A
     return True
 
 
+async def _person_card(cb: CallbackQuery, bot: Bot, chat_id: int, area_id: int, target: int) -> None:
+    """Карточка человека: роль, отпуск, его открытые задачи и типовые действия."""
+    conn = st().conn
+    name = board.display_name(conn, target)
+    role = board.role_of(conn, target, area_id)
+    role_label = board.ROLE_LABEL.get(str(role), "гость")
+    lines = [f"👤 {render.esc(name)} — {role_label}"]
+    if board.on_vacation(conn, target, now()):
+        lines.append("🏖 в отпуске — назначения и напоминания ждут")
+    tasks = board.open_tasks_by(conn, area_id, target)
+    if not tasks:
+        lines.append("открытых задач нет")
+    for t in tasks[:10]:
+        line = f"#{t['id']} {render.esc(str(t['title']))} · {render.esc(str(t['column_name']))}"
+        if t["due_at"] is not None:
+            line += f" · срок {render.stamp(int(t['due_at']), st().tz, '%d.%m')}"
+        lines.append(line)
+    if len(tasks) > 10:
+        lines.append(f"…и ещё {len(tasks) - 10}")
+    row: list[InlineKeyboardButton] = []
+    handle = conn.execute(
+        "SELECT username FROM users WHERE tg_user_id = ?", (target,)
+    ).fetchone()
+    if handle is not None and handle["username"]:
+        row = [
+            _btn("❓ спросить", f"do:ask:@{handle['username']}"),
+            _btn("🤝 передать дела", f"gvn:{target}"),
+            _btn("🏖 в отпуск", f"avn:{target}"),
+        ]
+    await bot.send_message(chat_id, "\n".join(lines), reply_markup=_kb([row] if row else []))
+    await cb.answer()
+
+
+async def _person_flow(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
+    """Однострочник после кнопки карточки человека: «@nick <дело>» в команду."""
+    name_cmd = "give" if action.startswith("gvn:") else "away"
+    target = int(action.split(":", 1)[1])
+    flow_clear(chat_id)
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        await message.answer("отменил", reply_markup=menu_main())
+        return
+    handle = st().conn.execute(
+        "SELECT username FROM users WHERE tg_user_id = ?", (target,)
+    ).fetchone()
+    if handle is None or not handle["username"]:
+        await message.answer("у человека нет @username — команда не выйдет")
+        return
+    await run_command(message, bot, name_cmd, f"@{handle['username']} {text}".strip())
+
+
 async def _status_answer(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
     """Ответ исполнителя на запрос статуса: комментарий → задача + заказчику."""
     _, asker, task_id = action.split(":")
@@ -2087,7 +2137,19 @@ async def cmd_load(message: Message) -> None:
         people.append(person)
     people.sort(key=lambda p: (-int(p["open"]), -int(p["late"])))
     current = board.board_for_chat(st().conn, int(message.chat.id)) or {}
-    await message.answer(render.load_text(str(current.get("name", "")), people, st().tz, ts))
+    keys: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for person in people[:20]:
+        row.append(_btn(str(person["name"]), f"pn:{int(person['user_id'])}"))
+        if len(row) == 2:
+            keys.append(row)
+            row = []
+    if row:
+        keys.append(row)
+    await message.answer(
+        render.load_text(str(current.get("name", "")), people, st().tz, ts),
+        reply_markup=_kb(keys),
+    )
 
 
 @router.message(Command("calendar"))
@@ -2375,14 +2437,25 @@ async def cmd_people(message: Message, command: CommandObject) -> None:
         await message.answer("в области никого")
         return
     lines = []
+    keys: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
     for person in rows:
         role = board.ROLE_LABEL.get(str(person["role"]), "гость")
-        name = board.display_name(st().conn, int(person["user_id"]))
+        user_id = int(person["user_id"])
+        name = board.display_name(st().conn, user_id)
         teams = ", ".join(person["teams"]) if person["teams"] else ""
         lines.append(f"{render.esc(name)} — {role}" + (f" · {render.esc(teams)}" if teams else ""))
+        row.append(_btn(name, f"pn:{user_id}"))
+        if len(row) == 2:
+            keys.append(row)
+            row = []
+    if row:
+        keys.append(row)
     hint = "/people leave — выйти · /people remove @bob — выселить"
     await message.answer(
-        "<b>состав области</b>\n" + "\n".join(lines) + f"\n\n<code>{render.esc(hint)}</code>"
+        "<b>состав области</b>\n" + "\n".join(lines) + f"\n\n<code>{render.esc(hint)}</code>\n"
+        "имя — кнопка: покажет человека и его задачи",
+        reply_markup=_kb(keys[:10]),
     )
 
 
@@ -2794,6 +2867,19 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             return
         if head == "ub":
             await _cb_action(cb, bot, lambda: board.unblock_task(st().conn, int(rest), who))
+            return
+        if head == "pn":
+            await _person_card(cb, bot, chat_id, ctx.area_id, int(rest))
+            return
+        if head in ("gvn", "avn"):
+            flow_set(chat_id, f"{head}:{int(rest)}")
+            tip = (
+                f"дела {board.display_name(st().conn, int(rest))}: кому передать? напиши @username"
+                if head == "gvn"
+                else "отпуск до когда? например «09.02» · «нет» — снять"
+            )
+            await bot.send_message(chat_id, tip)
+            await cb.answer("ждём ответ")
             return
         task_id, tail = _split_tail(rest)
         if head == "mv":
@@ -3360,6 +3446,9 @@ async def on_text(message: Message, bot: Bot) -> None:
     if str(row["action"]).startswith("aqa:"):
         await _status_answer(message, bot, chat_id, str(row["action"]), text)
         return
+    if str(row["action"]).startswith(("gvn:", "avn:")):
+        await _person_flow(message, bot, chat_id, str(row["action"]), text)
+        return
     for mark, name in (
         ("esn:", "est"),
         ("spn:", "spent"),
@@ -3819,7 +3908,7 @@ async def tpl_ask(message: Message, ctx: Ctx, step: str, draft: dict[str, Any]) 
         rows = []
         for person in people[:16]:
             user_id = int(person["user_id"])
-            name = render.plain(str(person.get("full_name") or person.get("username") or user_id))
+            name = render.plain(board.display_name(st().conn, user_id))
             mark = "✅ " if user_id in chosen else ""
             rows.append([_btn(f"{mark}{name}", f"tpl:{step}:{user_id}")])
         tail = [_btn("не назначать", "tpl:as:0")] if step == "as" else [_btn("✅ готово", "tpl:hp:done")]

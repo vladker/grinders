@@ -827,6 +827,30 @@ async def test_tools_submenu_and_bulk_button():
     assert board.get_task(conn, 1)["archived_at"] is not None
 
 
+async def test_person_card_from_name_button():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    await layer.cmd_invite(msg(bot, "/invite"), bot, args("@ivan"))
+    with tx(conn):
+        inv = conn.execute("SELECT id FROM invites ORDER BY id DESC LIMIT 1").fetchone()
+        board.accept_invite(conn, int(inv["id"]), 2)
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("1 @ivan"))
+    await layer.cmd_people(msg(bot, "/people"), args(""))
+    datas = [
+        str(b.callback_data)
+        for m in session.calls
+        if isinstance(m, SendMessage) and m.reply_markup is not None
+        for r in m.reply_markup.inline_keyboard
+        for b in r
+    ]
+    assert "pn:2" in datas
+    await layer.on_callback(callback(bot, "pn:2"), bot)
+    assert any("@ivan" in t and "#1 дело" in t for t in sent_texts(session))
+    await layer.on_callback(callback(bot, "gvn:2"), bot)
+    await layer.on_text(msg(bot, "@ann"), bot)
+    assert int(board.get_task(conn, 1)["assignee_id"]) == 1
+
+
 def utc_ts(day: int, hour: int) -> int:
     return int(datetime(2026, 12, day, hour, 0, tzinfo=UTC).timestamp())
 
