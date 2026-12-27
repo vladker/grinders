@@ -16,6 +16,7 @@ import re
 import secrets
 import sqlite3
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -81,6 +82,7 @@ MY_COMMANDS = [
     BotCommand(command="type", description="типы задач: /type 12 bug"),
     BotCommand(command="tpl", description="шаблоны задач: /tpl Название"),
     BotCommand(command="archive", description="архив задач: /archive, /archive 12"),
+    BotCommand(command="del", description="удалить задачу: /del 12 (спросит)"),
     BotCommand(command="views", description="сохранённые фильтры: список"),
     BotCommand(command="view", description="фильтр: создать, запустить, share"),
     BotCommand(command="people", description="кто в области и с какой ролью"),
@@ -101,6 +103,8 @@ BOSS_TIMES = (("morning", "10:00"), ("evening", "18:00"))
 WEEKLY_REPORT = "weekly_report"
 WEEKLY_LAST = "weekly_last"
 WEEKLY_AT = "10:00"
+STALE_ALERTS = "stale_alerts"
+STALE_DAYS = float(os.environ.get("TGKANBAN_STALE_DAYS", "5"))
 
 
 class State:
@@ -225,6 +229,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="✏️ название", callback_data=f"ed:{t['id']}"),
             InlineKeyboardButton(text="📄 описание", callback_data=f"de:{t['id']}"),
+            InlineKeyboardButton(text="📋 дублировать", callback_data=f"dpl:{t['id']}"),
             InlineKeyboardButton(text="🔔 следить", callback_data=f"wt:{t['id']}"),
         ]
     )
@@ -234,7 +239,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="⬇", callback_data=f"ro:{t['id']}:1"),
             InlineKeyboardButton(text="🏷 ярлык", callback_data=f"lb:{t['id']}"),
             InlineKeyboardButton(text="🗄 архив", callback_data=f"ar:{t['id']}"),
-            InlineKeyboardButton(text="🗑", callback_data=f"rm:{t['id']}"),
+            InlineKeyboardButton(text="🗑 удалить", callback_data=f"rd:{t['id']}"),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1734,6 +1739,22 @@ async def _back_text(message: Message, bot: Bot, chat_id: int, action: str, text
     await run_command(message, bot, "back", f"{task_id} {reason}".strip())
 
 
+async def _block_note_text(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
+    """Ответ на вопрос «новая причина блока?» с кнопки ✏️."""
+    task_id = int(action.split(":", 1)[1])
+    flow_clear(chat_id)
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        await message.answer("отменил", reply_markup=menu_main())
+        return
+    who = int(message.from_user.id) if message.from_user else 0
+    with tx(st().conn):
+        board.add_note(st().conn, task_id, who, f"блок обновлён: {text}")
+        st().conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (now(), task_id))
+        st().conn.execute("DELETE FROM reminders WHERE task_id = ? AND kind = 'blockedask'", (task_id,))
+    await after_change(bot, task_id, [])
+    await message.answer(f"причина #{task_id} обновлена", reply_markup=menu_main())
+
+
 @router.message(Command("est"))
 async def cmd_est(message: Message, bot: Bot, command: CommandObject) -> None:
     """Оценка: /est 12 2ч · /est 12 нет."""
@@ -2163,9 +2184,12 @@ async def cmd_export(message: Message, command: CommandObject) -> None:
         return
     rows = board.export_rows(st().conn, ctx.board_id)
     fields = ("id", "title", "column", "priority", "assignee", "labels", "due_at", "created_at", "closed_at")
-    if (command.args or "").strip().lower() == "json":
+    fmt = (command.args or "").strip().lower()
+    if fmt == "json":
         data = json.dumps(rows, ensure_ascii=False, indent=1, default=str).encode("utf-8")
         name = "tasks.json"
+    elif fmt in ("xlsx", "excel"):
+        data, name = board.export_xlsx(st().conn, ctx.board_id, st().tz), "board.xlsx"
     else:
         buf = io.StringIO()
         writer = csv.DictWriter(buf, fieldnames=list(fields), delimiter=";", lineterminator="\r\n")
@@ -2174,6 +2198,29 @@ async def cmd_export(message: Message, command: CommandObject) -> None:
             writer.writerow({key: row.get(key) for key in fields})
         data, name = buf.getvalue().encode("utf-8-sig"), "tasks.csv"
     await message.answer_document(BufferedInputFile(data, filename=name), caption=f"задач: {len(rows)}")
+
+
+@router.message(Command("del"))
+async def cmd_del(message: Message, bot: Bot, command: CommandObject) -> None:
+    if await scope(message) is None:
+        return
+    ref = (command.args or "").strip()
+    if not ref.isdigit():
+        await message.answer("номер задачи: /del 12 · или кнопка «🗑 удалить» на карточке")
+        return
+    task_id = int(ref)
+    try:
+        task = board.get_task(st().conn, task_id)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(
+        f"удалить #{task_id} «{render.esc(str(task['title']))}»?\nполный снимок останется в /undo",
+        reply_markup=_kb([[
+            _btn("✅ удалить", f"del:yes:{task_id}"),
+            _btn("✖ отмена", "del:no"),
+        ]]),
+    )
 
 
 @router.message(Command("import"))
@@ -2354,6 +2401,11 @@ async def cmd_calendar(message: Message, command: CommandObject) -> None:
     ts = now()
     horizon = 14
     ref = (command.args or "").strip()
+    if ref.lower() in ("ics", "календарь", "file"):
+        data = board.ics_export(st().conn, ctx.board_id, st().tz)
+        await message.answer_document(BufferedInputFile(data, filename="board.ics"),
+                                      caption="сроки открытых задач и вехи тем — откроется в календаре")
+        return
     if ref.isdigit():
         horizon = max(int(ref), 1)
     cal = lifecycle.calendar_of(st().conn, ctx.board_id, ts)
@@ -3109,6 +3161,34 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
                 )
             await cb.answer("добавил" if rest == "yes" else "как скажешь")
             return
+        if head == "del":
+            verdict, _, tid = rest.partition(":")
+            if verdict == "yes" and tid.isdigit():
+                doomed = board.get_task(st().conn, int(tid))
+                card_rows = card_rows_of(int(tid))
+                with tx(st().conn):
+                    title = board.delete_task(st().conn, int(tid), who)
+                await retire_cards(bot, card_rows)
+                await push_feeds(bot, int(doomed["board_id"]))
+                if cb.message is not None:
+                    with suppress(Exception):  # сообщение мог съесть retire — не роняем приём
+                        await cb.message.edit_reply_markup(reply_markup=None)
+                await cb.answer(f"удалил #{tid}: {title[:40]}")
+            else:
+                await cb.answer("отменил")
+            return
+        if head == "sqa":
+            cur = str(board.settings_for(st().conn, STALE_ALERTS, board_id=ctx.board_id).get("on", "on"))
+            with tx(st().conn):
+                board.set_setting(
+                    st().conn, STALE_ALERTS, {"on": "off" if cur != "off" else "on"},
+                    scope="board", scope_id=ctx.board_id,
+                )
+            await cb.answer("застой-алерты выключены" if cur != "off" else "застой-алерты включены")
+            return
+        if head == "bqa":
+            await _blocked_question(cb, bot, chat_id, rest)
+            return
         if head == "pn":
             await _person_card(cb, bot, chat_id, ctx.area_id, int(rest))
             return
@@ -3145,6 +3225,23 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             await retire_cards(bot, card_rows)
             await push_feeds(bot, ctx.board_id)
             await cb.answer(f"удалено: {title[:40]}")
+        elif head == "rd":
+            t = board.get_task(st().conn, task_id)
+            await bot.send_message(
+                chat_id,
+                f"удалить #{task_id} «{render.esc(str(t['title']))}»?\n"
+                "полный снимок останется в /undo",
+                reply_markup=_kb([[
+                    _btn("✅ удалить", f"del:yes:{task_id}"),
+                    _btn("✖ отмена", "del:no"),
+                ]]),
+            )
+            await cb.answer("подтверди удаление")
+        elif head == "dpl":
+            with tx(st().conn):
+                copy = board.duplicate_task(st().conn, task_id, who)
+            await push_feeds(bot, ctx.board_id)
+            await cb.answer(f"копия #{int(copy['id'])} уже в очереди")
         else:
             await cb.answer("не понимаю эту кнопку")
     except board.BoardError as exc:
@@ -3157,6 +3254,36 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
 def _split_tail(rest: str) -> tuple[int, str]:
     parts = rest.split(":", 1)
     return int(parts[0]), (parts[1] if len(parts) > 1 else "")
+
+
+async def _blocked_question(cb: CallbackQuery, bot: Bot, chat_id: int, rest: str) -> None:
+    """Ответ на вопрос «причина блока ещё актуальна?» — кнопками."""
+    verdict, _, tid = rest.partition(":")
+    if not tid.isdigit():
+        await cb.answer("не понял нажатие")
+        return
+    task_id = int(tid)
+    if verdict == "wait":
+        with tx(st().conn):
+            st().conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (now(), task_id))
+            st().conn.execute("DELETE FROM reminders WHERE task_id = ? AND kind = 'blockedask'", (task_id,))
+        await cb.answer("приняли, ждём дальше")
+    elif verdict == "un":
+        try:
+            with tx(st().conn):
+                board.unblock_task(st().conn, task_id, int(cb.from_user.id))
+        except board.BoardError as exc:
+            await cb.answer(str(exc), show_alert=True)
+            return
+        await after_change(bot, task_id, [])
+        await cb.answer("разблокировал")
+    else:
+        flow_set(chat_id, f"bqn:{task_id}")
+        await bot.send_message(
+            chat_id,
+            f"почему #{task_id} на блоке сейчас? напиши причину — станет заметкой (или «отмена»)",
+        )
+        await cb.answer("ждём причину")
 
 
 async def _resolve_invite(cb: CallbackQuery, bot: Bot, invite_id: int, accept: bool) -> None:
@@ -3243,6 +3370,8 @@ async def tick(bot: Bot, state: State) -> None:
             except (TelegramForbiddenError, TelegramBadRequest) as exc:
                 log.info("напоминание %s не дошло: %s", task["id"], exc)
             board.mark_reminder(state.conn, int(task["id"]), kind, ts)
+        await send_stale_alerts(bot, state, ts)
+        await ask_long_blocked(bot, state, ts)
     await flush_notifications(bot, state, ts)
     await flush_webhooks(state)
     await send_standups(bot, state, ts)
@@ -3266,6 +3395,51 @@ def keep_house(state: State, ts: int) -> None:
     backup.set_setting(state.conn, RETENTION_LAST, today)
     lifecycle.run_retention(state.conn, ts)
     state.conn.execute("DELETE FROM flows WHERE updated_at < ?", (ts - FLOW_TTL,))
+
+
+async def send_stale_alerts(bot: Bot, state: State, ts: int) -> None:
+    """🚨 Застой: задача без движения несколько дней в «В работе»/«Ревью» — записка руководителям."""
+    for t in board.stale_alerts(state.conn, STALE_DAYS, ts):
+        prefs = board.settings_for(state.conn, STALE_ALERTS, board_id=int(t["board_id"]))
+        if str(prefs.get("on", "on")) != "off":
+            age = int(t["age_days"])
+            holder = int(t["assignee_id"] or 0)
+            text = (
+                f"🚨 #{int(t['id'])} {render.esc(str(t['title']))}: {age} "
+                f"дн{'ей' if age != 1 else 'ень'} без движения в «{t['column_name']}»"
+                + (f", на ней {board.display_name(state.conn, holder)}" if holder else ", исполнителя нет")
+                + f"\nдоска «{t['board_name']}» · /stale — все застои, /focus — борд целиком"
+            )
+            for boss in board.bosses_of(state.conn, int(t["area_id"])):
+                try:
+                    await bot.send_message(boss, text)
+                except (TelegramForbiddenError, TelegramBadRequest) as exc:
+                    log.info("застой-алерт %s до %s не дошёл: %s", t["id"], boss, exc)
+        board.mark_reminder(state.conn, int(t["id"]), "stale", ts)
+
+
+async def ask_long_blocked(bot: Bot, state: State, ts: int) -> None:
+    """⛔ Длинный блок: спрашиваем «причина ещё актуальна?» кнопками, без текста."""
+    for t in board.long_blocked(state.conn, STALE_DAYS, ts):
+        prefs = board.settings_for(state.conn, STALE_ALERTS, board_id=int(t["board_id"]))
+        if str(prefs.get("on", "on")) != "off":
+            reason = render.esc(str(t["blocked_reason"] or "причина не записана"))
+            text = (
+                f"⛔ #{int(t['id'])} {render.esc(str(t['title']))} на блоке {int(t['age_days'])} дн, "
+                f"причина «{reason}».\nВсё ещё ждём или ситуация изменилась?"
+            )
+            keys = _kb([[
+                _btn("🕓 всё ещё ждём", f"bqa:wait:{int(t['id'])}"),
+                _btn("✏️ новая причина", f"bqa:new:{int(t['id'])}"),
+                _btn("✅ разблокирована", f"bqa:un:{int(t['id'])}"),
+            ]])
+            target = int(t["assignee_id"] or 0) or chat_of_board(state.conn, int(t["board_id"]))
+            try:
+                if target:
+                    await bot.send_message(target, text, reply_markup=keys)
+            except (TelegramForbiddenError, TelegramBadRequest) as exc:
+                log.info("вопрос о блоке %s не дошёл: %s", t["id"], exc)
+        board.mark_reminder(state.conn, int(t["id"]), "blockedask", ts)
 
 
 async def send_digests(bot: Bot, state: State, ts: int) -> None:
@@ -3646,7 +3820,8 @@ def menu_main() -> InlineKeyboardMarkup:
             [_btn("📅 сроки и вехи", "do:calendar"), _btn("🌡 heatmap", "do:pic:heat")],
             [_btn("👥 люди и роли", "mn:people"), _btn("🗂 доски и области", "mn:boards")],
             [_btn("🧰 профи: связь, масса, вебхуки", "mn:tools")],
-            [_btn("📊 сводка", "do:digest"), _btn("📤 выгрузить", "do:export:csv")],
+            [_btn("📊 сводка", "do:digest"), _btn("📤 csv", "do:export:csv"),
+             _btn("📊 xlsx", "do:export:xlsx")],
             [_btn("🖼 борд картинкой", "do:pic:"), _btn("💾 копия в файлы", "do:backup:")],
             [_btn("↩️ отменить шаг", "do:undo"), _btn("🗂 история отмен", "do:undo:list")],
             [_btn("❓ справка", "mn:help")],
@@ -3687,7 +3862,8 @@ def menu_tools() -> InlineKeyboardMarkup:
             ],
             [_btn("📣 отчёт руководителю 10:00/18:00", "brt:toggle")],
             [_btn("🤫 тихие часы", "ask:quiethours")],
-            [_btn("📥 импорт CSV", "ask:import")],
+            [_btn("📥 импорт CSV", "ask:import"), _btn("📆 сроки в .ics", "do:calendar:ics")],
+            [_btn("🚨 застой-алерты и вопросы о блоках", "sqa:toggle")],
             [_btn("⬅ назад", "mn:root")],
         ]
     )
@@ -3812,6 +3988,9 @@ async def on_text(message: Message, bot: Bot) -> None:
         return
     if str(row["action"]).startswith("bkn:"):
         await _back_text(message, bot, chat_id, str(row["action"]), text)
+        return
+    if str(row["action"]).startswith("bqn:"):
+        await _block_note_text(message, bot, chat_id, str(row["action"]), text)
         return
     if str(row["action"]).startswith("aqa:"):
         await _status_answer(message, bot, chat_id, str(row["action"]), text)
@@ -4857,6 +5036,7 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "view": cmd_view,
     "views": cmd_views,
     "export": cmd_export,
+    "del": cmd_del,
     "import": cmd_import,
     "digest": cmd_digest,
     "quiet": cmd_quiet,

@@ -1521,6 +1521,8 @@ def move_task(
         ),
     )
     _event(conn, task_id, actor_id, "move", f"{current['name']} -> {target['name']}")
+    # задача сдвинулась — алерты о застои и вопросы о блоке назревают заново
+    conn.execute("DELETE FROM reminders WHERE task_id = ? AND kind IN ('stale','blockedask')", (task_id,))
     freed: list[dict[str, Any]] = []
     if target["is_done"]:
         freed = _release_dependents(conn, task_id, actor_id)
@@ -2438,6 +2440,36 @@ def unarchive_task(conn: sqlite3.Connection, task_id: int, actor_id: int) -> dic
     return get_task(conn, task_id)
 
 
+def duplicate_task(conn: sqlite3.Connection, task_id: int, actor_id: int) -> dict[str, Any]:
+    """Копия задачи в очереди: текст, описание, ярлыки, чек-лист, тип, тема, приоритет.
+
+    Исполнитель, срок и связи не копируются — копия начинает жизнь сама.
+    """
+    src = get_task(conn, task_id)
+    copy = create_task(
+        conn,
+        board_id=int(src["board_id"]),
+        actor_id=actor_id,
+        title=str(src["title"]),
+        notes=src["notes"],
+        priority=int(src["priority"] or 1),
+    )
+    new_id = int(copy["id"])
+    if src["description"]:
+        conn.execute("UPDATE tasks SET description = ? WHERE id = ?", (src["description"], new_id))
+    if src["theme_id"] is not None:
+        set_task_theme(conn, new_id, actor_id, int(src["theme_id"]))
+    if src["type_id"] is not None:
+        set_task_type(conn, new_id, actor_id, int(src["type_id"]))
+    for name in labels_of(conn, int(task_id)):
+        add_label(conn, new_id, name, actor_id)
+    for row in conn.execute(
+        "SELECT text FROM checks WHERE task_id = ? ORDER BY position", (int(task_id),)
+    ):
+        add_check(conn, new_id, str(row["text"]), actor_id)
+    return get_task(conn, new_id)
+
+
 def archived_tasks(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]:
     """Архив доски: свежие сверху."""
     rows = conn.execute(
@@ -3341,6 +3373,53 @@ def stale_tasks(
     return sorted(out, key=lambda d: -d["age_days"])
 
 
+STALE_DAYS = 5.0
+
+
+def stale_alerts(
+    conn: sqlite3.Connection, days: float = STALE_DAYS, ts: int | None = None
+) -> list[dict[str, Any]]:
+    """Задачи, лежащие без движения days в «В работе»/«Ревью»: ещё не сообщали о них."""
+    ts = ts or now()
+    rows = conn.execute(
+        "SELECT t.*, c.name AS column_name, b.name AS board_name, b.area_id "
+        "FROM tasks t JOIN columns c ON c.id = t.column_id JOIN boards b ON b.id = t.board_id "
+        "WHERE c.kind IN ('doing','review') AND t.closed_at IS NULL AND t.archived_at IS NULL "
+        "AND b.archived_at IS NULL AND t.updated_at < ? "
+        "AND NOT EXISTS (SELECT 1 FROM reminders r WHERE r.task_id = t.id AND r.kind = 'stale') "
+        "ORDER BY t.updated_at",
+        (ts - int(days * 86400),),
+    )
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["age_days"] = round((ts - int(r["updated_at"])) / 86400.0, 1)
+        out.append(d)
+    return out
+
+
+def long_blocked(
+    conn: sqlite3.Connection, days: float = STALE_DAYS, ts: int | None = None
+) -> list[dict[str, Any]]:
+    """Задачи на блоке дольше days, у которых не спрашивали «причина ещё актуальна?»."""
+    ts = ts or now()
+    rows = conn.execute(
+        "SELECT t.*, b.name AS board_name "
+        "FROM tasks t JOIN columns c ON c.id = t.column_id JOIN boards b ON b.id = t.board_id "
+        "WHERE c.kind = 'blocked' AND t.closed_at IS NULL AND t.archived_at IS NULL "
+        "AND b.archived_at IS NULL AND t.updated_at < ? "
+        "AND NOT EXISTS (SELECT 1 FROM reminders r WHERE r.task_id = t.id AND r.kind = 'blockedask') "
+        "ORDER BY t.updated_at",
+        (ts - int(days * 86400),),
+    )
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["age_days"] = round((ts - int(r["updated_at"])) / 86400.0, 1)
+        out.append(d)
+    return out
+
+
 def export_rows(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]:
     out = []
     for t in board_tasks(conn, board_id, only_open=False, include_archived=True):
@@ -3351,6 +3430,165 @@ def export_rows(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]
         d["priority"] = PRIO_LABEL[int(t["priority"])]
         out.append(d)
     return out
+
+
+def export_xlsx(conn: sqlite3.Connection, board_id: int, tz: str) -> bytes:
+    """Борд листом Excel: лист «Задачи» и лист «Сводка» (колонки, люди, план/факт)."""
+    from datetime import datetime
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    zone = ZoneInfo(tz)
+
+    def dt(ts: object) -> str:
+        return datetime.fromtimestamp(int(ts), zone).strftime("%d.%m.%Y %H:%M") if ts else ""
+
+    wb = Workbook()
+    sheet = wb.active
+    sheet.title = "Задачи"
+    header = [
+        "№", "Задача", "Колонка", "Приоритет", "Исполнитель", "Тип", "Тема",
+        "Ярлыки", "Срок", "Оценка, мин", "Потрачено, мин", "Создана", "Закрыта", "Архив",
+    ]
+    sheet.append(header)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+    for t in board_tasks(conn, board_id, only_open=False, include_archived=True):
+        theme_row = (
+            conn.execute("SELECT title FROM themes WHERE id = ?", (t["theme_id"],)).fetchone()
+            if t["theme_id"] is not None
+            else None
+        )
+        sheet.append([
+            int(t["id"]),
+            str(t["title"]),
+            column(conn, int(t["column_id"]))["name"],
+            PRIO_LABEL[int(t["priority"] or 1)],
+            display_name(conn, t["assignee_id"]),
+            type_of(conn, int(t["id"])) or "",
+            str(theme_row["title"]) if theme_row else "",
+            ", ".join(labels_of(conn, int(t["id"]))),
+            dt(t["due_at"]),
+            int(t["planned_min"] or 0),
+            int(t["spent_min"] or 0),
+            dt(t["created_at"]),
+            dt(t["closed_at"]),
+            "да" if t["archived_at"] is not None else "",
+        ])
+    widths = (5, 46, 12, 10, 16, 10, 16, 18, 17, 12, 14, 17, 17, 7)
+    for col, width in zip("ABCDEFGHIJKLMN", widths, strict=True):
+        sheet.column_dimensions[col].width = width
+
+    open_tasks = board_tasks(conn, board_id)
+    summary = wb.create_sheet("Сводка")
+    bold = Font(bold=True)
+
+    def section(title: str) -> None:
+        summary.append([])
+        summary.cell(row=summary.max_row + 1, column=1, value=title).font = bold
+
+    board_row = conn.execute("SELECT name FROM boards WHERE id = ?", (board_id,)).fetchone()
+    summary.cell(row=1, column=1, value=f"Сводка борда: {board_row['name'] if board_row else ''}").font = bold
+    section("По колонкам")
+    for c in columns_of(conn, board_id):
+        summary.append([c["name"], active_count(conn, int(c["id"]))])
+    section("По людям (открытые)")
+    per_person: dict[str, int] = {}
+    for t in open_tasks:
+        if t["assignee_id"] is not None:
+            person = display_name(conn, t["assignee_id"])
+            per_person[person] = per_person.get(person, 0) + 1
+    for person, n in sorted(per_person.items(), key=lambda kv: -kv[1]):
+        summary.append([person, n])
+    ts = now()
+    late = [t for t in open_tasks if t["due_at"] is not None and int(t["due_at"]) < ts]
+    blocked = [t for t in open_tasks if column(conn, int(t["column_id"]))["kind"] == "blocked"]
+    all_tasks = board_tasks(conn, board_id, only_open=False)
+    planned = sum(int(t["planned_min"] or 0) for t in all_tasks)
+    spent = sum(int(t["spent_min"] or 0) for t in all_tasks)
+    closed = conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE board_id = ? AND closed_at IS NOT NULL", (board_id,)
+    ).fetchone()[0]
+    section("Итоги")
+    summary.append(["открытых", len(open_tasks)])
+    summary.append(["просроченных", len(late)])
+    summary.append(["в блоке", len(blocked)])
+    summary.append(["закрыто всего", closed])
+    summary.append(["оценка, мин", planned])
+    summary.append(["потрачено, мин", spent])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def ics_export(conn: sqlite3.Connection, board_id: int, tz: str) -> bytes:
+    """Календарь .ics: сроки открытых задач (VTODO) и вехи тем области (VEVENT)."""
+    from datetime import UTC, datetime, timedelta
+
+    def esc(text: str) -> str:
+        return re.sub(r"([,;\\])", r"\\\1", str(text)).replace("\n", "\\n")
+
+    def fold(line: str) -> list[str]:
+        # RFC 5545: строка не длиннее 75 октетов, перенос — продолжением с пробела
+        if len(line.encode("utf-8")) <= 73:
+            return [line]
+        parts, cur = [], ""
+        for ch in line:
+            if len((cur + ch).encode("utf-8")) > 73:
+                parts.append(cur)
+                cur = " " + ch
+            else:
+                cur += ch
+        parts.append(cur)
+        return parts
+
+    board_row = conn.execute("SELECT name FROM boards WHERE id = ?", (board_id,)).fetchone()
+    name = str(board_row["name"]) if board_row else "board"
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//tgkanban//RU",
+        "CALSCALE:GREGORIAN",
+        f"X-WR-CALNAME:{esc(name)}",
+    ]
+    for t in board_tasks(conn, board_id):
+        if t["due_at"] is None:
+            continue
+        due = datetime.fromtimestamp(int(t["due_at"]), UTC)
+        summary = esc(f"#{int(t['id'])} {t['title']}")
+        lines += [
+            "BEGIN:VTODO",
+            f"UID:tgkanban-task-{int(t['id'])}@tgkanban",
+            f"DTSTAMP:{stamp}",
+            f"DUE:{due.strftime('%Y%m%dT%H%M%SZ')}",
+            f"SUMMARY:{summary}",
+            "STATUS:NEEDS-ACTION",
+            "END:VTODO",
+        ]
+    area_id = area_for_board(conn, board_id)
+    for th in conn.execute(
+        "SELECT id, title, due_at FROM themes WHERE area_id = ? AND due_at IS NOT NULL "
+        "AND closed_at IS NULL ORDER BY due_at",
+        (area_id,),
+    ):
+        day = datetime.fromtimestamp(int(th["due_at"]), ZoneInfo(tz)).date()
+        milestone = esc(f"веха: {th['title']}")
+        lines += [
+            "BEGIN:VEVENT",
+            f"UID:tgkanban-theme-{int(th['id'])}@tgkanban",
+            f"DTSTAMP:{stamp}",
+            f"DTSTART;VALUE=DATE:{day.strftime('%Y%m%d')}",
+            f"DTEND;VALUE=DATE:{(day + timedelta(days=1)).strftime('%Y%m%d')}",
+            f"SUMMARY:{milestone}",
+            "END:VEVENT",
+        ]
+    lines.append("END:VCALENDAR")
+    folded: list[str] = []
+    for line in lines:
+        folded.extend(fold(line))
+    return ("\r\n".join(folded) + "\r\n").encode("utf-8")
 
 
 def history(conn: sqlite3.Connection, task_id: int, limit: int = 20) -> list[dict[str, Any]]:

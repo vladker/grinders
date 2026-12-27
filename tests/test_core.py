@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from openpyxl import load_workbook
 from PIL import Image
 
 from tgkanban import board as board_mod
@@ -67,9 +69,12 @@ from tgkanban.board import (
     dependents_of,
     digest,
     due_reminders,
+    duplicate_task,
     ensure_user,
+    export_xlsx,
     get_task,
     helpers_of,
+    ics_export,
     import_tasks,
     invite,
     join_by_token,
@@ -87,6 +92,8 @@ from tgkanban.board import (
     list_transitions,
     list_types,
     list_views,
+    long_blocked,
+    mark_reminder,
     mark_theme_asked,
     members,
     mine,
@@ -129,6 +136,7 @@ from tgkanban.board import (
     set_watch,
     set_wip,
     share_view,
+    stale_alerts,
     stale_tasks,
     tasks_done_on,
     tasks_in_progress,
@@ -1354,3 +1362,124 @@ def test_cross_board_dependency(conn):
     with tx(conn):
         add_spent(conn, t, ROOT, None)
     assert get_task(conn, t)["spent_min"] == 0
+
+
+def test_duplicate_task_copies_content_not_life(conn):
+    with tx(conn):
+        src = create_task(conn, board_id=BOARD, actor_id=ROOT, title="собрать отчёт", priority=2)
+        assign(conn, int(src["id"]), ROOT, ANNA)
+        set_due(conn, int(src["id"]), ROOT, NOW + 3600)
+        add_check(conn, int(src["id"]), "свесть данные", ROOT)
+        add_check(conn, int(src["id"]), "проверить цифры", ROOT)
+        add_label(conn, int(src["id"]), "отчёты", ROOT)
+        toggle_check(conn, int(src["id"]), 1, ROOT)
+    with tx(conn):
+        copy = duplicate_task(conn, int(src["id"]), ROOT)
+    assert int(copy["id"]) != int(src["id"])
+    assert copy["title"] == "собрать отчёт"
+    assert int(copy["priority"]) == 2
+    assert copy["assignee_id"] is None
+    assert copy["due_at"] is None
+    assert "отчёты" in labels_of(conn, int(copy["id"]))
+    checks = checks_of(conn, int(copy["id"]))
+    assert [c["text"] for c in checks] == ["свесть данные", "проверить цифры"]
+    assert all(int(c["done"]) == 0 for c in checks)
+
+
+def test_duplicate_task_keeps_theme_and_type(conn):
+    with tx(conn):
+        theme = create_theme(conn, area_id=1, actor_id=ROOT, title="Релиз 2.0")
+        typ = create_type(conn, area_id=1, actor_id=ROOT, name="баг")
+        src = create_task(conn, board_id=BOARD, actor_id=ROOT, title="правка")
+        set_task_theme(conn, int(src["id"]), ROOT, int(theme["id"]))
+        set_task_type(conn, int(src["id"]), ROOT, int(typ["id"]))
+    with tx(conn):
+        copy = duplicate_task(conn, int(src["id"]), ROOT)
+    assert int(copy["theme_id"]) == int(theme["id"])
+    assert type_of(conn, int(copy["id"])) == "баг"
+
+
+def test_export_xlsx_has_tasks_and_summary(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="горящая", priority=3, assignee_id=ANNA)
+        set_due(conn, int(t["id"]), ROOT, NOW - 3600)
+        set_estimate(conn, int(t["id"]), ROOT, 120)
+        add_spent(conn, int(t["id"]), ROOT, 45)
+    data = export_xlsx(conn, BOARD, "Europe/Moscow")
+    wb = load_workbook(io.BytesIO(data))
+    assert wb.sheetnames == ["Задачи", "Сводка"]
+    header = [cell.value for cell in wb["Задачи"][1]]
+    assert {"№", "Задача", "Колонка", "Исполнитель", "Срок", "Потрачено, мин"} <= set(header)
+    rows = list(wb["Задачи"].iter_rows(min_row=2, values_only=True))
+    task_row = next(r for r in rows if r[1] == "горящая")
+    assert task_row[header.index("Исполнитель")] == "@anna"
+    assert task_row[header.index("Потрачено, мин")] == 45
+    summary_text = " ".join(
+        str(cell.value) for row in wb["Сводка"].iter_rows() for cell in row if cell.value is not None
+    )
+    assert "Сводка борда" in summary_text
+    assert "просроченных" in summary_text
+
+
+def test_ics_export_covers_due_dates_and_milestones(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="задача со сроком")
+        set_due(conn, int(t["id"]), ROOT, NOW + 86400)
+        closed = create_task(conn, board_id=BOARD, actor_id=ROOT, title="без срока")
+        theme = create_theme(conn, area_id=1, actor_id=ROOT, title="Релиз")
+        set_theme_due(conn, int(theme["id"]), ROOT, NOW + 7 * 86400)
+        set_due(conn, int(closed["id"]), ROOT, NOW - 5)  # закрытая? нет: открытая без срока
+    close_task(conn, int(closed["id"]), ROOT)
+    data = ics_export(conn, BOARD, "Europe/Moscow").decode("utf-8")
+    assert "BEGIN:VCALENDAR" in data
+    assert data.endswith("END:VCALENDAR\r\n")
+    assert f"UID:tgkanban-task-{int(t['id'])}@tgkanban" in data
+    assert f"UID:tgkanban-theme-{int(theme['id'])}@tgkanban" in data
+    assert "задача со сроком" in data
+    assert "веха: Релиз" in data
+    assert f"UID:tgkanban-task-{int(closed['id'])}" not in data  # закрытые не едут
+    for line in data.splitlines():
+        assert len(line.encode("utf-8")) <= 75
+
+
+def test_ics_export_folds_long_lines(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="д" * 120)
+        set_due(conn, int(t["id"]), ROOT, NOW + 3600)
+    data = ics_export(conn, BOARD, "Europe/Moscow").decode("utf-8")
+    for line in data.splitlines():
+        assert len(line.encode("utf-8")) <= 75
+    assert "UID:tgkanban-task-" in data
+
+
+def test_stale_alerts_fires_once_and_rearms_on_move(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="висит", assignee_id=ANNA)
+        move_task(conn, int(t["id"]), ROOT, to="doing")
+    conn.execute("UPDATE tasks SET updated_at = ?", (NOW - 10 * 86400,))
+    alerts = stale_alerts(conn, 5.0, NOW)
+    assert [int(a["id"]) for a in alerts] == [int(t["id"])]
+    assert alerts[0]["age_days"] >= 10
+    mark_reminder(conn, int(t["id"]), "stale", NOW)
+    assert stale_alerts(conn, 5.0, NOW) == []
+    with tx(conn):
+        move_task(conn, int(t["id"]), ROOT, to="review")
+    conn.execute("UPDATE tasks SET updated_at = ?", (NOW - 10 * 86400,))
+    assert int(stale_alerts(conn, 5.0, NOW)[0]["id"]) == int(t["id"])
+
+
+def test_long_blocked_question_once(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="заблокирована")
+        block_task(conn, int(t["id"]), ROOT, "ждём доступ")
+    conn.execute("UPDATE tasks SET updated_at = ?", (NOW - 6 * 86400,))
+    rows = long_blocked(conn, 5.0, NOW)
+    assert rows
+    assert rows[0]["blocked_reason"] == "ждём доступ"
+    mark_reminder(conn, int(t["id"]), "blockedask", NOW)
+    assert long_blocked(conn, 5.0, NOW) == []
+    with tx(conn):
+        move_task(conn, int(t["id"]), ROOT, step=-1)
+        move_task(conn, int(t["id"]), ROOT, to="blocked")
+    conn.execute("UPDATE tasks SET updated_at = ?", (NOW - 6 * 86400,))
+    assert [int(r["id"]) for r in long_blocked(conn, 5.0, NOW)] == [int(t["id"])]
