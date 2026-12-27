@@ -44,6 +44,15 @@ from .times import get_tz, minutes_label, parse_due, parse_minutes, recurrence_l
 
 log = logging.getLogger("tgkanban")
 
+
+# хук доменных событий задачи: очередь вебхуков + уведомления подписчиков («🔔 следить»)
+def _on_task_event(conn: sqlite3.Connection, task_id: int, kind: str) -> None:
+    lifecycle.queue_webhooks(conn, task_id, kind)
+    lifecycle.queue_watch_notices(conn, task_id, kind)
+
+
+board.EVENT_HOOK = _on_task_event
+
 MY_COMMANDS = [
     BotCommand(command="add", description="новая задача в очередь"),
     BotCommand(command="show", description="колонка задач"),
@@ -55,6 +64,8 @@ MY_COMMANDS = [
     BotCommand(command="prio", description="приоритет задачи"),
     BotCommand(command="due", description="срок задачи"),
     BotCommand(command="note", description="комментарий к задаче"),
+    BotCommand(command="edit", description="переименовать задачу: /edit 12 новое имя"),
+    BotCommand(command="watch", description="следить за задачей: /watch 12"),
     BotCommand(command="back", description="вернуть задачу выдавшему: /back 12 причина"),
     BotCommand(command="theme", description="тема задачи: /theme 12 Название"),
     BotCommand(command="themes", description="темы области: список с прогрессом"),
@@ -84,6 +95,9 @@ PIC_DIR = Path(os.environ.get("TGKANBAN_PIC_DIR", ".tmp"))
 
 DIGEST_AT = "digest_time"
 DIGEST_LAST = "digest_last"
+BOSS_REPORT = "boss_report"
+BOSS_LAST = "boss_last"
+BOSS_TIMES = (("morning", "10:00"), ("evening", "18:00"))
 
 
 class State:
@@ -202,6 +216,13 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="⛔ блок", callback_data=f"bl:{t['id']}"),
             InlineKeyboardButton(text="✅ разблок", callback_data=f"ub:{t['id']}"),
             InlineKeyboardButton(text="🔗 связь", callback_data=f"dp:{t['id']}"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(text="✏️ название", callback_data=f"ed:{t['id']}"),
+            InlineKeyboardButton(text="📄 описание", callback_data=f"de:{t['id']}"),
+            InlineKeyboardButton(text="🔔 следить", callback_data=f"wt:{t['id']}"),
         ]
     )
     rows.append(
@@ -1160,6 +1181,58 @@ async def cmd_depends(message: Message, bot: Bot, command: CommandObject) -> Non
         await message.answer(
             f"зависимость снята; задача в «Блоке» — причину теперь правь сам: /block {task_id}"
         )
+
+
+@router.message(Command("edit"))
+async def cmd_edit(message: Message, bot: Bot, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split(None, 1)
+    if len(parts) < 2:
+        await message.answer("/edit 12 новый заголовок")
+        return
+    task_id = _id_of(parts[0])
+    await mutate(
+        message, bot, lambda: board.set_title(st().conn, task_id, int(ctx.who.id), parts[1]), task_id
+    )
+
+
+@router.message(Command("desc"))
+async def cmd_desc(message: Message, bot: Bot, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split(None, 1)
+    if not parts:
+        await message.answer("/desc 12 что сделать и как понять, что готово · «нет» — очистить")
+        return
+    task_id = _id_of(parts[0])
+    text = None if len(parts) < 2 or parts[1].strip().lower() in ("нет", "off", "-") else parts[1].strip()
+    await mutate(
+        message, bot, lambda: board.set_description(st().conn, task_id, int(ctx.who.id), text), task_id
+    )
+
+
+@router.message(Command("watch"))
+async def cmd_watch(message: Message, bot: Bot, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    parts = (command.args or "").split()
+    if not parts:
+        await message.answer("/watch 12 — следить; /watch off 12 — снять")
+        return
+    off = parts[0].lower() in ("off", "выкл")
+    task_id = _id_of(parts[1] if off and len(parts) > 1 else parts[0])
+    on = not off
+    with tx(st().conn):
+        board.set_watch(st().conn, task_id, int(ctx.who.id), on)
+    await message.answer(
+        f"следишь за #{task_id}: закрытие и комментарии придут в личку"
+        if on
+        else f"с подписки снял #{task_id}"
+    )
 
 
 @router.message(Command("note"))
@@ -2853,7 +2926,7 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             await bot.send_message(chat_id, ask)
             await cb.answer("ждём ответ")
             return
-        if head in ("nt", "as", "bl", "dp"):
+        if head in ("nt", "as", "bl", "dp", "ed", "de"):
             task_id = int(rest)
             flow_set(chat_id, f"{head}n:{task_id}")
             ask = {
@@ -2861,12 +2934,37 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
                 "as": f"назначить на #{task_id}? напиши @username",
                 "bl": f"заблокировать #{task_id}? напиши причину",
                 "dp": f"#{task_id} ждёт какую задачу? номер (минус снимет связь)",
+                "ed": f"новое название #{task_id}? напиши текст",
+                "de": (
+                    f"описание к #{task_id}? что сделать и как понять, что готово · «нет» — очистить"
+                ),
             }[head]
             await bot.send_message(chat_id, ask)
             await cb.answer("ждём ответ")
             return
+        if head == "wt":
+            task_id = int(rest)
+            with tx(st().conn):
+                on = board.toggle_watch(st().conn, task_id, who)
+            await cb.answer(
+                f"следишь за #{task_id}" if on else f"с подписки снял #{task_id}"
+            )
+            return
         if head == "ub":
             await _cb_action(cb, bot, lambda: board.unblock_task(st().conn, int(rest), who))
+            return
+        if head == "brt":
+            cur = st().conn.execute(
+                "SELECT value FROM board_settings WHERE board_id = ? AND key = ?",
+                (ctx.board_id, BOSS_REPORT),
+            ).fetchone()
+            off = cur is not None and str(cur["value"]) == "off"
+            with tx(st().conn):
+                st().conn.execute(
+                    "INSERT OR REPLACE INTO board_settings (board_id, key, value) VALUES (?, ?, ?)",
+                    (ctx.board_id, BOSS_REPORT, "on" if off else "off"),
+                )
+            await cb.answer("включены: будни 10:00 и 18:00" if off else "выключены")
             return
         if head == "pn":
             await _person_card(cb, bot, chat_id, ctx.area_id, int(rest))
@@ -3006,6 +3104,7 @@ async def tick(bot: Bot, state: State) -> None:
     await flush_webhooks(state)
     await send_standups(bot, state, ts)
     await send_digests(bot, state, ts)
+    await send_boss_reports(bot, state, ts)
     await auto_backup(bot, state, ts)
     keep_house(state, ts)
     if not lifecycle.quiet(ts, state.tz):
@@ -3053,6 +3152,66 @@ async def send_digests(bot: Bot, state: State, ts: int) -> None:
             "INSERT OR REPLACE INTO board_settings (board_id, key, value) VALUES (?, ?, ?)",
             (int(row["board_id"]), DIGEST_LAST, today),
         )
+
+
+async def send_boss_reports(bot: Bot, state: State, ts: int) -> None:
+    """Отчёт руководителю в личку: 10:00 — что в работе, 18:00 — что сделано за день.
+
+    Будни (выходные отсекает тихое окно); тумблер «📣 отчёты» в меню «🧰 профи».
+    """
+    if lifecycle.quiet(ts, state.tz):
+        return
+    local = datetime.fromtimestamp(ts, state.tz)
+    today = local.strftime("%Y-%m-%d")
+    hhmm = local.strftime("%H:%M")
+    day_start = int(datetime(local.year, local.month, local.day, tzinfo=state.tz).timestamp())
+    rows = state.conn.execute(
+        "SELECT cb.board_id, b.name AS board_name, b.area_id, a.name AS area_name "
+        "FROM chat_board cb JOIN boards b ON b.id = cb.board_id JOIN areas a ON a.id = b.area_id"
+    ).fetchall()
+    for row in rows:
+        board_id = int(row["board_id"])
+        flag = state.conn.execute(
+            "SELECT value FROM board_settings WHERE board_id = ? AND key = ?",
+            (board_id, BOSS_REPORT),
+        ).fetchone()
+        if flag is not None and str(flag["value"]) == "off":
+            continue
+        last = state.conn.execute(
+            "SELECT value FROM board_settings WHERE board_id = ? AND key = ?", (board_id, BOSS_LAST)
+        ).fetchone()
+        done_marks = f"{last['value']}" if last else ""
+        for mode, at in BOSS_TIMES:
+            if hhmm != at or f"{today}:{mode[0]}" in done_marks:
+                continue
+            bosses = [
+                uid
+                for uid in board.bosses_of(state.conn, int(row["area_id"]))
+                if not board.on_vacation(state.conn, uid, ts)
+            ]
+            if not bosses:
+                continue
+            tasks = (
+                board.tasks_in_progress(state.conn, board_id)
+                if mode == "morning"
+                else board.tasks_done_on(state.conn, board_id, day_start, ts)
+            )
+            text = render.boss_report_text(
+                mode, str(row["area_name"]), str(row["board_name"]), tasks, state.tz, ts
+            )
+            arrived = False
+            for uid in bosses:
+                try:
+                    await bot.send_message(uid, text)
+                    arrived = True
+                except (TelegramForbiddenError, TelegramBadRequest) as exc:
+                    log.info("отчёт %s для %s не дошёл: %s", mode, uid, exc)
+            if arrived:
+                state.conn.execute(
+                    "INSERT OR REPLACE INTO board_settings (board_id, key, value) VALUES (?, ?, ?)",
+                    (board_id, BOSS_LAST, f"{done_marks} {today}:{mode[0]}".strip()),
+                )
+                done_marks = f"{done_marks} {today}:{mode[0]}".strip()
 
 
 async def flush_notifications(bot: Bot, state: State, ts: int | None = None) -> None:
@@ -3162,7 +3321,6 @@ async def run_bot(token: str, state: State, ticker: bool = True) -> int:
     bot = Bot(token, session=tgnet.session(), default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
-    board.EVENT_HOOK = lambda conn, task_id, kind: lifecycle.queue_webhooks(conn, task_id, kind)
     api_runner = await api.start_if_configured(state)
     worker: asyncio.Task[None] | None = None
     try:
@@ -3319,6 +3477,7 @@ def menu_tools() -> InlineKeyboardMarkup:
             [_btn("🪝 вебхуки", "do:hook"), _btn("✏️ вебхук", "ask:hookadd")],
             [_btn("🔑 ключи API", "do:apikey"), _btn("✏️ ключ", "ask:apikeyadd")],
             [_btn("📊 журнал области", "do:usage"), _btn("🧩 мои шаблоны", "do:tpl")],
+            [_btn("📣 отчёт руководителю 10:00/18:00", "brt:toggle")],
             [_btn("⬅ назад", "mn:root")],
         ]
     )
@@ -3457,6 +3616,8 @@ async def on_text(message: Message, bot: Bot) -> None:
         ("asn:", "assign"),
         ("bln:", "block"),
         ("dpn:", "depends"),
+        ("edn:", "edit"),
+        ("den:", "desc"),
     ):
         if str(row["action"]).startswith(mark):
             await _task_text(message, bot, chat_id, str(row["action"]), name)
@@ -4461,6 +4622,9 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "unblock": cmd_unblock,
     "depends": cmd_depends,
     "note": cmd_note,
+    "edit": cmd_edit,
+    "desc": cmd_desc,
+    "watch": cmd_watch,
     "check": cmd_check,
     "label": cmd_label,
     "labels": cmd_labels,

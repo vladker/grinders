@@ -827,9 +827,35 @@ async def test_tools_submenu_and_bulk_button():
     assert board.get_task(conn, 1)["archived_at"] is not None
 
 
+async def test_boss_reports_evening_morning_toggle(monkeypatch):
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)
+    _, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сделанное"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("работается"))
+    await layer.cmd_assign(msg(bot, "/assign"), bot, args("2 @ann"))
+    await layer.cmd_move(msg(bot, "/move"), bot, args("2 в работе"))
+    await layer.cmd_bulk(msg(bot, "/bulk"), bot, args("close 1"))
+    local_now = datetime.now(layer.st().tz)
+    evening = int(local_now.replace(hour=18, minute=0, second=0, microsecond=0).timestamp())
+    morning = int(local_now.replace(hour=10, minute=0, second=0, microsecond=0).timestamp())
+    await layer.send_boss_reports(bot, layer.st(), evening)
+    assert any("Сделано сегодня" in t and "сделанное" in t for t in sent_texts(session))
+    before = len(sent_texts(session))
+    await layer.send_boss_reports(bot, layer.st(), evening + 45)  # та же минута — дедуп
+    assert len(sent_texts(session)) == before
+    await layer.send_boss_reports(bot, layer.st(), morning)
+    assert any("В работе ·" in t and "работается" in t for t in sent_texts(session))
+    await layer.on_callback(callback(bot, "brt:toggle"), bot)  # выкл
+    before = len(sent_texts(session))
+    await layer.send_boss_reports(bot, layer.st(), morning + 45)
+    await layer.send_boss_reports(bot, layer.st(), evening - 86400 + 45)
+    assert len(sent_texts(session)) == before
+
+
 async def test_person_card_from_name_button():
     conn, bot, session = fresh()
-    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("чужое дело"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("моё дело"))
     await layer.cmd_invite(msg(bot, "/invite"), bot, args("@ivan"))
     with tx(conn):
         inv = conn.execute("SELECT id FROM invites ORDER BY id DESC LIMIT 1").fetchone()
@@ -845,10 +871,39 @@ async def test_person_card_from_name_button():
     ]
     assert "pn:2" in datas
     await layer.on_callback(callback(bot, "pn:2"), bot)
-    assert any("@ivan" in t and "#1 дело" in t for t in sent_texts(session))
+    assert any("@ivan" in t and "#1 чужое дело" in t for t in sent_texts(session))
     await layer.on_callback(callback(bot, "gvn:2"), bot)
     await layer.on_text(msg(bot, "@ann"), bot)
     assert int(board.get_task(conn, 1)["assignee_id"]) == 1
+
+
+async def test_edit_desc_watch_flows(monkeypatch):
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("старое имя"))
+    await layer.cmd_invite(msg(bot, "/invite"), bot, args("@ivan"))
+    with tx(conn):
+        inv = conn.execute("SELECT id FROM invites ORDER BY id DESC LIMIT 1").fetchone()
+        board.accept_invite(conn, int(inv["id"]), 2)
+    # кнопка «✏️ название» → одна строка нового заголовка
+    await layer.on_callback(callback(bot, "ed:1"), bot)
+    await layer.on_text(msg(bot, "новое имя"), bot)
+    assert board.get_task(conn, 1)["title"] == "новое имя"
+    # кнопка «📄 описание»
+    await layer.on_callback(callback(bot, "de:1"), bot)
+    await layer.on_text(msg(bot, "сделать и проверить"), bot)
+    assert board.get_task(conn, 1)["description"] == "сделать и проверить"
+    # кнопка «🔔 следить» — ROOT уже подписан автором, повторный клик снимает
+    await layer.on_callback(callback(bot, "wt:1"), bot)
+    assert 1 not in board.watchers_of(conn, 1)
+    await layer.on_callback(callback(bot, "wt:1"), bot)
+    assert 1 in board.watchers_of(conn, 1)
+    # ivan подписался /watch — закрыл ROOT, ivan получает уведомление в личку
+    await layer.cmd_watch(msg(bot, "/watch", user_id=2), bot, CommandObject(args="1"))
+    assert 2 in board.watchers_of(conn, 1)
+    await layer.cmd_move(msg(bot, "/move"), bot, args("1 готово"))
+    await layer.flush_notifications(bot, layer.st())
+    assert any("закрыта задача" in t and "новое имя" in t for t in sent_texts(session))
 
 
 def utc_ts(day: int, hour: int) -> int:
@@ -1013,8 +1068,7 @@ async def test_hook_command_and_queue():
     hooks = lifecycle.list_webhooks(conn, 1)
     assert hooks
     assert hooks[0]["events"] == "create,close"
-    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
-    _task_event(conn, "create")
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))  # хук бота сам поставил create в очередь
     _task_event(conn, "move")  # не подписан — в очереди не окажется
     assert len(lifecycle.pending_deliveries(conn, 10)) == 1
     await layer.cmd_hook(msg(bot, "/hook"), bot, args(f"del {int(hooks[0]['id'])}"))

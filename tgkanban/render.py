@@ -271,6 +271,39 @@ def digest_text(area_name: str, board_name: str, data: dict[str, Any], tz: ZoneI
     return "\n".join(lines)
 
 
+def boss_report_text(
+    mode: str, area_name: str, board_name: str, tasks: list[dict[str, Any]], tz: ZoneInfo, ts: int
+) -> str:
+    """Отчёт руководителю: «в работе» утром, «сделано» вечером."""
+    if mode == "morning":
+        head = f"<b>В работе · {esc(area_name)} / {esc(board_name)}</b>"
+        if not tasks:
+            return head + "\n<i>сейчас никто ни над чем не работает</i>"
+        lines = [head, ""]
+        for t in tasks:
+            line = f"· #{t['id']} {esc(t['title'])} — {esc(str(t['column_name']))}"
+            if t.get("assignee_nick") or t.get("assignee_name"):
+                who = f"@{t['assignee_nick']}" if t.get("assignee_nick") else str(t["assignee_name"])
+                line += f" · {esc(who)}"
+            if t["due_at"] is not None:
+                late = " 🔴" if int(t["due_at"]) < ts else ""
+                line += f" · срок {stamp(t['due_at'], tz, '%d.%m')}{late}"
+            lines.append(line)
+    else:
+        head = f"<b>Сделано сегодня · {esc(area_name)} / {esc(board_name)}</b>"
+        if not tasks:
+            return head + "\n<i>за день не закрыто ни одной задачи</i>"
+        lines = [head, ""]
+        for t in tasks:
+            lines.append(
+                f"✅ #{t['id']} {esc(t['title'])} "
+                f"({stamp(t['closed_at'], tz, '%H:%M')})"
+            )
+    lines.append("")
+    lines.append(f"<i>отчёт на {stamp(ts, tz, '%d.%m %H:%M')} · /menu «📣 отчёты» — выкл</i>")
+    return "\n".join(lines)
+
+
 def load_text(board_name: str, people: list[dict[str, Any]], tz: ZoneInfo, ts: int) -> str:
     """Загрузка людей: полоска из задач, просрочки красным."""
     head = f"<b>Загрузка · {esc(board_name)}</b>"
@@ -390,7 +423,7 @@ def standup_text(
 
 
 def notice_text(kind: str, payload: dict[str, Any]) -> str:
-    """Личное уведомление: назначили, упомянули."""
+    """Личное уведомление: назначили, упомянули, следишь за задачей."""
     title = esc(str(payload.get("title", ""))[:60])
     task = payload.get("task")
     if kind == "assign":
@@ -406,6 +439,13 @@ def notice_text(kind: str, payload: dict[str, Any]) -> str:
         return (
             f"💬 {esc(str(payload.get('actor', '')))} ответил по #{task} «{title}»:\\n{esc(answer[:300])}"
         )
+    if kind == "watch":
+        actor = esc(str(payload.get("actor", "")))
+        if payload.get("what") == "closed":
+            return f"🏁 закрыта задача, за которой ты следишь: #{task} «{title}» ({actor})"
+        text = str(payload.get("text", "")).strip()
+        tail = f": {esc(text[:200])}" if text else ""
+        return f"👁 комментарий к #{task} «{title}» от {actor}{tail}"
     return f"🔔 #{task} «{title}»"
 
 
@@ -435,6 +475,8 @@ _HELP_BLOCKS: list[tuple[str, str]] = [
         (
             "детали",
             "/note 12 комментарий · /note del 34 снять заметку · "
+            "/edit 12 новое название — переименовать · /desc 12 текст — описание («нет» — очистить) · "
+            "/watch 12 — следить: закрытие и комментарии придут в личку (/watch off 12 снять) · "
             "/check 12 add пункт · /check 12 2 отметить · /check 12 del 2 снять · "
             "/block 12 причина · /back 12 причина — вернуть задачу выдавшему (с заметкой) · "
             "/ask @ivan статус — спросить у человека по всем его задачам · /ask all — по всем "

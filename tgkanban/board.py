@@ -1290,6 +1290,7 @@ _SNAPSHOT_FIELDS = (
     "closed_at",
     "title",
     "notes",
+    "description",
     "theme_id",
     "type_id",
     "archived_at",
@@ -1446,6 +1447,10 @@ def create_task(
         ),
     )
     task_id = _last_id(cur)
+    conn.execute(
+        "INSERT OR IGNORE INTO watchers (task_id, user_id, added_at) VALUES (?, ?, ?)",
+        (task_id, actor_id, now()),
+    )
     for name in labels:
         add_label(conn, task_id, name, actor_id)
     conn.execute(
@@ -1558,6 +1563,12 @@ def set_acceptance(
         "UPDATE tasks SET accept_by_id = ?, updated_at = ? WHERE id = ?",
         (user_id, now(), int(task_id)),
     )
+    if user_id is not None:
+        # приёмщик подписывается автоматически: закрытие задачи прилетит ему в личку
+        conn.execute(
+            "INSERT OR IGNORE INTO watchers (task_id, user_id, added_at) VALUES (?, ?, ?)",
+            (int(task_id), int(user_id), now()),
+        )
     _event(
         conn, int(task_id), actor_id, "accept",
         "" if user_id is None else display_name(conn, int(user_id)),
@@ -2524,7 +2535,8 @@ def _undo_row(conn: sqlite3.Connection, user_id: int, row: dict[str, Any]) -> st
         return f"задача восстановлена как {task_id}"
     conn.execute(
         "UPDATE tasks SET column_id = ?, position = ?, priority = ?, assignee_id = ?, due_at = ?, "
-        "blocked_reason = ?, closed_at = ?, title = ?, notes = ?, updated_at = ? WHERE id = ?",
+        "blocked_reason = ?, closed_at = ?, title = ?, notes = ?, description = ?, updated_at = ? "
+        "WHERE id = ?",
         (
             before["column_id"],
             before["position"],
@@ -2535,6 +2547,7 @@ def _undo_row(conn: sqlite3.Connection, user_id: int, row: dict[str, Any]) -> st
             before["closed_at"],
             before.get("title") or t["title"],
             before.get("notes") if before.get("notes") is not None else t["notes"],
+            before["description"] if "description" in before else t["description"],
             now(),
             row["task_id"],
         ),
@@ -2965,6 +2978,46 @@ def mark_theme_asked(conn: sqlite3.Connection, theme_id: int) -> None:
     conn.execute("UPDATE themes SET asked_at = ? WHERE id = ?", (now(), theme_id))
 
 
+def watchers_of(conn: sqlite3.Connection, task_id: int) -> list[int]:
+    rows = conn.execute("SELECT user_id FROM watchers WHERE task_id = ?", (task_id,)).fetchall()
+    return [int(r["user_id"]) for r in rows]
+
+
+def set_watch(conn: sqlite3.Connection, task_id: int, user_id: int, on: bool) -> bool:
+    get_task(conn, task_id)
+    if on:
+        conn.execute(
+            "INSERT OR IGNORE INTO watchers (task_id, user_id, added_at) VALUES (?, ?, ?)",
+            (task_id, user_id, now()),
+        )
+    else:
+        conn.execute("DELETE FROM watchers WHERE task_id = ? AND user_id = ?", (task_id, user_id))
+    return on
+
+
+def toggle_watch(conn: sqlite3.Connection, task_id: int, user_id: int) -> bool:
+    """Кнопка «🔔 следить»: подписываешься на закрытие и комментарии задачи."""
+    watching = conn.execute(
+        "SELECT 1 FROM watchers WHERE task_id = ? AND user_id = ?", (task_id, user_id)
+    ).fetchone()
+    return set_watch(conn, task_id, user_id, watching is None)
+
+
+def set_title(
+    conn: sqlite3.Connection, task_id: int, actor_id: int, text: str
+) -> dict[str, Any]:
+    """Переименование задачи: та же защита прав и путь для /undo."""
+    clean = (text or "").strip()
+    if not clean or len(clean) > 200:
+        raise BadInput("заголовок: от 1 до 200 символов")
+    task = _guard_edit(conn, task_id, actor_id)
+    _undo(conn, actor_id, task, "title")
+    conn.execute("UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?", (clean, now(), task_id))
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "title", clean[:80])
+    return get_task(conn, task_id)
+
+
 def set_description(
     conn: sqlite3.Connection, task_id: int, actor_id: int, text: str | None
 ) -> dict[str, Any]:
@@ -3346,6 +3399,45 @@ def digest(conn: sqlite3.Connection, board_id: int, ts: int | None = None) -> di
         "closed_yesterday": int(closed_today),
         "stale": stale_tasks(conn, board_id, 5.0, ts)[:5],
     }
+
+
+# --- отчёты руководителю ------------------------------------------------
+
+
+def bosses_of(conn: sqlite3.Connection, area_id: int) -> list[int]:
+    """Руководители области: те, кому интересен итог борда, а не своя строка."""
+    rows = conn.execute(
+        "SELECT user_id FROM area_members WHERE area_id = ? AND role IN ('manager','admin','owner')",
+        (area_id,),
+    ).fetchall()
+    return [int(r["user_id"]) for r in rows]
+
+
+def tasks_done_on(
+    conn: sqlite3.Connection, board_id: int, day_start: int, day_end: int
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT t.* FROM tasks t "
+        "WHERE t.board_id = ? AND t.closed_at IS NOT NULL "
+        "AND t.closed_at >= ? AND t.closed_at < ? AND t.archived_at IS NULL "
+        "ORDER BY t.closed_at",
+        (board_id, day_start, day_end),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def tasks_in_progress(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]:
+    """Открытые задачи в рабочих колонках: «в работе», «блок», «ревью»."""
+    rows = conn.execute(
+        "SELECT t.*, c.name AS column_name, u.full_name AS assignee_name, u.username AS assignee_nick "
+        "FROM tasks t JOIN columns c ON c.id = t.column_id "
+        "LEFT JOIN users u ON u.tg_user_id = t.assignee_id "
+        "WHERE t.board_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
+        "AND c.kind IN ('doing','blocked','review') "
+        "ORDER BY c.position, t.position",
+        (board_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # --- сохранённые фильтры (view) ---------------------------------------

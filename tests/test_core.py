@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from PIL import Image
 
+from tgkanban import board as board_mod
 from tgkanban import lifecycle
 from tgkanban.board import (
     Archived,
@@ -33,6 +34,7 @@ from tgkanban.board import (
     blockers_of,
     board_counts,
     board_tasks,
+    bosses_of,
     check_api_key,
     checks_of,
     close_task,
@@ -107,6 +109,7 @@ from tgkanban.board import (
     save_template,
     search,
     set_acceptance,
+    set_description,
     set_due,
     set_estimate,
     set_guest_link,
@@ -117,10 +120,14 @@ from tgkanban.board import (
     set_task_theme,
     set_task_type,
     set_theme_due,
+    set_title,
     set_vacation,
+    set_watch,
     set_wip,
     share_view,
     stale_tasks,
+    tasks_done_on,
+    tasks_in_progress,
     team_role,
     themes_finished,
     toggle_check,
@@ -135,6 +142,7 @@ from tgkanban.board import (
     undo_last,
     unlink,
     use_template,
+    watchers_of,
 )
 from tgkanban.db import connect, migrate, now, schema_version, tx
 from tgkanban.times import next_occurrence, parse_recurrence
@@ -166,7 +174,7 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 8
+    assert schema_version(conn) == 9
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
@@ -921,11 +929,16 @@ def theme_row_due(conn, theme_id: int):
 
 
 def test_webhook_queue_and_backoff(conn):
-    with tx(conn):
-        hook = lifecycle.create_webhook(conn, 1, ROOT, "https://example.com/x", "create,close")
-        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="дело")["id"]
-        lifecycle.queue_webhooks(conn, int(t), "create")
-        lifecycle.queue_webhooks(conn, int(t), "move")  # не подписан
+    prev = board_mod.EVENT_HOOK
+    board_mod.EVENT_HOOK = None  # очереди без авто-хука: событие ставим руками
+    try:
+        with tx(conn):
+            hook = lifecycle.create_webhook(conn, 1, ROOT, "https://example.com/x", "create,close")
+            t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="дело")["id"]
+            lifecycle.queue_webhooks(conn, int(t), "create")
+            lifecycle.queue_webhooks(conn, int(t), "move")  # не подписан
+    finally:
+        board_mod.EVENT_HOOK = prev
     assert len(lifecycle.pending_deliveries(conn, 10)) == 1
     row = lifecycle.pending_deliveries(conn, 10)[0]
     assert row["payload"]["task"]["title"] == "дело"
@@ -1013,6 +1026,80 @@ def test_quiet_windows():
     assert lifecycle.quiet(ts(24, 3), UTC)  # предутренний час
     assert not lifecycle.quiet(ts(23, 12), UTC)  # рабочий день
     assert not lifecycle.quiet(ts(28, 9), UTC)  # утро понедельника — уже рабочее
+
+
+def test_boss_report_queries(conn):
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+        mgr = invite(conn, 1, BOB, "manager", ROOT)
+        accept_invite(conn, int(mgr["id"]), BOB)
+        q = create_task(conn, board_id=BOARD, actor_id=ROOT, title="в очереди")["id"]
+        w = create_task(conn, board_id=BOARD, actor_id=ROOT, title="в работе")["id"]
+        d = create_task(conn, board_id=BOARD, actor_id=ROOT, title="сделана")["id"]
+        assign(conn, int(w), ROOT, ANNA)
+        move_task(conn, int(w), ROOT, to="doing")
+        close_task(conn, int(d), ROOT)
+    assert sorted(bosses_of(conn, 1)) == sorted([ROOT, BOB])
+    in_work = [t["title"] for t in tasks_in_progress(conn, BOARD)]
+    assert in_work == ["в работе"]
+    ts_now = now()
+    today = tasks_done_on(conn, BOARD, ts_now - 3600, ts_now + 3600)
+    assert [t["title"] for t in today] == ["сделана"]
+    assert tasks_done_on(conn, BOARD, ts_now + 10, ts_now + 3600) == []
+    assert q  # очередь в отчётах не светится
+
+
+# --- правки задачи и подписка ------------------------------------------
+
+
+def test_rename_and_description_undo(conn):
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="старое имя")["id"]
+        set_title(conn, int(t), ROOT, "новое имя")
+        set_description(conn, int(t), ROOT, "что сделать")
+    assert get_task(conn, int(t))["title"] == "новое имя"
+    undo_last(conn, ROOT)  # снимает описание
+    assert get_task(conn, int(t))["description"] is None
+    undo_last(conn, ROOT)  # снимает переименование
+    assert get_task(conn, int(t))["title"] == "старое имя"
+    with tx(conn):
+        try:
+            set_title(conn, int(t), ROOT, "   ")
+            raise AssertionError("пустой заголовок обязан отклоняться")
+        except BadInput:
+            pass
+
+
+def test_watchers_auto_and_notices(conn):
+    prev = board_mod.EVENT_HOOK
+    board_mod.EVENT_HOOK = lambda c, tid, action: lifecycle.queue_watch_notices(c, tid, action)
+    try:
+        with tx(conn):
+            inv = invite(conn, 1, ANNA, "member", ROOT)
+            accept_invite(conn, int(inv["id"]), ANNA)
+            mgr = invite(conn, 1, BOB, "manager", ROOT)
+            accept_invite(conn, int(mgr["id"]), BOB)
+            t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="слежу")["id"]
+            set_acceptance(conn, int(t), ROOT, ANNA)  # приёмщик подписывается сам
+            set_watch(conn, int(t), BOB, True)  # остальные — кнопкой «🔔 следить» или /watch
+        assert sorted(watchers_of(conn, int(t))) == sorted([ROOT, ANNA, BOB])
+        with tx(conn):
+            add_note(conn, int(t), BOB, "появился доступ")
+            move_task(conn, int(t), ANNA, to="done")  # закрытие проходит через приёмку ANNA
+        notes = [
+            dict(r)
+            for r in conn.execute("SELECT user_id, kind, payload FROM notifications WHERE kind = 'watch'")
+        ]
+        closed = [n for n in notes if '"what": "closed"' in n["payload"]]
+        assert {n["user_id"] for n in notes} == {ROOT, ANNA, BOB}
+        assert {n["user_id"] for n in closed} == {ROOT, BOB}  # автор и подписант; приёмщик — не сам себе
+        assert any('"what": "closed"' in n["payload"] for n in notes)
+        with tx(conn):
+            set_watch(conn, int(t), ROOT, False)
+        assert ROOT not in watchers_of(conn, int(t))
+    finally:
+        board_mod.EVENT_HOOK = prev
 
 
 # --- фаза 4: приёмка, время, отпуск, передача ----------------------------

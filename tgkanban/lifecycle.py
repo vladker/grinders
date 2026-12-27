@@ -68,6 +68,33 @@ def enqueue(
     return {"id": int(cur.lastrowid), "user_id": user_id, "kind": kind, "payload": payload}
 
 
+def queue_watch_notices(conn: sqlite3.Connection, task_id: int, action: str) -> None:
+    """Закрытие и комментарии задачи доходят до подписчиков (кнопка «🔔 следить»)."""
+    if action not in ("move", "note"):
+        return
+    task = board.get_task(conn, task_id)
+    if action == "move" and task["closed_at"] is None:
+        return  # обычные переезды подписчиков не будят
+    last = conn.execute(
+        "SELECT actor_id, detail FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    actor = int(last["actor_id"]) if last else 0
+    what = "closed" if action == "move" else "note"
+    for uid in board.watchers_of(conn, task_id):
+        if uid == actor:
+            continue
+        enqueue(
+            conn, uid, "watch",
+            {
+                "task": task_id, "title": task["title"],
+                "actor": board.display_name(conn, actor),
+                "what": what, "text": str((last["detail"] if last else "") or "")[:200],
+            },
+            task_id,
+        )
+
+
 def pending(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
     """ queued уведомления для отправки; отправляет их слой мессенджера. """
     rows = conn.execute(

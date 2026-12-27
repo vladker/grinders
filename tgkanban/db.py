@@ -625,8 +625,17 @@ _V8 = """
 ALTER TABLE boards ADD COLUMN guest_token TEXT;
 """
 
+_V9 = """
+CREATE TABLE IF NOT EXISTS watchers (
+    task_id   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    user_id   INTEGER NOT NULL REFERENCES users(tg_user_id) ON DELETE CASCADE,
+    added_at  INTEGER NOT NULL,
+    PRIMARY KEY (task_id, user_id)
+);
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
-    (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7), (8, _V8),
+    (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7), (8, _V8), (9, _V9),
 )
 
 
