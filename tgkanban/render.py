@@ -87,6 +87,8 @@ def card_text(
     accept: str | None = None,
     effort: str | None = None,
     type_name: str | None = None,
+    parent_ref: str | None = None,
+    subtasks: list[dict[str, Any]] | None = None,
 ) -> str:
     """Карточка задачи: то, что человек читает с телефона."""
     icon = KIND_ICON.get(str(column["kind"]), "📄")
@@ -124,6 +126,14 @@ def card_text(
         for c in checks[:8]:
             mark = "✅" if c["done"] else "⬜"
             lines.append(f"  {mark} {esc(c['text'])}")
+    if parent_ref:
+        lines.append(f"🧩 подзадача: {esc(parent_ref)}")
+    if subtasks:
+        closed = sum(1 for s in subtasks if s["closed_at"] is not None)
+        lines.append(f"🧩 подзадачи {closed}/{len(subtasks)}:")
+        for s in subtasks[:8]:
+            mark = "✅" if s["closed_at"] is not None else "⬜"
+            lines.append(f"  {mark} #{s['id']} {esc(s['title'])}")
 
     open_blocks = [b for b in blockers if b["closed_at"] is None]
     if open_blocks:
@@ -547,7 +557,9 @@ _HELP_BLOCKS: list[tuple[str, str]] = [
             "/ask @ivan статус — спросить у человека по всем его задачам · /ask all — по всем "
             "сразу (кнопка в /menu → люди) · "
             "/helper 12 @anna — соисполнитель: может править задачу и считается в /load "
-            "как на полноценной; повторное нажатие снимает · кнопка «👥 соисполнители» на карточке",
+            "как на полноценной; повторное нажатие снимает · кнопка «👥 соисполнители» на карточке · "
+            "/sub 12 текст — подзадача: живёт в карточке родителя, а доска, сводки и /load считают "
+            "родителя · кнопка «🧩 подзадача»",
         ),
         ("сроки", "/due 12 завтра · /prio 12 высокий · /label 12 hotfix"),
         (

@@ -1250,7 +1250,7 @@ def active_count(conn: sqlite3.Connection, column_id: int) -> int:
     return int(
         conn.execute(
             "SELECT COUNT(*) FROM tasks WHERE column_id = ? AND closed_at IS NULL "
-            "AND archived_at IS NULL",
+            "AND archived_at IS NULL AND parent_id IS NULL",
             (column_id,),
         ).fetchone()[0]
     )
@@ -1421,6 +1421,8 @@ def create_task(
     due_at: int | None = None,
     labels: tuple[str, ...] = (),
     column_ref: str | None = None,
+    column_id: int | None = None,
+    parent_id: int | None = None,
 ) -> dict[str, Any]:
     area_id = area_for_board(conn, board_id)
     require(conn, actor_id, area_id, "task.create")
@@ -1428,13 +1430,27 @@ def create_task(
     title = (title or "").strip()
     if not title:
         raise BadInput("нужен текст задачи")
-    target = pick_column(conn, board_id, column_ref) if column_ref else pick_column(conn, board_id, "queue")
+    if parent_id is not None:
+        parent = get_task(conn, parent_id)
+        if int(parent["board_id"]) != int(board_id):
+            raise BadInput("подзадача живёт на той же доске, что и родитель")
+        if parent["parent_id"] is not None:
+            raise BadInput("подзадача уже сама чья-то: вложенность только в один уровень")
+    if column_id is not None:
+        target = column(conn, int(column_id))
+        if int(target["board_id"]) != int(board_id):
+            raise BadInput("колонка с другой доски")
+    else:
+        ref = column_ref or "queue"
+        target = pick_column(conn, board_id, ref)
     # Лимит колонки проверяется при создании, а не только при переносе: иначе
     # «В работе» заполняется задачами без исполнителя, которых никто не считает.
-    _check_wip(conn, target, incoming=1)
+    # Подзадачи в лимит не входят — они свёрнуты в родителя.
+    _check_wip(conn, target, incoming=0 if parent_id is not None else 1)
     cur = conn.execute(
         "INSERT INTO tasks (board_id, column_id, title, notes, priority, assignee_id, created_by, due_at, "
-        "position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "position, created_at, updated_at, parent_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             board_id,
             target["id"],
@@ -1447,6 +1463,7 @@ def create_task(
             _insert_position(conn, int(target["id"]), priority),
             now(),
             now(),
+            parent_id,
         ),
     )
     task_id = _last_id(cur)
@@ -1506,7 +1523,8 @@ def move_task(
     if target["kind"] == "blocked" and not t["blocked_reason"]:
         raise BadInput("в колонке «Блок» нужна причина: /block " + str(task_id) + " «ждём доступ к тестам»")
     _check_flow(conn, t, current, target, actor_id)
-    _check_wip(conn, target)
+    if t["parent_id"] is None:
+        _check_wip(conn, target)  # подзадачи в лимит колонки не входят
     _undo(conn, actor_id, t, "move")
     conn.execute(
         "UPDATE tasks SET column_id = ?, position = ?, closed_at = ?, blocked_reason = ?, updated_at = ? "
@@ -1525,10 +1543,24 @@ def move_task(
     conn.execute("DELETE FROM reminders WHERE task_id = ? AND kind IN ('stale','blockedask')", (task_id,))
     freed: list[dict[str, Any]] = []
     if target["is_done"]:
+        _close_children(conn, task_id, actor_id)
         freed = _release_dependents(conn, task_id, actor_id)
         if t["recurrence"] is not None:
             _spawn_recurrence(conn, t)
     return get_task(conn, task_id), freed
+
+
+def _close_children(conn: sqlite3.Connection, task_id: int, actor_id: int) -> None:
+    """Закрыли родителя — открытые подзадачи закрываются вместе с ним."""
+    for ch in conn.execute(
+        "SELECT id FROM tasks WHERE parent_id = ? AND closed_at IS NULL AND archived_at IS NULL",
+        (int(task_id),),
+    ).fetchall():
+        conn.execute(
+            "UPDATE tasks SET closed_at = ?, updated_at = ? WHERE id = ?",
+            (now(), now(), int(ch["id"])),
+        )
+        _event(conn, int(ch["id"]), actor_id, "close", "закрыта вместе с родителем")
 
 
 def close_task(
@@ -2467,7 +2499,52 @@ def duplicate_task(conn: sqlite3.Connection, task_id: int, actor_id: int) -> dic
         "SELECT text FROM checks WHERE task_id = ? ORDER BY position", (int(task_id),)
     ):
         add_check(conn, new_id, str(row["text"]), actor_id)
+    for ch in children_of(conn, int(task_id)):
+        create_task(
+            conn,
+            board_id=int(src["board_id"]),
+            actor_id=actor_id,
+            title=str(ch["title"]),
+            parent_id=new_id,
+        )
     return get_task(conn, new_id)
+
+
+def create_subtask(
+    conn: sqlite3.Connection, parent_id: int, actor_id: int, title: str
+) -> dict[str, Any]:
+    """Подзадача: та же доска и колонка, что у родителя; исполнителя и срок наследует."""
+    parent = get_task(conn, parent_id)
+    return create_task(
+        conn,
+        board_id=int(parent["board_id"]),
+        actor_id=actor_id,
+        title=title,
+        column_id=int(parent["column_id"]),
+        parent_id=int(parent_id),
+        assignee_id=parent["assignee_id"],
+        priority=int(parent["priority"] or 1),
+    )
+
+
+def children_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE parent_id = ? ORDER BY position, id", (int(task_id),)
+    )
+    return [dict(r) for r in rows]
+
+
+def subtask_rollup(conn: sqlite3.Connection, task_id: int) -> dict[str, Any]:
+    """Сводка по подзадачам: сколько закрыто, какой труд свёрнут в родителя."""
+    kids = conn.execute(
+        "SELECT closed_at, planned_min, spent_min FROM tasks WHERE parent_id = ?", (int(task_id),)
+    ).fetchall()
+    return {
+        "total": len(kids),
+        "done": sum(1 for k in kids if k["closed_at"] is not None),
+        "planned_min": sum(int(k["planned_min"] or 0) for k in kids),
+        "spent_min": sum(int(k["spent_min"] or 0) for k in kids),
+    }
 
 
 def archived_tasks(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]:
@@ -3253,18 +3330,21 @@ def column_tasks(
     *,
     only_open: bool = True,
     include_archived: bool = False,
+    include_subtasks: bool = False,
 ) -> list[dict[str, Any]]:
     alive = " AND archived_at IS NULL" if not include_archived else ""
+    top = "" if include_subtasks else " AND parent_id IS NULL"
     if only_open:
         rows = conn.execute(
             "SELECT * FROM tasks WHERE column_id = ? AND closed_at IS NULL"
             + alive
+            + top
             + " ORDER BY position, id",
             (column_id,),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE column_id = ?" + alive + " ORDER BY position, id",
+            "SELECT * FROM tasks WHERE column_id = ?" + alive + top + " ORDER BY position, id",
             (column_id,),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -3276,18 +3356,21 @@ def board_tasks(
     *,
     only_open: bool = True,
     include_archived: bool = False,
+    include_subtasks: bool = False,
 ) -> list[dict[str, Any]]:
     alive = " AND archived_at IS NULL" if not include_archived else ""
+    top = "" if include_subtasks else " AND parent_id IS NULL"
     if only_open:
         rows = conn.execute(
             "SELECT * FROM tasks WHERE board_id = ? AND closed_at IS NULL"
             + alive
+            + top
             + " ORDER BY id",
             (board_id,),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE board_id = ?" + alive + " ORDER BY id",
+            "SELECT * FROM tasks WHERE board_id = ?" + alive + top + " ORDER BY id",
             (board_id,),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -3296,7 +3379,7 @@ def board_tasks(
 def next_task(conn: sqlite3.Connection, board_id: int, user_id: int) -> dict[str, Any] | None:
     row = conn.execute(
         "SELECT t.* FROM tasks t JOIN columns c ON c.id = t.column_id "
-        "WHERE t.board_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
+        "WHERE t.board_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL AND t.parent_id IS NULL "
         "AND c.kind IN ('backlog','queue') "
         "AND (t.assignee_id IS NULL OR t.assignee_id = ?) "
         "ORDER BY (t.assignee_id IS NOT NULL) DESC, t.priority DESC, "
@@ -3310,7 +3393,7 @@ def mine(conn: sqlite3.Connection, user_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT t.*, c.name AS column_name, c.kind AS column_kind "
         "FROM tasks t JOIN columns c ON c.id = t.column_id "
-        "WHERE t.assignee_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
+        "WHERE t.assignee_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL AND t.parent_id IS NULL "
         "ORDER BY t.priority DESC, (t.due_at IS NULL), t.due_at",
         (user_id,),
     ).fetchall()
@@ -3334,6 +3417,7 @@ def open_tasks_by(conn: sqlite3.Connection, area_id: int, user_id: int) -> list[
         "SELECT t.id, t.title, t.priority, t.due_at, c.name AS column_name FROM tasks t "
         "JOIN columns c ON c.id = t.column_id JOIN boards b ON b.id = t.board_id "
         "WHERE b.area_id = ? AND t.assignee_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
+        "AND t.parent_id IS NULL "
         "ORDER BY t.priority DESC, (t.due_at IS NULL), t.due_at",
         (int(area_id), int(user_id)),
     ).fetchall()
@@ -3360,7 +3444,8 @@ def stale_tasks(
     ts = ts or now()
     rows = conn.execute(
         "SELECT t.*, c.name AS column_name, c.wip_limit FROM tasks t JOIN columns c ON c.id = t.column_id "
-        "WHERE t.board_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL AND c.kind != 'done'",
+        "WHERE t.board_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL AND t.parent_id IS NULL "
+        "AND c.kind != 'done'",
         (board_id,),
     ).fetchall()
     out = []
@@ -3385,7 +3470,7 @@ def stale_alerts(
         "SELECT t.*, c.name AS column_name, b.name AS board_name, b.area_id "
         "FROM tasks t JOIN columns c ON c.id = t.column_id JOIN boards b ON b.id = t.board_id "
         "WHERE c.kind IN ('doing','review') AND t.closed_at IS NULL AND t.archived_at IS NULL "
-        "AND b.archived_at IS NULL AND t.updated_at < ? "
+        "AND t.parent_id IS NULL AND b.archived_at IS NULL AND t.updated_at < ? "
         "AND NOT EXISTS (SELECT 1 FROM reminders r WHERE r.task_id = t.id AND r.kind = 'stale') "
         "ORDER BY t.updated_at",
         (ts - int(days * 86400),),
@@ -3407,7 +3492,7 @@ def long_blocked(
         "SELECT t.*, b.name AS board_name "
         "FROM tasks t JOIN columns c ON c.id = t.column_id JOIN boards b ON b.id = t.board_id "
         "WHERE c.kind = 'blocked' AND t.closed_at IS NULL AND t.archived_at IS NULL "
-        "AND b.archived_at IS NULL AND t.updated_at < ? "
+        "AND t.parent_id IS NULL AND b.archived_at IS NULL AND t.updated_at < ? "
         "AND NOT EXISTS (SELECT 1 FROM reminders r WHERE r.task_id = t.id AND r.kind = 'blockedask') "
         "ORDER BY t.updated_at",
         (ts - int(days * 86400),),
@@ -3422,12 +3507,13 @@ def long_blocked(
 
 def export_rows(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]:
     out = []
-    for t in board_tasks(conn, board_id, only_open=False, include_archived=True):
+    for t in board_tasks(conn, board_id, only_open=False, include_archived=True, include_subtasks=True):
         d = dict(t)
         d["column"] = column(conn, int(t["column_id"]))["name"]
         d["assignee"] = display_name(conn, t["assignee_id"])
         d["labels"] = ",".join(labels_of(conn, int(t["id"])))
         d["priority"] = PRIO_LABEL[int(t["priority"])]
+        d["parent"] = t["parent_id"] or ""
         out.append(d)
     return out
 
@@ -3449,12 +3535,12 @@ def export_xlsx(conn: sqlite3.Connection, board_id: int, tz: str) -> bytes:
     sheet.title = "Задачи"
     header = [
         "№", "Задача", "Колонка", "Приоритет", "Исполнитель", "Тип", "Тема",
-        "Ярлыки", "Срок", "Оценка, мин", "Потрачено, мин", "Создана", "Закрыта", "Архив",
+        "Ярлыки", "Срок", "Оценка, мин", "Потрачено, мин", "Создана", "Закрыта", "Архив", "Родитель",
     ]
     sheet.append(header)
     for cell in sheet[1]:
         cell.font = Font(bold=True)
-    for t in board_tasks(conn, board_id, only_open=False, include_archived=True):
+    for t in board_tasks(conn, board_id, only_open=False, include_archived=True, include_subtasks=True):
         theme_row = (
             conn.execute("SELECT title FROM themes WHERE id = ?", (t["theme_id"],)).fetchone()
             if t["theme_id"] is not None
@@ -3475,9 +3561,10 @@ def export_xlsx(conn: sqlite3.Connection, board_id: int, tz: str) -> bytes:
             dt(t["created_at"]),
             dt(t["closed_at"]),
             "да" if t["archived_at"] is not None else "",
+            int(t["parent_id"]) if t["parent_id"] is not None else "",
         ])
-    widths = (5, 46, 12, 10, 16, 10, 16, 18, 17, 12, 14, 17, 17, 7)
-    for col, width in zip("ABCDEFGHIJKLMN", widths, strict=True):
+    widths = (5, 46, 12, 10, 16, 10, 16, 18, 17, 12, 14, 17, 17, 7, 10)
+    for col, width in zip("ABCDEFGHIJKLMNO", widths, strict=True):
         sheet.column_dimensions[col].width = width
 
     open_tasks = board_tasks(conn, board_id)
@@ -3553,7 +3640,7 @@ def ics_export(conn: sqlite3.Connection, board_id: int, tz: str) -> bytes:
         "CALSCALE:GREGORIAN",
         f"X-WR-CALNAME:{esc(name)}",
     ]
-    for t in board_tasks(conn, board_id):
+    for t in board_tasks(conn, board_id, include_subtasks=True):
         if t["due_at"] is None:
             continue
         due = datetime.fromtimestamp(int(t["due_at"]), UTC)
@@ -3660,7 +3747,7 @@ def tasks_done_on(
     rows = conn.execute(
         "SELECT t.* FROM tasks t "
         "WHERE t.board_id = ? AND t.closed_at IS NOT NULL "
-        "AND t.closed_at >= ? AND t.closed_at < ? AND t.archived_at IS NULL "
+        "AND t.closed_at >= ? AND t.closed_at < ? AND t.archived_at IS NULL AND t.parent_id IS NULL "
         "ORDER BY t.closed_at",
         (board_id, day_start, day_end),
     ).fetchall()

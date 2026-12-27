@@ -68,6 +68,7 @@ MY_COMMANDS = [
     BotCommand(command="edit", description="переименовать задачу: /edit 12 новое имя"),
     BotCommand(command="watch", description="следить за задачей: /watch 12"),
     BotCommand(command="helper", description="соисполнитель задачи: /helper 12 @anna"),
+    BotCommand(command="sub", description="подзадача: /sub 12 текст"),
     BotCommand(command="back", description="вернуть задачу выдавшему: /back 12 причина"),
     BotCommand(command="theme", description="тема задачи: /theme 12 Название"),
     BotCommand(command="themes", description="темы области: список с прогрессом"),
@@ -244,6 +245,7 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🗑 удалить", callback_data=f"rd:{t['id']}"),
         ]
     )
+    rows.append([InlineKeyboardButton(text="🧩 подзадача", callback_data=f"sb:{t['id']}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -291,7 +293,16 @@ def card_view(t: dict[str, Any]) -> str:
         accept=None if t.get("accept_by_id") is None else board.display_name(conn, int(t["accept_by_id"])),
         effort=_effort_line(t),
         type_name=board.type_of(conn, task_id),
+        parent_ref=_parent_ref(t),
+        subtasks=board.children_of(conn, task_id) or None,
     )
+
+
+def _parent_ref(t: dict[str, Any]) -> str | None:
+    if t.get("parent_id") is None:
+        return None
+    parent = board.get_task(st().conn, int(t["parent_id"]))
+    return f"#{int(parent['id'])} {parent['title']}"
 
 
 def _effort_line(t: Any) -> str | None:
@@ -1006,6 +1017,36 @@ async def cmd_helper(message: Message, bot: Bot, command: CommandObject) -> None
             )
 
     await mutate(message, bot, _helper_toggle, task_id)
+
+
+def _sub_hint() -> str:
+    return "/sub 12 текст — добавить подзадачу к #12 · /sub 12 — список подзадач"
+
+
+@router.message(Command("sub"))
+async def cmd_sub(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Подзадача: /sub 12 купить доступы — создать; /sub 12 — список."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    args = (command.args or "").split(None, 1)
+    if not args or not args[0].isdigit():
+        await message.answer(_sub_hint())
+        return
+    task_id, who = _id_of(args[0]), int(ctx.who.id)
+    title = (args[1] if len(args) > 1 else "").strip()
+    if not title:
+        kids = board.children_of(st().conn, task_id)
+        if not kids:
+            await message.answer(f"у #{task_id} подзадач нет — {_sub_hint()}")
+            return
+        lines = [f"🧩 подзадачи #{task_id}:"]
+        for s in kids:
+            mark = "✅" if s["closed_at"] is not None else "⬜"
+            lines.append(f"{mark} #{int(s['id'])} {render.esc(str(s['title']))}")
+        await message.answer("\n".join(lines))
+        return
+    await mutate(message, bot, lambda: board.create_subtask(st().conn, task_id, who, title), task_id)
 
 
 @router.message(Command("back"))
@@ -1819,6 +1860,16 @@ async def _block_note_text(message: Message, bot: Bot, chat_id: int, action: str
     await message.answer(f"причина #{task_id} обновлена", reply_markup=menu_main())
 
 
+async def _sub_text(message: Message, bot: Bot, chat_id: int, action: str, text: str) -> None:
+    """Ответ на вопрос «как назвать подзадачу?» с кнопки 🧩."""
+    task_id = int(action.split(":", 1)[1])
+    flow_clear(chat_id)
+    if text.lower() in ("отмена", "cancel", "/cancel"):
+        await message.answer("отменил", reply_markup=menu_main())
+        return
+    await run_command(message, bot, "sub", f"{task_id} {text}")
+
+
 @router.message(Command("est"))
 async def cmd_est(message: Message, bot: Bot, command: CommandObject) -> None:
     """Оценка: /est 12 2ч · /est 12 нет."""
@@ -2247,7 +2298,8 @@ async def cmd_export(message: Message, command: CommandObject) -> None:
     if ctx is None:
         return
     rows = board.export_rows(st().conn, ctx.board_id)
-    fields = ("id", "title", "column", "priority", "assignee", "labels", "due_at", "created_at", "closed_at")
+    fields = ("id", "title", "column", "priority", "assignee", "labels", "due_at", "parent",
+              "created_at", "closed_at")
     fmt = (command.args or "").strip().lower()
     if fmt == "json":
         data = json.dumps(rows, ensure_ascii=False, indent=1, default=str).encode("utf-8")
@@ -3352,6 +3404,10 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
                 copy = board.duplicate_task(st().conn, task_id, who)
             await push_feeds(bot, ctx.board_id)
             await cb.answer(f"копия #{int(copy['id'])} уже в очереди")
+        elif head == "sb":
+            flow_set(chat_id, f"sbn:{task_id}")
+            await bot.send_message(chat_id, f"как назвать подзадачу #{task_id}? (или «отмена»)")
+            await cb.answer("ждём название")
         else:
             await cb.answer("не понимаю эту кнопку")
     except board.BoardError as exc:
@@ -4098,6 +4154,9 @@ async def on_text(message: Message, bot: Bot) -> None:
         return
     if str(row["action"]).startswith("bkn:"):
         await _back_text(message, bot, chat_id, str(row["action"]), text)
+        return
+    if str(row["action"]).startswith("sbn:"):
+        await _sub_text(message, bot, chat_id, str(row["action"]), text)
         return
     if str(row["action"]).startswith("bqn:"):
         await _block_note_text(message, bot, chat_id, str(row["action"]), text)
@@ -5117,6 +5176,7 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "due": cmd_due,
     "assign": cmd_assign,
     "helper": cmd_helper,
+    "sub": cmd_sub,
     "back": cmd_back,
     "ask": cmd_ask,
     "block": cmd_block,

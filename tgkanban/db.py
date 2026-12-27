@@ -634,8 +634,16 @@ CREATE TABLE IF NOT EXISTS watchers (
 );
 """
 
+# v10: подзадачи — мелкая работа под родительской задачей. На доске, в сводках
+# и загрузке считается только родитель: труд и статусы детей сворачиваются в него.
+_V10 = """
+ALTER TABLE tasks ADD COLUMN parent_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7), (8, _V8), (9, _V9),
+    (10, _V10),
 )
 
 

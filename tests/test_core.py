@@ -18,6 +18,7 @@ from tgkanban.board import (
     NotFound,
     WipLimit,
     accept_invite,
+    active_count,
     add_area_member,
     add_check,
     add_default_columns,
@@ -41,6 +42,7 @@ from tgkanban.board import (
     bosses_of,
     check_api_key,
     checks_of,
+    children_of,
     close_task,
     close_theme,
     column,
@@ -50,6 +52,7 @@ from tgkanban.board import (
     create_board,
     create_from_template,
     create_label,
+    create_subtask,
     create_task,
     create_team,
     create_theme,
@@ -105,6 +108,7 @@ from tgkanban.board import (
     open_tasks_by,
     parse_import,
     participants_of,
+    pick_column,
     rebind_chat,
     recurrence_catchup,
     remove_helper,
@@ -140,6 +144,7 @@ from tgkanban.board import (
     share_view,
     stale_alerts,
     stale_tasks,
+    subtask_rollup,
     tasks_done_on,
     tasks_in_progress,
     team_role,
@@ -189,11 +194,12 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 9
+    assert schema_version(conn) == 10
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "planned_min" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    assert "parent_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "accept_by_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "guest_token" in [r[1] for r in conn.execute("PRAGMA table_info(boards)")]
     assert "due_at" in [r[1] for r in conn.execute("PRAGMA table_info(themes)")]
@@ -1515,3 +1521,49 @@ def test_helper_not_assignee_and_area_member(conn):
             add_helper(conn, int(t["id"]), ROOT, ANNA)  # это и так ответственный
         with pytest.raises(BadInput):
             add_helper(conn, int(t["id"]), ROOT, 999)  # нет такого в области
+
+
+def test_subtasks_rollup_into_parent(conn):
+    with tx(conn):
+        parent = create_task(conn, board_id=BOARD, actor_id=ROOT, title="релиз", assignee_id=ANNA)
+        pid = int(parent["id"])
+        s1 = create_subtask(conn, pid, ROOT, "собрать логи")
+        s2 = create_subtask(conn, pid, ROOT, "прогнать тесты")
+    assert [int(t["id"]) for t in board_tasks(conn, BOARD)] == [pid]  # на доске — только родитель
+    assert [int(s["id"]) for s in children_of(conn, pid)] == [int(s1["id"]), int(s2["id"])]
+    assert int(get_task(conn, int(s1["id"]))["assignee_id"]) == ANNA  # исполнителя наследует
+    roll = subtask_rollup(conn, pid)
+    assert roll == {"total": 2, "done": 0, "planned_min": 0, "spent_min": 0}
+    with tx(conn):
+        close_task(conn, int(s1["id"]), ROOT)
+        add_spent(conn, int(s2["id"]), ROOT, 30)
+    roll = subtask_rollup(conn, pid)
+    assert roll["done"] == 1
+    assert roll["spent_min"] == 30
+    assert lifecycle.workload(conn, ANNA, 5, NOW)["open"] == 1  # дети не удваивают загрузку
+    with tx(conn):
+        close_task(conn, pid, ROOT)  # закрыли родителя — дети закрылись вместе с ним
+    assert get_task(conn, int(s2["id"]))["closed_at"] is not None
+
+
+def test_subtask_single_level_and_duplicate_keeps_kids(conn):
+    with tx(conn):
+        p = create_task(conn, board_id=BOARD, actor_id=ROOT, title="родитель")
+        c = create_subtask(conn, int(p["id"]), ROOT, "ребёнок")
+        with pytest.raises(BadInput):
+            create_subtask(conn, int(c["id"]), ROOT, "внук")  # вложенность только в один уровень
+    with tx(conn):
+        copy = duplicate_task(conn, int(p["id"]), ROOT)
+    kids = children_of(conn, int(copy["id"]))
+    assert [str(k["title"]) for k in kids] == ["ребёнок"]
+
+
+def test_subtasks_ignore_wip_limits(conn):
+    with tx(conn):
+        doing = pick_column(conn, BOARD, "doing")
+        set_wip(conn, BOARD, "doing", 1, ROOT)
+        first = create_task(conn, board_id=BOARD, actor_id=ROOT, title="первая", column_ref="doing")
+        with pytest.raises(WipLimit):
+            create_task(conn, board_id=BOARD, actor_id=ROOT, title="вторая", column_ref="doing")
+        create_subtask(conn, int(first["id"]), ROOT, "подзадача в забитой колонке")
+    assert active_count(conn, int(doing["id"])) == 1
