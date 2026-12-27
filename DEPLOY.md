@@ -203,10 +203,11 @@ tailscale funnel status
 Рабочий вариант на MSI с 27.12.2026: Funnel включён для узла `msi`
 (`tailscale status --json` → capabilities содержат `funnel`),
 `tailscale funnel --bg 8787` поднят, конфиг serve переживает перезагрузку;
-в `.env` стоит `TGKANBAN_WEB_URL=https://msi.tail8f857b.ts.net`. Наружу торчит
-только пустой HTML — данные за подписью initData. Если борд решат сканировать
-(в логе уже видны leakix/ClaudeBot), это безопасно: `/api/web/data` без подписи
-отдаёт 401.
+в `.env` стоит `TGKANBAN_WEB_URL=https://tgkanban-board.tgkanban.workers.dev`
+(публичный вход через Worker, см. вариант 3; сам Funnel — его origin). Наружу
+торчит только пустой HTML — данные за подписью initData. Если борд решат
+сканировать (в логе уже видны leakix/ClaudeBot), это безопасно: `/api/web/data`
+без подписи отдаёт 401.
 
 ### Вариант 2 — Cloudflare Tunnel (cloudflared)
 
@@ -218,21 +219,49 @@ data\cloudflared.exe service install <TOKEN>                  # как серв�
 
 Что проверено на живом месте (27.12.2026, MSI):
 
-- `service install <token>` ставит сервис `cloudflared` (Automatic); токен и
-  `config.yml` — в `C:\ProgramData\cloudflared\`. Сервис сам читает
-  `config.yml`, флаг `--config` в `tunnel run` этой версией **не принимается**
-  (`flag provided but not defined: -config`), `--no-autoupdate` и `--metrics`
-  тоже не принимаются в позиции после `run`.
-- Из под `SYSTEM` именованный туннель соединяется с краем Cloudflare напрямую
-  (198.41.200.x:7844), INCY-прокси не нужен.
-- Быстрый туннель (`tunnel --url …`) на MSI **не поднялся**: запрос к
-  `api.trycloudflare.com` уходит в таймаут — путь к этому хосту с MSI лежит.
-  Именованный туннель при этом работает, но публичный хостнейм живёт только в
-  дашборде Cloudflare (туннель → Configure → Add a public hostname,
-  `http://localhost:8787`) — в токене его нет.
-- Имя хостнейма видно в дашборде по ссылке
-  `https://one.dash.cloudflare.com/<account_id>/networks/tunnels/<tunnel_uuid>`.
-- Проверка снаружи: `GET /` отдаёт HTML, `GET /api/web/data` без подписи → 401.
+- cloudflared 2026.12 сильно переписан: `tunnel <флаги> run <id>` — глобальные
+  флаги (`--config`, `--no-prechecks`) должны стоять **до** `run`, иначе CLI
+  печатает help; `service install` без токена ставит «agent service», который
+  туннель из `config.yml` не поднимает. Рабочая команда коннектора:
+  `cloudflared.exe tunnel --config C:\ProgramData\cloudflared\config.yml --no-prechecks run <tunnel-uuid>`
+  (в задаче планировщика `tgkanban-cf-tunnel`). Под SYSTEM precheck падает, а с
+  `--no-prechecks` коннектор поднимается (QUIC или HTTP/2 — на практике
+  зарегистрировались 4 соединения, `proxy-url: socks5://127.0.0.1:10808` в
+  `config.yml`).
+- Удалённый ingress туннеля (без него Worker не может ходить в
+  `<uuid>.<acct>.cfargotunnel.com` — DNS-ошибка 530) API-токеном **не
+  настраивается**: `PUT /tunnels/<id>/configuration` → 10405 «Method not allowed
+  for this authentication scheme»; в cloudflared 2026.12 команды
+  `update configuration` больше нет. В дашборде ingress живёт в Zero Trust
+  (`one.dash…/networks/tunnels`), а активация Zero Trust Free требует карту в
+  аккаунте. Credentials-файл для локального режима восстанавливается из токена
+  коннектора (base64 JSON полей a/t/s → `grinders.json` без BOM).
+- Именованный туннель `grinders` (`891905ab-381e-423d-8a78-4fcb933ed9e6`) и
+  задача `tgkanban-cf-tunnel` оставлены как заготовка: если в аккаунт добавят
+  карту и настройат ingress, борд можно перевести на него.
+
+### Вариант 3 — Cloudflare Worker + Funnel (боевой с 27.12.2026)
+
+Публичный вход: `https://tgkanban-board.tgkanban.workers.dev` — Cloudflare
+Worker (бесплатный лимит 100k запросов/день) проксирует всё в Funnel
+`https://msi.tail8f857b.ts.net`. Смысл: у пользователей бота нет Tailscale, а
+edge Cloudflare проходима из мобильных сетей лучше, чем ts.net. Скрипт —
+`tgkanban/web/cf_worker.js`; путь проверен снаружи: `/` → 200 HTML,
+`/api/web/data` → 401, `/__health` → ok.
+
+Управление (нужен API-токен с Account/Workers Scripts/Edit, ключ в заметке
+Joplin «tgkanban — перенос на MSI»):
+
+```powershell
+# redeploy Worker — multipart PUT (см. шапку cf_worker.js);
+# ВАЖНО: маршрут workers.dev для скрипта включается ТОЛЬКО в дашборде
+# (Workers & Pages → tgkanban-board → Domains → «Production Worker URL»),
+# API-токен его не включает (10405).
+```
+
+Если Worker или его маршрут отвалятся, быстрый фолбэк — вернуть в `.env`
+`TGKANBAN_WEB_URL=https://msi.tail8f857b.ts.net` (борд работает напрямую от
+Funnel, но доступность из мобильных сетей хуже).
 
 ## Заметка для агента (OpenCode)
 

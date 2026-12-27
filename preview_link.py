@@ -59,8 +59,9 @@ def main() -> None:
         }
         digest = sign(token, payload)
         tma = urlencode({**payload, "hash": digest})
-        # funnel слушает только 443, поэтому для ts.net — https без порта
-        base = f"https://{host}" if host.endswith("ts.net") else f"http://{host}:{port}"
+        # funnel/worker слушают только 443, поэтому для ts.net и workers.dev — https без порта
+        public = host.endswith("ts.net") or host.endswith("workers.dev")
+        base = f"https://{host}" if public else f"http://{host}:{port}"
         out.append(f"{row['username']}\t{base}/?tma={quote_plus(tma)}")
     Path("preview_links.txt").write_text("\n".join(out), encoding="utf-8")
     print(f"ok: {len(out)} ссылок в preview_links.txt")
