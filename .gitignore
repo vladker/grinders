@@ -21,3 +21,5 @@ backups/
 .pi/fabric/
 .pi/loops/
 .env.test
+# ссылки с подписанным initData — это временный ключ доступа
+preview_links.txt
