@@ -76,3 +76,7 @@
   последующих деплоев.
 - Установка/команды/устройство бота — `tgkanban/README.md`.
 - Бот: `@kanban_grinders_bot`. Один токен = один поллер (иначе `409 Conflict`).
+- UI-работы над веб-бордом (`tgkanban/web/`): консультироваться с библиотекой
+  референсов `Documents/vibelab/open-ui` — рабочий цикл в её `AI.md`, поиск по
+  `browse/tag-*.md` (например `drag`, `bottom-sheet`, `card`, `modal`) и
+  `guides/index.json`; в отчёте о коммите указывать использованные section IDs.

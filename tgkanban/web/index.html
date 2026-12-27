@@ -6,101 +6,149 @@
 <title>борд · tgkanban</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-/* основа — тёмная палитра Linear: #151517 / #28282B / #F5F5F5 */
+/* копия Trello: канвас #0079bf, списки #ebecf0, карточки #fff, чернила #172b4d */
 :root{
-  --bg:#151517; --surface:#28282B; --card:#1E1F22; --line:#3A3B40;
-  --text:#F5F5F5; --muted:#9B9DA4; --accent:#5E6AD2;
-  --p-low:#7A8699; --p-high:#F0A24B; --p-crit:#F0614C;
-  --ok:#4CAF76; --late:#F0614C; --soon:#F0A24B;
-  --r:10px;
+  --canvas:#0079bf; --list:#ebecf0; --card:#ffffff;
+  --ink:#172b4d; --sub:#5e6c84; --faint:#7a869a; --line:#d6dae2;
+  --danger:#bf2600; --ok:#61bd4f; --accent:#0079bf;
+  --shadow:0 1px 2px rgba(9,30,66,.18);
+  --r:8px;
 }
 *{box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent}
 html,body{height:100%}
 body{
-  background:var(--bg); color:var(--text);
+  background:var(--canvas);
+  background-image:radial-gradient(1300px 900px at 18% -10%, #2d8fd0, var(--canvas) 70%);
+  color:var(--ink); overscroll-behavior:none; -webkit-font-smoothing:antialiased;
   font:15px/1.45 -apple-system,"Segoe UI",Roboto,system-ui,sans-serif;
-  overscroll-behavior:none; -webkit-font-smoothing:antialiased;
 }
+button{font:inherit; color:inherit; background:none; border:none; cursor:pointer}
+svg{width:13px; height:13px; flex:none; stroke:currentColor; fill:none;
+  stroke-width:2; stroke-linecap:round; stroke-linejoin:round}
 header{
-  position:sticky; top:0; z-index:5; padding:calc(10px + env(safe-area-inset-top)) 16px 8px;
-  background:linear-gradient(var(--bg) 75%,transparent);
+  position:sticky; top:0; z-index:5; display:flex; align-items:center; gap:10px;
+  padding:calc(10px + env(safe-area-inset-top)) 14px 10px; color:#fff;
 }
-.crumb{font-size:11.5px; color:var(--muted); letter-spacing:.04em; text-transform:uppercase}
-.pick{display:flex; align-items:center; gap:7px; margin-top:2px; cursor:pointer}
-.pick h1{font-size:20px; font-weight:700}
-.pick .chev{width:18px; height:18px; border-radius:5px; background:var(--surface);
-  display:grid; place-items:center; color:var(--muted); font-size:11px}
-.me{position:absolute; right:16px; top:calc(14px + env(safe-area-inset-top));
-  font-size:12px; color:var(--muted)}
+.crumb{font-size:12px; color:rgba(255,255,255,.75); letter-spacing:.03em; position:absolute;
+  top:calc(8px + env(safe-area-inset-top)); left:15px}
+.pick{display:flex; align-items:center; gap:7px; cursor:pointer; margin-top:12px}
+.pick h1{font-size:17px; font-weight:700; text-shadow:0 1px 1px rgba(9,30,66,.3)}
+.pick .chev{width:26px; height:26px; border-radius:6px; background:rgba(255,255,255,.24);
+  display:grid; place-items:center; color:#fff}
+.me{margin-left:auto; margin-top:12px}
 main{
   display:flex; gap:12px; align-items:flex-start; overflow-x:auto; overflow-y:hidden;
-  padding:4px 16px calc(16px + env(safe-area-inset-bottom)); height:calc(100vh - 76px);
-  scroll-snap-type:x proximity; scrollbar-width:none;
+  padding:2px 12px calc(12px + env(safe-area-inset-bottom)); height:calc(100vh - 60px);
+  scrollbar-width:none;
 }
 main::-webkit-scrollbar{display:none}
-.lane{flex:0 0 min(84vw,330px); scroll-snap-align:start; max-height:100%;
-  display:flex; flex-direction:column}
-.lane-h{display:flex; align-items:center; gap:7px; padding:6px 4px; font-size:13px;
-  font-weight:600; color:var(--muted); position:sticky; top:0}
-.lane-h .n{margin-left:auto; font-size:11.5px; padding:1px 7px; border-radius:99px;
-  background:var(--surface); color:var(--muted)}
-.lane-h .n.over{color:var(--late)}
-.cards{display:flex; flex-direction:column; gap:8px; overflow-y:auto; padding:2px 1px 12px;
-  scrollbar-width:thin; scrollbar-color:var(--line) transparent}
+/* список = колонка, 272px как в Trello */
+.list{flex:0 0 272px; max-height:100%; display:flex; flex-direction:column;
+  background:var(--list); border-radius:12px; box-shadow:var(--shadow)}
+.list-h{display:flex; align-items:center; gap:6px; padding:10px 12px 6px; flex:none}
+.list-h .dot{width:8px; height:8px; border-radius:99px; flex:none}
+.list-h h2{font-size:14px; font-weight:600; color:var(--ink); overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap}
+.list-h .n{margin-left:auto; font-size:11.5px; font-weight:600; color:var(--sub);
+  background:#d6dae2; border-radius:99px; padding:1px 8px; flex:none}
+.list-h .n.over{background:#fde7e3; color:var(--danger)}
+.cards{display:flex; flex-direction:column; gap:8px; overflow-y:auto; padding:2px 8px 10px;
+  scrollbar-width:thin; scrollbar-color:#b3bac5 transparent}
 .card{
-  background:var(--card); border:1px solid var(--line); border-left:3px solid var(--pc,transparent);
-  border-radius:var(--r); padding:10px 12px; cursor:pointer;
-  transition:transform .15s cubic-bezier(.2,.8,.3,1), background .15s;
+  background:var(--card); border-radius:var(--r); box-shadow:var(--shadow);
+  padding:8px 10px 6px; cursor:pointer; color:var(--ink);
+  transition:transform .15s cubic-bezier(.2,.8,.3,1), box-shadow .15s;
 }
-.card:active{transform:scale(.98); background:var(--surface)}
-.card .t{font-size:14.5px; font-weight:550}
-.card .id{color:var(--muted); font-weight:400; font-size:12.5px; margin-right:5px}
-.card .meta{display:flex; flex-wrap:wrap; gap:4px 10px; margin-top:7px;
-  font-size:12px; color:var(--muted)}
-.m{white-space:nowrap}
-.m.late{color:var(--late)} .m.soon{color:var(--soon)} .m.blk{color:var(--late)}
-.m.ok{color:var(--ok)}
-.m .lb{color:var(--accent)}
-.empty{padding:14px 4px; font-size:13px; color:var(--muted)}
-/* bottom sheet — как в Linear (shots/1627): выезжает снизу, жест вниз закрывает */
-.backdrop{position:fixed; inset:0; background:rgba(0,0,0,.55); opacity:0; pointer-events:none;
-  transition:opacity .25s ease; z-index:9}
-.backdrop.on{opacity:1; pointer-events:auto}
-.sheet{
-  position:fixed; left:0; right:0; bottom:0; z-index:10; max-height:84vh; display:flex; flex-direction:column;
-  background:var(--surface); border-radius:16px 16px 0 0;
+.card:hover{box-shadow:0 2px 5px rgba(9,30,66,.25)}
+.card:active{transform:scale(.98)}
+.card.blk{box-shadow:inset 3px 0 0 #eb5a46, var(--shadow)}
+.labs{display:flex; flex-wrap:wrap; gap:4px; margin-bottom:5px}
+.lb{height:16px; border-radius:4px; padding:0 8px; font-size:11.5px; font-weight:600;
+  color:rgba(9,30,66,.8); display:inline-grid; place-items:center; line-height:1}
+.t{font-size:14px; overflow-wrap:anywhere}
+.t .id{color:var(--faint); font-weight:400; font-size:12.5px; margin-right:4px}
+.meta{display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; margin-top:7px;
+  font-size:12px; color:var(--sub)}
+.m{display:inline-flex; align-items:center; gap:4px; white-space:nowrap}
+.m.late{color:var(--danger); font-weight:700}
+.m.blk{color:var(--danger)}
+.bar{height:4px; border-radius:99px; background:#d6dae2; margin:6px 0 0; overflow:hidden}
+.bar i{display:block; height:100%; background:var(--accent); border-radius:99px}
+.bar i.ok{background:var(--ok)}
+.av{width:24px; height:24px; border-radius:99px; background:#5e6c84; color:#fff;
+  font-size:10.5px; font-weight:700; display:grid; place-items:center; flex:none;
+  margin-left:auto}
+.empty{padding:14px 6px; font-size:13px; color:var(--faint)}
+/* модальная карточка: desktop — центр, mobile — на весь экран (как в Trello) */
+.ov{position:fixed; inset:0; z-index:9; display:none; place-items:center; padding:24px;
+  background:rgba(9,30,66,.56)}
+.ov.on{display:grid}
+.dlg{width:min(760px,94vw); max-height:92dvh; overflow-y:auto; background:#f7f8fa;
+  border-radius:12px; box-shadow:0 8px 24px rgba(9,30,66,.4); color:var(--ink)}
+.dlg-h{position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:8px;
+  padding:10px 14px; background:#f7f8fa; border-bottom:1px solid var(--line)}
+.dlg-h .x{width:28px; height:28px; border-radius:6px; color:var(--sub); font-size:15px}
+.dlg-h .x:hover{background:#e3e6ea}
+.dlg-h .cid{font-size:13px; color:var(--faint)}
+.dlg-in{display:grid; grid-template-columns:1fr 216px; gap:0}
+.dlg-main{padding:14px 16px 24px; min-width:0}
+.dlg h2{font-size:19px; font-weight:600; margin:10px 0 2px; overflow-wrap:anywhere}
+.dlg .subhead{font-size:12.5px; color:var(--faint)}
+.banner{margin:10px 0 0; padding:8px 10px; border-radius:6px; background:#fde7e3;
+  color:var(--danger); font-size:13px}
+.desc{font-size:14px; margin:14px 0; white-space:pre-wrap; overflow-wrap:anywhere}
+.blk{background:#fff; border-radius:8px; box-shadow:var(--shadow); padding:10px 12px; margin:12px 0}
+.blk h3{font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.04em;
+  color:var(--sub); margin-bottom:8px; display:flex; gap:6px; align-items:center}
+.item{display:flex; gap:8px; align-items:flex-start; font-size:14px; padding:4px 0}
+.item .box{width:16px; height:16px; border-radius:4px; border:2px solid #8c9bab; flex:none;
+  margin-top:2px; display:grid; place-items:center; font-size:10px; color:#fff}
+.item .box.on{background:var(--accent); border-color:var(--accent)}
+.item.done .txt{color:var(--faint); text-decoration:line-through}
+.act{display:flex; gap:10px; padding:9px 0; border-top:1px solid var(--line); font-size:13.5px}
+.act .av2{width:30px; height:30px; border-radius:99px; background:#5e6c84; color:#fff;
+  font-size:11px; font-weight:700; display:grid; place-items:center; flex:none}
+.act .who{font-size:12.5px; color:var(--sub); margin-bottom:3px}
+.act .body{white-space:pre-wrap; overflow-wrap:anywhere}
+.side{padding:14px 14px 24px; border-left:1px solid var(--line)}
+.side h3{font-size:12px; font-weight:700; color:var(--sub); margin:0 0 6px}
+.srow{display:flex; gap:8px; align-items:flex-start; font-size:13.5px; padding:6px 0;
+  color:var(--ink); overflow-wrap:anywhere}
+.srow svg{margin-top:3px; color:var(--sub)}
+.sbtn{display:flex; align-items:center; gap:8px; width:100%; text-align:left;
+  padding:7px 8px; border-radius:6px; font-size:13.5px; color:var(--ink)}
+.sbtn:disabled{color:var(--faint); cursor:default}
+.sbtn:not(:disabled):hover{background:#eef1f4}
+.side .grp{margin-top:16px}
+/* борд-пикер — bottom sheet, палитра Trello (референс open-ui tag-bottom-sheet) */
+.picker{position:fixed; left:0; right:0; bottom:0; z-index:10; max-height:70dvh;
+  background:var(--list); border-radius:16px 16px 0 0; box-shadow:0 -6px 24px rgba(9,30,66,.35);
   transform:translateY(102%); transition:transform .32s cubic-bezier(.32,.72,0,1);
-  padding-bottom:env(safe-area-inset-bottom);
-}
-.sheet.on{transform:translateY(0)}
-.grab{width:36px; height:4px; border-radius:99px; background:var(--line); margin:8px auto 2px; flex:none}
-.sheet-body{overflow-y:auto; padding:8px 18px 24px}
-.sheet h2{font-size:17px; margin-bottom:2px; padding-right:8px}
-.sheet .sub{font-size:12.5px; color:var(--muted); margin-bottom:14px}
-.row{display:flex; gap:8px; font-size:14px; padding:5px 0; border-bottom:1px solid #2F3033}
-.row:last-child{border-bottom:none}
-.row .k{flex:none; width:104px; color:var(--muted); font-size:13px}
-.row .v{min-width:0; overflow-wrap:anywhere}
-.desc{font-size:14px; color:#D6D7DB; margin:12px 0; white-space:pre-wrap; overflow-wrap:anywhere}
-.note{font-size:13.5px; color:#D6D7DB; background:#212226; border:1px solid var(--line);
-  border-radius:8px; padding:8px 10px; margin:6px 0}
-.note b{color:var(--muted); font-weight:500; font-size:12px; display:block; margin-bottom:2px}
-h3.sec{font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted);
-  margin:16px 0 6px}
-.pickrow{display:flex; align-items:center; gap:10px; padding:12px 4px; font-size:15px;
-  border-bottom:1px solid #2F3033; cursor:pointer}
-.pickrow .area{margin-left:auto; font-size:12px; color:var(--muted)}
-.pickrow.cur{color:var(--accent)}
-.state{position:fixed; inset:0; display:none; place-items:center; z-index:20; background:var(--bg);
-  text-align:center; padding:32px}
+  padding:8px 0 calc(10px + env(safe-area-inset-bottom))}
+.picker.on{transform:translateY(0)}
+.grab{width:36px; height:4px; border-radius:99px; background:#b3bac5; margin:2px auto 8px}
+.picker h2{font-size:15px; padding:0 16px 8px; color:var(--sub)}
+.pickrow{display:flex; align-items:center; gap:10px; padding:12px 16px; font-size:15px;
+  color:var(--ink); background:var(--list); border-top:1px solid #dcdfe4; cursor:pointer}
+.pickrow.cur{color:var(--accent); font-weight:700}
+.pickrow .area{margin-left:auto; font-size:12px; color:var(--faint)}
+.state{position:fixed; inset:0; display:none; place-items:center; z-index:20;
+  background:var(--canvas); text-align:center; padding:32px; color:#fff}
 .state .box{max-width:340px}
 .state h2{font-size:17px; margin-bottom:8px}
-.state p{font-size:13.5px; color:var(--muted)}
-.state a{color:var(--accent)}
-.skel{height:74px; border-radius:var(--r); background:linear-gradient(100deg,var(--card) 40%,var(--surface) 50%,var(--card) 60%);
-  background-size:200% 100%; animation:sh 1.2s infinite linear; margin-bottom:8px}
+.state p{font-size:13.5px; color:rgba(255,255,255,.85)}
+.state a{color:#cde6ff}
+.skel{height:60px; border-radius:var(--r); background:#fff; opacity:.9; margin-bottom:8px;
+  background-image:linear-gradient(100deg,#fff 40%,#f0f2f5 50%,#fff 60%);
+  background-size:200% 100%; animation:sh 1.2s infinite linear}
 @keyframes sh{to{background-position:-200% 0}}
-@media (prefers-reduced-motion:reduce){.sheet,.backdrop,.card{transition:none}}
+@media (max-width:720px){
+  .ov{padding:0}
+  .dlg{width:100%; max-width:none; height:100dvh; max-height:100dvh; border-radius:0}
+  .dlg-in{grid-template-columns:1fr}
+  .side{border-left:none; border-bottom:1px solid var(--line); order:-1}
+}
+@media (prefers-reduced-motion:reduce){.card,.picker{transition:none}}
 </style>
 </head>
 <body>
@@ -111,23 +159,57 @@ h3.sec{font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var
 </header>
 <main id="lanes"></main>
 
-<div class="backdrop" id="backdrop"></div>
-<section class="sheet" id="sheet" aria-hidden="true">
+<div class="ov" id="ov">
+  <div class="dlg" id="dlg" role="dialog" aria-modal="true">
+    <div class="dlg-h">
+      <button class="x" id="dlg-x" aria-label="закрыть">✕</button>
+      <span class="cid" id="dlg-cid"></span>
+    </div>
+    <div id="dlg-body"></div>
+  </div>
+</div>
+
+<div class="picker" id="picker" aria-hidden="true">
   <div class="grab"></div>
-  <div class="sheet-body" id="sheet-body"></div>
-</section>
+  <h2>сменить борд</h2>
+  <div id="picker-body"></div>
+</div>
 
 <div class="state" id="state"><div class="box" id="state-box"></div></div>
 
 <script>
 const tg = window.Telegram && Telegram.WebApp ? Telegram.WebApp : null;
-if (tg) { tg.ready(); try { tg.setHeaderColor('#151517'); tg.setBackgroundColor('#151517'); } catch(e){} }
+if (tg) { tg.ready(); try { tg.setHeaderColor('#026AA8'); tg.setBackgroundColor('#0079BF'); } catch(e){} }
 const haptic = (style) => { try { if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred(style||'light'); } catch(e){} };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = ts => ts ? new Date(ts*1000).toLocaleDateString('ru-RU',{day:'2-digit',month:'short'}) : '';
-const PRIO_COLOR = ['var(--p-low)','transparent','var(--p-high)','var(--p-crit)'];
-const KIND_DOT = {backlog:'#6E7178', queue:'#5E6AD2', doing:'#F0A24B', blocked:'#F0614C', review:'#9B7BD4', done:'#4CAF76'};
+const fmtFull = ts => ts ? new Date(ts*1000).toLocaleString('ru-RU') : '';
+const initials = name => String(name||'?').trim().split(/\s+/).map(w=>w[0]).slice(0,2).join('').toUpperCase();
+
+// палитра меток Trello, цвет закрепляется за именем (детерминированно)
+const LABEL_COLORS = ['#61bd4f','#f2d600','#ff9f1a','#eb5a46','#0079bf','#ff78cb','#a864a8','#00c2e0','#8790a3'];
+const labelColor = name => {
+  let h = 0; for (const c of String(name)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return LABEL_COLORS[h % LABEL_COLORS.length];
+};
+const PRIO = {2:{c:'#ff9f1a'}, 3:{c:'#eb5a46'}};
+const KIND_DOT = {backlog:'#8c9bab', queue:'#0079bf', doing:'#ff9f1a', blocked:'#eb5a46', review:'#a864a8', done:'#61bd4f'};
+
+const ICON = {
+  cal:'<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M8 3v4M16 3v4M3 10h18"/></svg>',
+  check:'<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="m8 12 3 3 5-6"/></svg>',
+  sub:'<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 10h8M8 15h5"/></svg>',
+  chat:'<svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 21l1.9-5.4A8 8 0 1 1 21 12z"/></svg>',
+  users:'<svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/></svg>',
+  flag:'<svg viewBox="0 0 24 24"><path d="M5 21V4M5 4h13l-2.5 4L18 12H5"/></svg>',
+  ban:'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m5.5 5.5 13 13"/></svg>',
+  person:'<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
+  list:'<svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>',
+  tag:'<svg viewBox="0 0 24 24"><path d="M20 13.5 13.5 20a2 2 0 0 1-2.8 0L4 13.3a2 2 0 0 1-.6-1.5V5a1 1 0 0 1 1-1h6.8a2 2 0 0 1 1.5.6l7.3 7.2a2 2 0 0 1 0 1.7z"/><circle cx="8" cy="8" r="1"/></svg>',
+  move:'<svg viewBox="0 0 24 24"><path d="M5 12h14M13 5l7 7-7 7"/></svg>',
+  archive:'<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></svg>',
+};
 
 async function api(path, params) {
   const q = new URLSearchParams(params||{});
@@ -145,19 +227,29 @@ function showError(err) {
   $('state').style.display = 'grid';
 }
 
+function labsHtml(labels) {
+  return labels.length ? `<div class="labs">${labels.map(l=>
+    `<span class="lb" style="background:${labelColor(l)}">${esc(l)}</span>`).join('')}</div>` : '';
+}
+
 function cardHtml(t) {
   const m = [];
-  if (t.assignee) m.push(`<span class="m">👤 ${esc(t.assignee)}</span>`);
-  if (t.due_at) m.push(`<span class="m ${t.late?'late':'soon'}">⏰ ${fmt(t.due_at)}</span>`);
-  if (t.blocked) m.push(`<span class="m blk">⛔ ${esc(t.blocked.slice(0,40))}</span>`);
-  if (t.sub.total) m.push(`<span class="m ${t.sub.done===t.sub.total?'ok':''}">🧩 ${t.sub.done}/${t.sub.total}</span>`);
-  if (t.checks.total) m.push(`<span class="m ${t.checks.done===t.checks.total?'ok':''}">☑️ ${t.checks.done}/${t.checks.total}</span>`);
-  if (t.helpers) m.push(`<span class="m">👥 ${t.helpers}</span>`);
-  if (t.notes) m.push(`<span class="m">💬 ${t.notes}</span>`);
-  const labels = t.labels.map(l=>`<span class="m"><span class="lb">#${esc(l)}</span></span>`).join('');
-  return `<div class="card" data-id="${t.id}" style="--pc:${PRIO_COLOR[t.priority]||'transparent'}">
+  if (t.priority >= 2 && PRIO[t.priority]) m.push(
+    `<span class="m" style="color:${PRIO[t.priority].c};font-weight:600">${ICON.flag}${esc({2:'высокий',3:'критический'}[t.priority])}</span>`);
+  if (t.due_at) m.push(`<span class="m ${t.late?'late':''}">${ICON.cal}${fmt(t.due_at)}</span>`);
+  if (t.checks.total) m.push(`<span class="m">${ICON.check}${t.checks.done}/${t.checks.total}</span>`);
+  if (t.sub.total) m.push(`<span class="m ${t.sub.done===t.sub.total?'':''}">${ICON.sub}${t.sub.done}/${t.sub.total}</span>`);
+  if (t.notes) m.push(`<span class="m">${ICON.chat}${t.notes}</span>`);
+  if (t.helpers) m.push(`<span class="m">${ICON.users}${t.helpers}</span>`);
+  if (t.blocked) m.push(`<span class="m blk" title="${esc(t.blocked)}">${ICON.ban}заблокирована</span>`);
+  const total = t.checks.total ? t.checks.done / t.checks.total : (t.sub.total ? t.sub.done / t.sub.total : null);
+  const bar = total != null && total < 1 ? `<div class="bar"><i style="width:${Math.round(total*100)}%"></i></div>` :
+              (total != null ? `<div class="bar"><i class="ok" style="width:100%"></i></div>` : '');
+  const av = t.assignee ? `<span class="av" title="${esc(t.assignee)}">${esc(initials(t.assignee))}</span>` : '';
+  return `<div class="card${t.blocked?' blk':''}" data-id="${t.id}" tabindex="0">
+    ${labsHtml(t.labels)}
     <div class="t"><span class="id">#${t.id}</span>${esc(t.title)}</div>
-    ${m.length||t.labels.length ? `<div class="meta">${m.join('')}${labels}</div>` : ''}
+    ${m.length||av ? `<div class="meta">${m.join('')}${av}</div>` : ''}${bar}
   </div>`;
 }
 
@@ -165,14 +257,15 @@ let DATA = null;
 function renderBoard() {
   $('crumb').textContent = DATA.board.area || '';
   $('bname').textContent = DATA.board.name;
-  $('me').textContent = DATA.me;
+  $('me').innerHTML = `<span class="av" style="margin-left:0;background:rgba(255,255,255,.28)" title="${esc(DATA.me)}">${esc(initials(DATA.me))}</span>`;
   $('lanes').innerHTML = DATA.columns.map(c => {
     const over = c.wip != null && c.count > c.wip ? ' over' : '';
     const cards = c.tasks.map(cardHtml).join('') || '<div class="empty">пусто</div>';
-    return `<div class="lane"><div class="lane-h">
-      <span style="color:${KIND_DOT[c.kind]||'var(--muted)'}">●</span>${esc(c.name)}
+    return `<section class="list"><div class="list-h">
+      <span class="dot" style="background:${KIND_DOT[c.kind]||'#8c9bab'}"></span>
+      <h2>${esc(c.name)}</h2>
       <span class="n${over}">${c.count}${c.wip!=null?' / '+c.wip:''}</span></div>
-      <div class="cards">${cards}</div></div>`;
+      <div class="cards">${cards}</div></section>`;
   }).join('');
 }
 
@@ -181,79 +274,122 @@ async function loadBoard(boardId) {
   try { DATA = await api('/api/web/data', p); renderBoard(); } catch(e) { if (!e.shown) console.error(e); showError(e); }
 }
 
-/* --- bottom sheet (эталон Linear shots/1627) --- */
-let sheetY = 0, dragging = false;
-function openSheet(html) {
-  $('sheet-body').innerHTML = html;
-  $('sheet').classList.add('on'); $('backdrop').classList.add('on');
-  $('sheet').setAttribute('aria-hidden','false');
-  $('sheet').style.transform = '';
+/* --- модалка карточки: фокус внутрь, возврат открывателю (open-ui Asana impl checks) --- */
+let lastFocus = null;
+function openDlg(html, cid) {
+  $('dlg-body').innerHTML = html;
+  $('dlg-cid').textContent = cid;
+  $('ov').classList.add('on');
+  $('dlg').scrollTop = 0;
+  lastFocus = document.activeElement;
+  $('dlg-x').focus();
   haptic('light');
 }
-function closeSheet() {
-  $('sheet').classList.remove('on'); $('backdrop').classList.remove('on');
-  $('sheet').setAttribute('aria-hidden','true');
-  $('sheet').style.transform = '';
+function closeDlg() {
+  $('ov').classList.remove('on');
+  if (lastFocus) { try { lastFocus.focus(); } catch(e){} }
 }
-$('backdrop').addEventListener('click', closeSheet);
-const sheetEl = $('sheet');
-sheetEl.addEventListener('pointerdown', e => {
-  if (sheetEl.querySelector('.sheet-body').scrollTop > 0) return;
-  dragging = true; sheetY = e.clientY; sheetEl.style.transition = 'none';
+$('dlg-x').addEventListener('click', closeDlg);
+$('ov').addEventListener('click', e => { if (e.target === $('ov')) closeDlg(); });
+// swipe-down close на мобильном (жест вниз, открытая шторка клавиатуры не трогается)
+let dlgY = null;
+$('dlg').querySelector('.dlg-h').addEventListener('pointerdown', e => {
+  if (matchMedia('(max-width:720px)').matches) { dlgY = e.clientY; $('dlg').style.transition = 'none'; }
 });
 addEventListener('pointermove', e => {
-  if (!dragging) return;
-  const dy = Math.max(0, e.clientY - sheetY);
-  sheetEl.style.transform = `translateY(${dy}px)`;
+  if (dlgY == null) return;
+  $('dlg').style.transform = `translateY(${Math.max(0, e.clientY - dlgY)}px)`;
 });
 addEventListener('pointerup', e => {
-  if (!dragging) return;
-  dragging = false; sheetEl.style.transition = '';
-  if (e.clientY - sheetY > 70) closeSheet(); else sheetEl.style.transform = '';
+  if (dlgY == null) return;
+  const dy = e.clientY - dlgY; dlgY = null; $('dlg').style.transform = '';
+  if (dy > 80) closeDlg();
 });
 
-async function openTask(id) {
-  openSheet('<div class="skel"></div><div class="skel"></div>');
-  let d; try { d = await api('/api/web/task', {id}); } catch(e) { openSheet(`<h2>#${id}</h2><p class="sub">${esc(e.message)}</p>`); return; }
-  const rows = [];
-  rows.push(['колонка', esc(d.column)]);
-  rows.push(['приоритет', esc(d.prio_label)]);
-  if (d.assignee) rows.push(['исполнитель', esc(d.assignee)]);
-  if (d.due_at) rows.push(['срок', `<span class="v ${d.late?'':''}" style="color:${d.late?'var(--late)':'inherit'}">${new Date(d.due_at*1000).toLocaleString('ru-RU')}</span>`]);
-  if (d.theme) rows.push(['тема', esc(d.theme)]);
-  if (d.type) rows.push(['тип', esc(d.type)]);
-  if (d.helpers.length) rows.push(['помогают', esc(d.helpers.join(', '))]);
-  if (d.labels.length) rows.push(['ярлыки', d.labels.map(l=>`<span style="color:var(--accent)">#${esc(l)}</span>`).join(' ')]);
-  const checks = d.checks.length ? `<h3 class="sec">чек-лист ${d.checks.filter(c=>c.done).length}/${d.checks.length}</h3>` +
-      d.checks.map(c=>`<div class="row"><div class="v">${c.done?'✅':'⬜'} ${esc(c.text)}</div></div>`).join('') : '';
-  const subs = d.subtasks.length ? `<h3 class="sec">подзадачи ${d.subtasks.filter(s=>s.done).length}/${d.subtasks.length}</h3>` +
-      d.subtasks.map(s=>`<div class="row"><div class="v">${s.done?'✅':'⬜'} #${s.id} ${esc(s.title)}</div></div>`).join('') : '';
-  const notes = d.notes.length ? `<h3 class="sec">заметки</h3>` +
-      d.notes.slice().reverse().map(n=>`<div class="note"><b>${esc(n.author)} · ${fmt(n.at)}</b>${esc(n.body)}</div>`).join('') : '';
-  openSheet(`<h2><span style="color:var(--muted);font-weight:400">#${d.id}</span> ${esc(d.title)}</h2>
-    ${d.blocked ? `<div class="sub" style="color:var(--late)">⛔ ${esc(d.blocked)}</div>` : ''}
-    <div>${rows.map(r=>`<div class="row"><div class="k">${r[0]}</div><div class="v">${r[1]}</div></div>`).join('')}</div>
-    ${d.description ? `<div class="desc">${esc(d.description)}</div>` : ''}
-    ${checks}${subs}${notes}`);
+function itemRow(done, text) {
+  return `<div class="item${done?' done':''}"><span class="box${done?' on':''}">${done?'✓':''}</span><span class="txt">${esc(text)}</span></div>`;
 }
 
-function openPicker() {
-  const rows = DATA.boards.map(b => `<div class="pickrow${b.id===DATA.board.id?' cur':''}" data-board="${b.id}">
-    ${b.id===DATA.board.id?'●&nbsp;':''}${esc(b.name)}<span class="area">${esc(b.area)}</span></div>`).join('');
-  openSheet(`<h2>сменить борд</h2><div style="margin-top:8px">${rows}</div>`);
+async function openTask(id) {
+  openDlg('<div style="padding:16px"><div class="skel"></div><div class="skel"></div></div>', '#'+id);
+  let d; try { d = await api('/api/web/task', {id}); } catch(e) { openDlg(`<div style="padding:16px"><p>${esc(e.message)}</p></div>`, '#'+id); return; }
+  const sec = [];
+  if (d.checks.length) sec.push(`<div class="blk"><h3>${ICON.check}чек-лист ${d.checks.filter(c=>c.done).length}/${d.checks.length}</h3>
+    ${d.checks.map(c=>itemRow(c.done, c.text)).join('')}</div>`);
+  if (d.subtasks.length) sec.push(`<div class="blk"><h3>${ICON.sub}подзадачи ${d.subtasks.filter(s=>s.done).length}/${d.subtasks.length}</h3>
+    ${d.subtasks.map(s=>itemRow(s.done, s.title)).join('')}</div>`);
+  const notes = d.notes.length ? `<div class="blk"><h3>${ICON.chat}активность</h3>
+    ${d.notes.slice().reverse().map(n=>`<div class="act"><span class="av2">${esc(initials(n.author))}</span>
+      <div><div class="who">${esc(n.author)} · ${fmt(n.at)}</div><div class="body">${esc(n.body)}</div></div></div>`).join('')}</div>` : '';
+  const side = [];
+  side.push(`<div class="srow">${ICON.list}${esc(d.column)}</div>`);
+  if (d.priority >= 2 && PRIO[d.priority]) side.push(
+    `<div class="srow" style="color:${PRIO[d.priority].c}">${ICON.flag}${esc(d.prio_label)}</div>`);
+  if (d.due_at) side.push(`<div class="srow${d.late?' late':''}"${d.late?' style="color:var(--danger);font-weight:600"':''}>${ICON.cal}${fmtFull(d.due_at)}</div>`);
+  if (d.assignee) side.push(`<div class="srow">${ICON.person}${esc(d.assignee)}</div>`);
+  if (d.helpers.length) side.push(`<div class="srow">${ICON.users}${esc(d.helpers.join(', '))}</div>`);
+  side.push(`<div class="srow">${ICON.person}создал(а): ${esc(d.creator)}</div>`);
+  if (d.theme) side.push(`<div class="srow">${ICON.tag}${esc(d.theme)}</div>`);
+  if (d.type) side.push(`<div class="srow">${ICON.tag}${esc(d.type)}</div>`);
+  openDlg(`<div class="dlg-in"><div class="dlg-main">
+      ${labsHtml(d.labels)}
+      <h2>${esc(d.title)}</h2>
+      ${d.blocked ? `<div class="banner">${ICON.ban} ${esc(d.blocked)}</div>` : ''}
+      ${d.description ? `<div class="desc">${esc(d.description)}</div>` : ''}
+      ${sec.join('')}
+      ${notes || '<p class="subhead" style="margin-top:14px">комментариев нет</p>'}
+    </div><aside class="side">
+      <h3>подробнее</h3>${side.join('')}
+      ${d.labels.length ? `<div class="grp"><h3>ярлыки</h3><div class="labs">${d.labels.map(l=>
+        `<span class="lb" style="background:${labelColor(l)}">${esc(l)}</span>`).join('')}</div></div>` : ''}
+      <div class="grp"><h3>действия</h3>
+        <button class="sbtn" disabled title="появится в следующей версии">${ICON.move}переместить</button>
+        <button class="sbtn" disabled title="появится в следующей версии">${ICON.archive}архивировать</button>
+      </div>
+    </aside></div>`, '#'+d.id);
 }
+
+/* --- борд-пикер: bottom sheet --- */
+let pickY = null, pickDrag = false;
+function openPicker() {
+  $('picker-body').innerHTML = DATA.boards.map(b => `<div class="pickrow${b.id===DATA.board.id?' cur':''}" data-board="${b.id}">
+    ${b.id===DATA.board.id?'●&nbsp;':''}${esc(b.name)}<span class="area">${esc(b.area)}</span></div>`).join('');
+  $('picker').classList.add('on'); $('picker').setAttribute('aria-hidden','false');
+  haptic('light');
+}
+function closePicker() {
+  $('picker').classList.remove('on'); $('picker').setAttribute('aria-hidden','true');
+  $('picker').style.transform = '';
+}
+$('pick').addEventListener('click', openPicker);
+const pickerEl = $('picker');
+pickerEl.addEventListener('pointerdown', e => {
+  pickDrag = true; pickY = e.clientY; pickerEl.style.transition = 'none';
+});
+addEventListener('pointermove', e => {
+  if (!pickDrag) return;
+  pickerEl.style.transform = `translateY(${Math.max(0, e.clientY - pickY)}px)`;
+});
+addEventListener('pointerup', e => {
+  if (!pickDrag) return;
+  pickDrag = false; pickerEl.style.transition = '';
+  if (e.clientY - pickY > 70) closePicker(); else pickerEl.style.transform = '';
+});
 
 document.addEventListener('click', e => {
   const card = e.target.closest('.card');
   if (card) { openTask(card.dataset.id); return; }
   const pick = e.target.closest('.pickrow');
-  if (pick) { closeSheet(); loadBoard(pick.dataset.board); }
+  if (pick) { closePicker(); loadBoard(pick.dataset.board); }
 });
-$('pick').addEventListener('click', openPicker);
-addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { closeDlg(); closePicker(); }
+  if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('card')) openTask(e.target.dataset.id);
+});
 
-$('lanes').innerHTML = '<div class="lane"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>'.repeat(2);
+$('lanes').innerHTML = '<section class="list"><div class="list-h"><h2>…</h2></div><div class="cards"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div></section>'.repeat(3);
 loadBoard();
+setInterval(() => { if (DATA && !$('ov').classList.contains('on') && !$('picker').classList.contains('on')) loadBoard(DATA.board.id); }, 45000);
 </script>
 </body>
 </html>
