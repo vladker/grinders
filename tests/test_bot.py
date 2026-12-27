@@ -22,7 +22,7 @@ from aiogram.types import (
     User,
 )
 
-from tgkanban import board, lifecycle
+from tgkanban import api, board, lifecycle
 from tgkanban import bot as layer
 from tgkanban.db import connect, migrate, now, tx
 
@@ -1022,6 +1022,7 @@ async def test_quiet_holds_notices_until_working_hours():
 
 async def test_quiet_tick_stays_silent_on_weekend(monkeypatch):
     conn, bot, session = fresh()
+    monkeypatch.setattr(api, "TUNNEL_METRICS_PORTS", (59999,))  # не ловить живой туннель
     await layer.cmd_add(msg(bot, "/add"), bot, args("просроченная"))
     conn.execute("UPDATE tasks SET due_at = ? WHERE id = 1", (now() - 3600,))
     sat = utc_ts(26, 15)  # суббота 18:00 МСК

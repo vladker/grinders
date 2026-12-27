@@ -128,6 +128,23 @@ async def test_public_url_prefers_env_then_tunnel(monkeypatch):
         assert await api.public_url() == "https://msi.tail8f857b.ts.net"
 
 
+async def test_tunnel_url_reads_metrics_labels(monkeypatch):
+    """cloudflared 2026.12 не отдаёт /quick-tunnel — адрес в лейблах /metrics."""
+
+    async def metrics(request: web.Request) -> web.Response:
+        return web.Response(
+            text='cloudflared_tunnel_user_hostnames_counts'
+            '{userHostname="https://flowers-burke-ross.trycloudflare.com"} 1\n'
+        )
+
+    app = web.Application()
+    app.router.add_get("/metrics", metrics)
+    async with TestServer(app) as server:
+        monkeypatch.delenv("TGKANBAN_WEB_URL", raising=False)
+        monkeypatch.setattr(api, "TUNNEL_METRICS_PORTS", (server.port,))
+        assert await api.public_url() == "https://flowers-burke-ross.trycloudflare.com"
+
+
 async def test_public_url_empty_without_tunnel(monkeypatch):
     monkeypatch.delenv("TGKANBAN_WEB_URL", raising=False)
     monkeypatch.setattr(api, "TUNNEL_METRICS_PORTS", (59999,))
@@ -170,6 +187,7 @@ async def test_menu_button_follows_web_url(conn, monkeypatch):
     fake = _MenuBot()
     state = SimpleNamespace(conn=conn)
     monkeypatch.delenv("TGKANBAN_WEB_URL", raising=False)
+    monkeypatch.setattr(api, "TUNNEL_METRICS_PORTS", (59999,))  # не ловить живой туннель
     await tgbot.ensure_web_menu(fake, state)  # type: ignore[arg-type]
     assert fake.targets == []
 

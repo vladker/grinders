@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +51,9 @@ async def tunnel_url() -> str:
 
     Быстрый туннель (`cloudflared tunnel --url http://localhost:8787`) выдаёт
     случайный `*.trycloudflare.com` и может смениться при перезапуске — поэтому
-    адрес читаем у самого cloudflared, а не храним в конфиге.
+    адрес читаем у самого cloudflared, а не храним в конфиге. Старые версии
+    отдавали его в `/quick-tunnel`, новые — только как лейбл `userHostname`
+    в `/metrics`.
     """
     timeout = aiohttp.ClientTimeout(total=1)
     host = tunnel_host_from_env()
@@ -59,11 +62,18 @@ async def tunnel_url() -> str:
             for port in TUNNEL_METRICS_PORTS:
                 try:
                     async with session.get(f"http://{host}:{port}/quick-tunnel") as resp:
+                        if resp.status == 200:
+                            text = (await resp.text()).strip().rstrip("/")
+                            if text.startswith("https://"):
+                                return text
+                    async with session.get(f"http://{host}:{port}/metrics") as resp:
                         if resp.status != 200:
                             continue
-                        text = (await resp.text()).strip().rstrip("/")
-                        if text.startswith("https://"):
-                            return text
+                        found = re.search(
+                            r'userHostname="(https://[^"]+\.trycloudflare\.com)"', await resp.text()
+                        )
+                        if found:
+                            return found.group(1).rstrip("/")
                 except (aiohttp.ClientError, OSError):
                     continue
     except Exception:  # localhost-проба не должна ронять фон
