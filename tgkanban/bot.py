@@ -2855,7 +2855,7 @@ async def cmd_role(message: Message, command: CommandObject) -> None:
         return
     role = ROLE_TO_KEY.get(parts[2].lower())
     if role is None:
-        await message.answer("роли: наблюдатель, участник, руководитель, админ")
+        await message.answer("роли: наблюдатель, проситель, участник, руководитель, админ")
         return
     try:
         with tx(st().conn):

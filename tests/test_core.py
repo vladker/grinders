@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -194,7 +195,7 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 10
+    assert schema_version(conn) == 11
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
@@ -1556,6 +1557,27 @@ def test_subtask_single_level_and_duplicate_keeps_kids(conn):
         copy = duplicate_task(conn, int(p["id"]), ROOT)
     kids = children_of(conn, int(copy["id"]))
     assert [str(k["title"]) for k in kids] == ["ребёнок"]
+
+
+def test_requester_orders_but_does_not_work(conn):
+    with tx(conn):
+        add_area_member(conn, 1, VERA, "requester", ROOT)
+        t = create_task(conn, board_id=BOARD, actor_id=VERA, title="сделай-ка")
+        assign(conn, int(t["id"]), VERA, ANNA)  # свой заказ проситель может назначить
+        set_due(conn, int(t["id"]), VERA, NOW + 3600)  # и править свой заказ
+    with tx(conn):
+        t2 = create_task(conn, board_id=BOARD, actor_id=ROOT, title="чужое дело", assignee_id=BOB)
+        with pytest.raises(Forbidden):
+            move_task(conn, int(t2["id"]), VERA, to="doing")  # чужое не трогает
+        with pytest.raises(Forbidden):
+            assign(conn, int(t2["id"]), VERA, BOB)
+    assert int(get_task(conn, int(t["id"]))["assignee_id"]) == ANNA
+    assert get_task(conn, int(t["id"]))["due_at"] == NOW + 3600
+    with pytest.raises(sqlite3.IntegrityError), tx(conn):
+        conn.execute(
+            "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (1, ?, 'boss', ?)",
+            (BOB, now()),
+        )  # CHECK принимает только известные роли
 
 
 def test_subtasks_ignore_wip_limits(conn):

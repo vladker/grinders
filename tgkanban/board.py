@@ -56,7 +56,7 @@ class Archived(BoardError):
     """Объект в архиве: он читается, но уже не меняется."""
 
 
-ROLE_ORDER = ("viewer", "member", "manager", "admin", "owner")
+ROLE_ORDER = ("viewer", "requester", "member", "manager", "admin", "owner")
 ROLE_RANK = {role: i for i, role in enumerate(ROLE_ORDER)}
 ROLE_LABEL = {
     "guest": "гость",
@@ -64,11 +64,21 @@ ROLE_LABEL = {
     "admin": "админ",
     "manager": "руководитель",
     "member": "участник",
+    "requester": "проситель",
     "viewer": "наблюдатель",
 }
 
 _NEW: dict[str, frozenset[str]] = {
     "viewer": frozenset(),
+    "requester": frozenset(
+        {
+            "task.create",
+            "task.comment",
+            "task.attach",
+            "task.update.free",
+            "task.update.self",
+        }
+    ),
     "member": frozenset(
         {
             "task.create",
@@ -740,7 +750,7 @@ def invite(
     """Звать можно и того, кто ещё не писал боту: тогда держим @username."""
     require(conn, inviter_id, area_id, "member.manage")
     if role not in ROLE_RANK or role == "owner":
-        raise BadInput("роли: наблюдатель, участник, руководитель, админ")
+        raise BadInput("роли: наблюдатель, проситель, участник, руководитель, админ")
     handle = (username or "").lstrip("@").strip().lower() or None
     if invitee_id is not None:
         known = conn.execute("SELECT username FROM users WHERE tg_user_id = ?", (invitee_id,)).fetchone()
@@ -822,7 +832,7 @@ def decline_invite(conn: sqlite3.Connection, invite_id: int, user_id: int) -> No
 
 def set_role(conn: sqlite3.Connection, area_id: int, target_id: int, role: str, actor_id: int) -> str:
     if role not in ROLE_RANK or role == "owner":
-        raise BadInput("роли: наблюдатель, участник, руководитель, админ")
+        raise BadInput("роли: наблюдатель, проситель, участник, руководитель, админ")
     mine = require(conn, actor_id, area_id, "role.assign")
     current = role_of(conn, target_id, area_id)
     if current == "owner":
@@ -858,7 +868,7 @@ def add_area_member(
     """Возвращает человека в состав: строка, закрытая выходом, открывается снова."""
     require(conn, actor_id, int(area_id), "member.manage")
     if role not in ROLE_RANK or role == "owner":
-        raise BadInput("роли: наблюдатель, участник, руководитель, админ")
+        raise BadInput("роли: наблюдатель, проситель, участник, руководитель, админ")
     row = conn.execute(
         "SELECT role, left_at FROM area_members WHERE area_id = ? AND user_id = ?", (area_id, int(user_id))
     ).fetchone()
@@ -2350,8 +2360,9 @@ def _is_helper(conn: sqlite3.Connection, task_id: int, actor_id: int) -> bool:
 
 def _guard_edit(conn: sqlite3.Connection, task_id: int, actor_id: int) -> dict[str, Any]:
     t = get_task(conn, task_id)
-    # Помощник может править задачу так же, как её исполнитель.
-    if t["assignee_id"] == actor_id or _is_helper(conn, task_id, actor_id):
+    # Помощник может править задачу так же, как её исполнитель; автор — свой заказ,
+    # даже когда назначил его другому (так проситель правит свои задачи).
+    if t["assignee_id"] == actor_id or t["created_by"] == actor_id or _is_helper(conn, task_id, actor_id):
         action = "task.update.self"
     elif t["assignee_id"] is None:
         action = "task.update.free"
@@ -2363,7 +2374,8 @@ def _guard_edit(conn: sqlite3.Connection, task_id: int, actor_id: int) -> dict[s
 
 def assign(conn: sqlite3.Connection, task_id: int, actor_id: int, user_id: int | None) -> dict[str, Any]:
     t = _guard_edit(conn, task_id, actor_id)
-    if user_id is not None and user_id != actor_id:
+    # назначить другого может руководитель или автор задачи — проситель заказывает работу
+    if user_id is not None and user_id != actor_id and int(t["created_by"]) != int(actor_id):
         require(conn, actor_id, area_for_board(conn, int(t["board_id"])), "task.update.any")
     _undo(conn, actor_id, t, "assign")
     conn.execute("UPDATE tasks SET assignee_id = ?, updated_at = ? WHERE id = ?", (user_id, now(), task_id))

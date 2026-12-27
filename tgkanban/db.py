@@ -641,9 +641,27 @@ ALTER TABLE tasks ADD COLUMN parent_id INTEGER REFERENCES tasks(id) ON DELETE CA
 CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
 """
 
+# v11: роль «проситель» — заказчик работы: заводит задачи и назначает исполнителей,
+# но не двигает чужие дела. Пересоздаём area_members из-за CHECK на список ролей.
+_V11 = """
+CREATE TABLE area_members_new (
+    area_id   INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    user_id   INTEGER NOT NULL REFERENCES users(tg_user_id) ON DELETE CASCADE,
+    role      TEXT NOT NULL
+        CHECK (role IN ('owner','admin','manager','member','requester','viewer')),
+    joined_at INTEGER NOT NULL,
+    left_at   INTEGER,
+    vacation  INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO area_members_new (area_id, user_id, role, joined_at, left_at, vacation)
+    SELECT area_id, user_id, role, joined_at, left_at, vacation FROM area_members;
+DROP TABLE area_members;
+ALTER TABLE area_members_new RENAME TO area_members;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7), (8, _V8), (9, _V9),
-    (10, _V10),
+    (10, _V10), (11, _V11),
 )
 
 
