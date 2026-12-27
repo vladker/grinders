@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from tgkanban import api, board
@@ -109,6 +110,28 @@ async def test_web_task_detail_and_outsider(client):
     assert d["subtasks"][0]["title"] == "выбрать цвета"
     out = await client.get("/api/web/task", params={"tma": initdata(999), "id": task_id})
     assert out.status == 403
+
+
+async def test_public_url_prefers_env_then_tunnel(monkeypatch):
+    """Без TGKANBAN_WEB_URL берём адрес, который отдаёт сам cloudflared."""
+
+    async def quick(request: web.Request) -> web.Response:
+        return web.Response(text="https://joyful-rain-42.trycloudflare.com/")
+
+    app = web.Application()
+    app.router.add_get("/quick-tunnel", quick)
+    async with TestServer(app) as server:
+        monkeypatch.delenv("TGKANBAN_WEB_URL", raising=False)
+        monkeypatch.setattr(api, "TUNNEL_METRICS_PORTS", (server.port,))
+        assert await api.public_url() == "https://joyful-rain-42.trycloudflare.com"
+        monkeypatch.setenv("TGKANBAN_WEB_URL", "https://msi.tail8f857b.ts.net")
+        assert await api.public_url() == "https://msi.tail8f857b.ts.net"
+
+
+async def test_public_url_empty_without_tunnel(monkeypatch):
+    monkeypatch.delenv("TGKANBAN_WEB_URL", raising=False)
+    monkeypatch.setattr(api, "TUNNEL_METRICS_PORTS", (59999,))
+    assert await api.public_url() == ""
 
 
 def conn_of(client) -> object:

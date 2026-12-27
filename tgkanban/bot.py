@@ -2321,10 +2321,13 @@ async def cmd_export(message: Message, command: CommandObject) -> None:
 
 @router.message(Command("web"))
 async def cmd_web(message: Message) -> None:
-    """Ссылка на веб-борд (Telegram Mini App): URL настраивается на сервере."""
-    url = api.web_url_from_env()
+    """Ссылка на веб-борд (Telegram Mini App): адрес даёт туннель на сервере."""
+    url = await api.public_url()
     if not url:
-        await message.answer("веб-борд не настроен: на сервере нужен TGKANBAN_WEB_URL")
+        await message.answer(
+            "веб-борд не настроен: на сервере нужен HTTPS-туннель до порта борда "
+            "(DEPLOY.md, раздел «Веб-борд»)"
+        )
         return
     await message.answer(
         "🖥 веб-борд — задачи, карточки и подзадачи в окне Telegram "
@@ -3874,10 +3877,11 @@ WEB_MENU_TEXT = "🖥 борд"
 async def ensure_web_menu(bot: Bot, state: State) -> None:
     """Меню-кнопка бота открывает веб-борд: ставим её сами, без BotFather.
 
-    Адрес берём из TGKANBAN_WEB_URL; если он сменился (туннель переехал) —
-    перевешиваем кнопку. Повторный вызов в том же tick Telegram не трогает.
+    Адрес берём из TGKANBAN_WEB_URL, а если он не задан — у туннеля (cloudflared
+    отдаёт свой адрес на metrics-порту). Туннель может сменить адрес, поэтому
+    проверяемся в каждом фоновом проходе, но Telegram дёргаем только при смене.
     """
-    url = api.web_url_from_env()
+    url = await api.public_url()
     if not url:
         return
     if backup.get_setting(state.conn, WEB_MENU_KEY) == url:

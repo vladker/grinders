@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 from aiohttp import web
 
@@ -29,12 +30,42 @@ def port_from_env() -> int | None:
 
 
 def web_url_from_env() -> str:
-    """Публичный HTTPS-адрес этого же сервера: по нему Telegram открывает Mini App.
-
-    Telegram требует HTTPS, поэтому локального 127.0.0.1:порт не хватает — адрес
-    даёт туннель (Tailscale Funnel или Cloudflare), он и лежит в TGKANBAN_WEB_URL.
-    """
+    """Публичный HTTPS-адрес из `.env` (Telegram открывает Mini App только по HTTPS)."""
     return os.environ.get("TGKANBAN_WEB_URL", "").strip().rstrip("/")
+
+
+# cloudflared сам поднимает metrics-сервер на localhost и отдаёт там адрес туннеля
+TUNNEL_METRICS_PORTS = tuple(range(20241, 20246))
+
+
+async def tunnel_url() -> str:
+    """Адрес быстрого туннеля cloudflared («», если туннеля нет).
+
+    Быстрый туннель (`cloudflared tunnel --url http://localhost:8787`) выдаёт
+    случайный `*.trycloudflare.com` и может смениться при перезапуске — поэтому
+    адрес читаем у самого cloudflared, а не храним в конфиге.
+    """
+    timeout = aiohttp.ClientTimeout(total=1)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for port in TUNNEL_METRICS_PORTS:
+                try:
+                    async with session.get(f"http://127.0.0.1:{port}/quick-tunnel") as resp:
+                        if resp.status != 200:
+                            continue
+                        text = (await resp.text()).strip().rstrip("/")
+                        if text.startswith("https://"):
+                            return text
+                except (aiohttp.ClientError, OSError):
+                    continue
+    except Exception:  # localhost-проба не должна ронять фон
+        log.debug("проба метрик cloudflared не удалась", exc_info=True)
+    return ""
+
+
+async def public_url() -> str:
+    """Публичный адрес борда: явный TGKANBAN_WEB_URL, иначе — адрес туннеля."""
+    return web_url_from_env() or await tunnel_url()
 
 
 async def _auth(request: web.Request) -> dict[str, Any] | None:
