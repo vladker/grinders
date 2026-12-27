@@ -200,6 +200,14 @@ tailscale funnel status
 сертификат — на Tailscale, доп. софт не нужен. Минус: Funnel надо включить в
 настройках tailnet (одна кнопка в браузере).
 
+Рабочий вариант на MSI с 27.12.2026: Funnel включён для узла `msi`
+(`tailscale status --json` → capabilities содержат `funnel`),
+`tailscale funnel --bg 8787` поднят, конфиг serve переживает перезагрузку;
+в `.env` стоит `TGKANBAN_WEB_URL=https://msi.tail8f857b.ts.net`. Наружу торчит
+только пустой HTML — данные за подписью initData. Если борд решат сканировать
+(в логе уже видны leakix/ClaudeBot), это безопасно: `/api/web/data` без подписи
+отдаёт 401.
+
 ### Вариант 2 — Cloudflare Tunnel (cloudflared)
 
 ```powershell
