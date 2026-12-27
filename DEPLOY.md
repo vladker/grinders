@@ -164,6 +164,62 @@ ssh vldkr@<tailnet-IP> "cd <путь до grinders>; git pull --ff-only; powersh
 (`C:\Windows\System32\config\systemprofile\AppData\{Roaming,Local}\incy`).
 `deploy.ps1` эти задачи не трогает, он только перезапускает процесс бота.
 
+## Веб-борд (Telegram Mini App)
+
+Бот поднимает HTTP-сервер в своём процессе, если в `.env` задан
+`TGKANBAN_API_PORT` (на MSI — 8787, слушает `127.0.0.1`). Там же:
+
+- `/` — веб-борд (тёмная доска, карточки, bottom-sheet деталей);
+- `/api/web/data`, `/api/web/task` — данные борда для Mini App, доступ по
+  подписи `initData` (проверяется токеном бота, пустой `tma` → 401);
+- `/api/areas`, `/api/board` — read-only JSON для внешних систем по
+  Bearer-ключу (`/apikey`).
+
+Telegram открывает Mini App только по **публичному HTTPS**, поэтому нужен
+туннель до этого же порта. Адрес туннеля кладётся в `.env` как
+`TGKANBAN_WEB_URL` — бот сам вешает кнопку «🖥 борд» в меню (`/web` даёт ту же
+ссылку кнопкой). Смена адреса в `.env` → кнопка перевешивается на следующем
+фоновом проходе, BotFather не нужен.
+
+### Вариант 1 — Tailscale Funnel (свой адрес без домена)
+
+```powershell
+# один раз в аккаунте Tailscale включить Funnel для узла:
+# https://login.tailscale.com/f/funnel?node=<id узла> (ссылку печатает tailscale funnel)
+tailscale funnel --bg 8787
+tailscale funnel status
+```
+
+Плюс: адрес постоянный (`https://<узел>.<tailnet>.ts.net`), шифрование и
+сертификат — на Tailscale, доп. софт не нужен. Минус: Funnel надо включить в
+настройках tailnet (одна кнопка в браузере).
+
+### Вариант 2 — Cloudflare Tunnel (cloudflared)
+
+```powershell
+# скачанный бинарник лежит в data\cloudflared.exe
+data\cloudflared.exe tunnel run --url http://localhost:8787   # быстрый туннель: случайный адрес *.trycloudflare.com
+data\cloudflared.exe service install <TOKEN>                  # как сервис Windows (именованный туннель)
+```
+
+Что проверено на живом месте (27.12.2026, MSI):
+
+- `service install <token>` ставит сервис `cloudflared` (Automatic); токен и
+  `config.yml` — в `C:\ProgramData\cloudflared\`. Сервис сам читает
+  `config.yml`, флаг `--config` в `tunnel run` этой версией **не принимается**
+  (`flag provided but not defined: -config`), `--no-autoupdate` и `--metrics`
+  тоже не принимаются в позиции после `run`.
+- Из под `SYSTEM` именованный туннель соединяется с краем Cloudflare напрямую
+  (198.41.200.x:7844), INCY-прокси не нужен.
+- Быстрый туннель (`tunnel --url …`) на MSI **не поднялся**: запрос к
+  `api.trycloudflare.com` уходит в таймаут — путь к этому хосту с MSI лежит.
+  Именованный туннель при этом работает, но публичный хостнейм живёт только в
+  дашборде Cloudflare (туннель → Configure → Add a public hostname,
+  `http://localhost:8787`) — в токене его нет.
+- Имя хостнейма видно в дашборде по ссылке
+  `https://one.dash.cloudflare.com/<account_id>/networks/tunnels/<tunnel_uuid>`.
+- Проверка снаружи: `GET /` отдаёт HTML, `GET /api/web/data` без подписи → 401.
+
 ## Заметка для агента (OpenCode)
 
 Если бот на этом ПК уже развёрнут нативно (`uv`, без Docker) — вместо

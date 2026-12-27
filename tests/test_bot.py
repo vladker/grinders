@@ -837,7 +837,7 @@ async def test_tools_submenu_and_bulk_button():
 
 async def test_boss_reports_evening_morning_toggle(monkeypatch):
     monkeypatch.setattr(layer.lifecycle, "quiet", lambda *_a: False)
-    _, bot, session = fresh()
+    conn, bot, session = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("сделанное"))
     await layer.cmd_add(msg(bot, "/add"), bot, args("работается"))
     await layer.cmd_assign(msg(bot, "/assign"), bot, args("2 @ann"))
@@ -846,6 +846,9 @@ async def test_boss_reports_evening_morning_toggle(monkeypatch):
     local_now = datetime.now(layer.st().tz)
     evening = int(local_now.replace(hour=18, minute=0, second=0, microsecond=0).timestamp())
     morning = int(local_now.replace(hour=10, minute=0, second=0, microsecond=0).timestamp())
+    # вечерний отчёт смотрит на закрытия до 18:00, а закрыли мы «сейчас»:
+    # сдвинем метку закрытия в окно отчёта, иначе тест падает после 18:00
+    conn.execute("UPDATE tasks SET closed_at = ? WHERE id = 1", (evening - 60,))
     await layer.send_boss_reports(bot, layer.st(), evening)
     assert any("Сделано сегодня" in t and "сделанное" in t for t in sent_texts(session))
     before = len(sent_texts(session))

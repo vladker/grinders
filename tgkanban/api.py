@@ -28,6 +28,15 @@ def port_from_env() -> int | None:
     return int(raw) if raw.isdigit() and int(raw) > 0 else None
 
 
+def web_url_from_env() -> str:
+    """Публичный HTTPS-адрес этого же сервера: по нему Telegram открывает Mini App.
+
+    Telegram требует HTTPS, поэтому локального 127.0.0.1:порт не хватает — адрес
+    даёт туннель (Tailscale Funnel или Cloudflare), он и лежит в TGKANBAN_WEB_URL.
+    """
+    return os.environ.get("TGKANBAN_WEB_URL", "").strip().rstrip("/")
+
+
 async def _auth(request: web.Request) -> dict[str, Any] | None:
     header = request.headers.get("Authorization", "")
     if not header.startswith("Bearer "):

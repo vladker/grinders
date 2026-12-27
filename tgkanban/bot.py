@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
@@ -35,6 +35,7 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MenuButtonWebApp,
     Message,
     User,
     WebAppInfo,
@@ -2321,12 +2322,13 @@ async def cmd_export(message: Message, command: CommandObject) -> None:
 @router.message(Command("web"))
 async def cmd_web(message: Message) -> None:
     """Ссылка на веб-борд (Telegram Mini App): URL настраивается на сервере."""
-    url = os.environ.get("TGKANBAN_WEB_URL", "").strip()
+    url = api.web_url_from_env()
     if not url:
         await message.answer("веб-борд не настроен: на сервере нужен TGKANBAN_WEB_URL")
         return
     await message.answer(
-        "🖥 веб-борд — задачи, карточки и подзадачи в окне Telegram:",
+        "🖥 веб-борд — задачи, карточки и подзадачи в окне Telegram "
+        "(ещё есть кнопка «🖥 борд» в меню бота):",
         reply_markup=_kb([[InlineKeyboardButton(text="открыть борд", web_app=WebAppInfo(url=url))]]),
     )
 
@@ -3560,6 +3562,7 @@ async def tick(bot: Bot, state: State) -> None:
     await send_boss_reports(bot, state, ts)
     await send_weekly_reports(bot, state, ts)
     await auto_backup(bot, state, ts)
+    await ensure_web_menu(bot, state)
     keep_house(state, ts)
     if not lifecycle.quiet(ts, state.tz, state.conn):
         await ask_finished_themes(bot)
@@ -3864,6 +3867,32 @@ async def send_standups(bot: Bot, state: State, ts: int) -> None:
             log.info("стендап для %s не дошёл: %s", uid, exc)
 
 
+WEB_MENU_KEY = "web_menu_url"  # адрес борда, на который уже повесили меню-кнопку
+WEB_MENU_TEXT = "🖥 борд"
+
+
+async def ensure_web_menu(bot: Bot, state: State) -> None:
+    """Меню-кнопка бота открывает веб-борд: ставим её сами, без BotFather.
+
+    Адрес берём из TGKANBAN_WEB_URL; если он сменился (туннель переехал) —
+    перевешиваем кнопку. Повторный вызов в том же tick Telegram не трогает.
+    """
+    url = api.web_url_from_env()
+    if not url:
+        return
+    if backup.get_setting(state.conn, WEB_MENU_KEY) == url:
+        return
+    try:
+        await bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(text=WEB_MENU_TEXT, web_app=WebAppInfo(url=url))
+        )
+    except TelegramAPIError as exc:
+        log.warning("кнопка борда в меню не поставлена: %s", exc)
+        return
+    backup.set_setting(state.conn, WEB_MENU_KEY, url)
+    log.info("меню-кнопка бота ведёт на борд: %s", url)
+
+
 async def _loop(bot: Bot, state: State) -> None:
     while True:
         try:
@@ -3884,6 +3913,7 @@ async def run_bot(token: str, state: State, ticker: bool = True) -> int:
         state.bot_username = str(me.username or "")
         log.info("вошёл как @%s", me.username)
         await bot.set_my_commands(MY_COMMANDS)
+        await ensure_web_menu(bot, state)
         if not ticker:
             await tick(bot, state)
             return 0

@@ -13,6 +13,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from tgkanban import api, board
+from tgkanban import bot as tgbot
 from tgkanban.board import (
     add_check,
     add_default_columns,
@@ -112,6 +113,35 @@ async def test_web_task_detail_and_outsider(client):
 
 def conn_of(client) -> object:
     return client.app["state"].conn
+
+
+class _MenuBot:
+    """Подставка вместо Bot: ловим, на какой адрес навешивают кнопку борда."""
+
+    def __init__(self) -> None:
+        self.targets: list[str] = []
+
+    async def set_chat_menu_button(self, menu_button: object = None) -> None:
+        assert menu_button is not None
+        self.targets.append(str(menu_button.web_app.url))  # type: ignore[attr-defined]
+
+
+async def test_menu_button_follows_web_url(conn, monkeypatch):
+    """Кнопка «🖥 борд» ставится сама, один раз, и перевешивается при смене адреса."""
+    fake = _MenuBot()
+    state = SimpleNamespace(conn=conn)
+    monkeypatch.delenv("TGKANBAN_WEB_URL", raising=False)
+    await tgbot.ensure_web_menu(fake, state)  # type: ignore[arg-type]
+    assert fake.targets == []
+
+    monkeypatch.setenv("TGKANBAN_WEB_URL", "https://msi.tail8f857b.ts.net/")
+    await tgbot.ensure_web_menu(fake, state)  # type: ignore[arg-type]
+    await tgbot.ensure_web_menu(fake, state)  # type: ignore[arg-type]
+    assert fake.targets == ["https://msi.tail8f857b.ts.net"]
+
+    monkeypatch.setenv("TGKANBAN_WEB_URL", "https://joyful-rain-123.trycloudflare.com")
+    await tgbot.ensure_web_menu(fake, state)  # type: ignore[arg-type]
+    assert fake.targets == ["https://msi.tail8f857b.ts.net", "https://joyful-rain-123.trycloudflare.com"]
 
 
 BOARD_REF = 1
