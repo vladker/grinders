@@ -260,13 +260,21 @@ def create_app(state: Any) -> web.Application:
     return app
 
 
+def host_from_env() -> str:
+    """Хост HTTP-API: по умолчанию только localhost; 0.0.0.0 — чтобы открыть борд
+    по tailnet/LAN-адресу (данные всё равно за подписью initData или Bearer-ключом).
+    """
+    return os.environ.get("TGKANBAN_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+
+
 async def start_if_configured(state: Any) -> web.AppRunner | None:
     port = port_from_env()
     if port is None:
         return None
     runner = web.AppRunner(create_app(state), access_log=log)
     await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", port)
+    host = host_from_env()
+    site = web.TCPSite(runner, host, port)
     await site.start()
-    log.info("HTTP-API слушает 127.0.0.1:%s", port)
+    log.info("HTTP-API слушает %s:%s", host, port)
     return runner

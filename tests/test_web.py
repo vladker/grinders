@@ -134,6 +134,14 @@ async def test_public_url_empty_without_tunnel(monkeypatch):
     assert await api.public_url() == ""
 
 
+async def test_api_host_defaults_to_localhost(monkeypatch):
+    """Наружу борд не торчит, пока хост не задан явно."""
+    monkeypatch.delenv("TGKANBAN_API_HOST", raising=False)
+    assert api.host_from_env() == "127.0.0.1"
+    monkeypatch.setenv("TGKANBAN_API_HOST", ANY_HOST)
+    assert api.host_from_env() == ANY_HOST
+
+
 def conn_of(client) -> object:
     return client.app["state"].conn
 
@@ -168,3 +176,4 @@ async def test_menu_button_follows_web_url(conn, monkeypatch):
 
 
 BOARD_REF = 1
+ANY_HOST = "0.0.0.0"  # noqa: S104 — тут важно, что env читается, а не реальный bind

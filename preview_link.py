@@ -40,6 +40,7 @@ def main() -> None:
     env = load_env(Path(".env"))
     token = env["TG_BOT_TOKEN"]
     port = env.get("TGKANBAN_API_PORT", "8787")
+    host = env.get("TGKANBAN_PREVIEW_HOST", "127.0.0.1")
     conn = connect(env.get("TGKANBAN_DB", "data/kanban.sqlite3"))
     rows = conn.execute("SELECT tg_user_id, username, full_name FROM users ORDER BY tg_user_id").fetchall()
     ts = int(time.time())
@@ -58,7 +59,7 @@ def main() -> None:
         }
         digest = sign(token, payload)
         tma = urlencode({**payload, "hash": digest})
-        out.append(f"{row['username']}\thttp://127.0.0.1:{port}/?tma={quote_plus(tma)}")
+        out.append(f"{row['username']}\thttp://{host}:{port}/?tma={quote_plus(tma)}")
     Path("preview_links.txt").write_text("\n".join(out), encoding="utf-8")
     print(f"ok: {len(out)} ссылок в preview_links.txt")
 

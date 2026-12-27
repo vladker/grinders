@@ -175,6 +175,11 @@ ssh vldkr@<tailnet-IP> "cd <путь до grinders>; git pull --ff-only; powersh
 - `/api/areas`, `/api/board` — read-only JSON для внешних систем по
   Bearer-ключу (`/apikey`).
 
+По умолчанию сервер слушает только `127.0.0.1`. Чтобы борд был виден по
+tailnet/LAN (телефон с Tailscale), задай в `.env` `TGKANBAN_API_HOST=0.0.0.0`
+и открой порт в брандмауэре; данные при этом всё равно за подписью `initData`
+или Bearer-ключом — наружу торчит только пустой HTML.
+
 Telegram открывает Mini App только по **публичному HTTPS**, поэтому нужен
 туннель до этого же порта. Бот сам находит адрес туннеля (смотрит
 `http://127.0.0.1:20241…20245/quick-tunnel` — их отдаёт cloudflared) и вешает
