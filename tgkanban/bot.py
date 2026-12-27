@@ -37,6 +37,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
     User,
+    WebAppInfo,
 )
 
 from . import api, backup, board, boardpic, lifecycle, render, tgnet
@@ -85,6 +86,7 @@ MY_COMMANDS = [
     BotCommand(command="tpl", description="шаблоны задач: /tpl Название"),
     BotCommand(command="archive", description="архив задач: /archive, /archive 12"),
     BotCommand(command="del", description="удалить задачу: /del 12 (спросит)"),
+    BotCommand(command="web", description="веб-борд: ссылка на Mini App"),
     BotCommand(command="views", description="сохранённые фильтры: список"),
     BotCommand(command="view", description="фильтр: создать, запустить, share"),
     BotCommand(command="people", description="кто в области и с какой ролью"),
@@ -2316,6 +2318,19 @@ async def cmd_export(message: Message, command: CommandObject) -> None:
     await message.answer_document(BufferedInputFile(data, filename=name), caption=f"задач: {len(rows)}")
 
 
+@router.message(Command("web"))
+async def cmd_web(message: Message) -> None:
+    """Ссылка на веб-борд (Telegram Mini App): URL настраивается на сервере."""
+    url = os.environ.get("TGKANBAN_WEB_URL", "").strip()
+    if not url:
+        await message.answer("веб-борд не настроен: на сервере нужен TGKANBAN_WEB_URL")
+        return
+    await message.answer(
+        "🖥 веб-борд — задачи, карточки и подзадачи в окне Telegram:",
+        reply_markup=_kb([[InlineKeyboardButton(text="открыть борд", web_app=WebAppInfo(url=url))]]),
+    )
+
+
 @router.message(Command("del"))
 async def cmd_del(message: Message, bot: Bot, command: CommandObject) -> None:
     if await scope(message) is None:
@@ -4030,6 +4045,7 @@ def menu_tools() -> InlineKeyboardMarkup:
             [_btn("🤫 тихие часы", "ask:quiethours")],
             [_btn("📥 импорт CSV", "ask:import"), _btn("📆 сроки в .ics", "do:calendar:ics")],
             [_btn("🚨 застой-алерты и вопросы о блоках", "sqa:toggle")],
+            [_btn("🖥 веб-борд", "do:web")],
             [_btn("⬅ назад", "mn:root")],
         ]
     )
@@ -5208,6 +5224,7 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "views": cmd_views,
     "export": cmd_export,
     "del": cmd_del,
+    "web": cmd_web,
     "import": cmd_import,
     "digest": cmd_digest,
     "quiet": cmd_quiet,

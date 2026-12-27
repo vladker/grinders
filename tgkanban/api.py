@@ -1,20 +1,26 @@
-"""HTTP-API для внешних систем: только чтение борда по api-ключу.
+"""HTTP-API: JSON для внешних систем и данные для Telegram Mini App.
 
 Сервер поднимается в процессе бота, если задан TGKANBAN_API_PORT.
-Ключ — Bearer-заголовок; права (read) выдаются командой /apikey.
+Внешние системы — Bearer-ключ (права read, команда /apikey).
+Mini App — initData Telegram: подпись проверяется токеном бота, борд виден
+в рамках областей пользователя.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
+from aiogram.utils.web_app import safe_parse_webapp_init_data
 from aiohttp import web
 
 from . import board
 
 log = logging.getLogger("tgkanban.api")
+
+WEB_DIR = Path(__file__).parent / "web"
 
 
 def port_from_env() -> int | None:
@@ -81,11 +87,136 @@ async def handle_board(request: web.Request) -> web.Response:
     return web.json_response(data)
 
 
+# --- Telegram Mini App ---------------------------------------------------
+
+
+def _web_user(request: web.Request) -> int | None:
+    """Кто открыл Mini App: проверяем подпись initData токеном бота."""
+    raw = request.query.get("tma", "")
+    token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    if not raw or not token:
+        return None
+    try:
+        data = safe_parse_webapp_init_data(token, raw)
+    except (ValueError, TypeError):
+        return None
+    return int(data.user.id) if data.user is not None else None
+
+
+def _web_scope(conn: Any, user_id: int, board_ref: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Доступные человеку борды (по его областям) и выбранный из них."""
+    options: list[dict[str, Any]] = []
+    for area in board.list_areas(conn, user_id):
+        for b in board.list_boards(conn, int(area["id"])):
+            options.append({"id": int(b["id"]), "name": str(b["name"]), "area": str(area["name"])})
+    if not options:
+        return None, []
+    if board_ref.isdigit():
+        picked = next((o for o in options if o["id"] == int(board_ref)), options[0])
+    else:
+        picked = options[0]
+    return picked, options
+
+
+async def handle_index(request: web.Request) -> web.Response:
+    return web.Response(text=(WEB_DIR / "index.html").read_text(encoding="utf-8"), content_type="text/html")
+
+
+async def handle_web_data(request: web.Request) -> web.Response:
+    user_id = _web_user(request)
+    if user_id is None:
+        return web.json_response({"error": "откройте через бота: нет подписи Telegram"}, status=401)
+    conn = request.app["state"].conn
+    picked, options = _web_scope(conn, user_id, request.query.get("board", ""))
+    if picked is None:
+        return web.json_response({"error": "вы не состоите ни в одной области"}, status=403)
+    ts = board.now()
+    columns = []
+    for c in board.columns_of(conn, int(picked["id"])):
+        tasks = []
+        for t in board.column_tasks(conn, int(c["id"])):
+            roll = board.subtask_rollup(conn, int(t["id"]))
+            checks = board.checks_of(conn, int(t["id"]))
+            tasks.append({
+                "id": int(t["id"]),
+                "title": str(t["title"]),
+                "priority": int(t["priority"] or 1),
+                "assignee": board.display_name(conn, t["assignee_id"]),
+                "due_at": t["due_at"],
+                "late": t["due_at"] is not None and int(t["due_at"]) < ts,
+                "blocked": t["blocked_reason"],
+                "labels": board.labels_of(conn, int(t["id"])),
+                "sub": roll,
+                "checks": {"total": len(checks), "done": sum(1 for x in checks if x["done"])},
+                "helpers": len(board.helpers_of(conn, int(t["id"]))),
+                "notes": len(board.notes_of(conn, int(t["id"]))),
+            })
+        columns.append({
+            "id": int(c["id"]), "name": str(c["name"]), "slug": str(c["slug"]),
+            "kind": str(c["kind"]), "wip": c["wip_limit"], "count": board.active_count(conn, int(c["id"])),
+            "tasks": tasks,
+        })
+    return web.json_response({
+        "me": board.display_name(conn, user_id),
+        "boards": options, "board": picked, "columns": columns, "ts": ts,
+    })
+
+
+async def handle_web_task(request: web.Request) -> web.Response:
+    user_id = _web_user(request)
+    if user_id is None:
+        return web.json_response({"error": "нет подписи Telegram"}, status=401)
+    ref = request.query.get("id", "")
+    if not ref.isdigit():
+        return web.json_response({"error": "нужен id задачи"}, status=400)
+    conn = request.app["state"].conn
+    try:
+        t = board.get_task(conn, int(ref))
+    except board.BoardError as exc:
+        return web.json_response({"error": str(exc)}, status=404)
+    area_id = board.area_for_board(conn, int(t["board_id"]))
+    if board.role_of(conn, user_id, area_id) is None:
+        return web.json_response({"error": "нет доступа к этой доске"}, status=403)
+    theme_row = (
+        conn.execute("SELECT title FROM themes WHERE id = ?", (t["theme_id"],)).fetchone()
+        if t["theme_id"] is not None else None
+    )
+    notes = [
+        {"body": str(n["body"]), "author": board.display_name(conn, n["author_id"]), "at": n["created_at"]}
+        for n in board.notes_of(conn, int(t["id"]))[-8:]
+    ]
+    data = {
+        "id": int(t["id"]), "title": str(t["title"]), "description": t["description"],
+        "column": board.column(conn, int(t["column_id"]))["name"],
+        "priority": int(t["priority"] or 1), "prio_label": board.PRIO_LABEL[int(t["priority"] or 1)],
+        "assignee": board.display_name(conn, t["assignee_id"]),
+        "creator": board.display_name(conn, t["created_by"]),
+        "due_at": t["due_at"], "late": t["due_at"] is not None and int(t["due_at"]) < board.now(),
+        "blocked": t["blocked_reason"],
+        "labels": board.labels_of(conn, int(t["id"])),
+        "theme": None if theme_row is None else str(theme_row["title"]),
+        "type": board.type_of(conn, int(t["id"])),
+        "checks": [
+            {"text": str(c["text"]), "done": bool(c["done"])} for c in board.checks_of(conn, int(t["id"]))
+        ],
+        "helpers": [board.display_name(conn, h["tg_user_id"]) for h in board.helpers_of(conn, int(t["id"]))],
+        "subtasks": [
+            {"id": int(s["id"]), "title": str(s["title"]), "done": s["closed_at"] is not None}
+            for s in board.children_of(conn, int(t["id"]))
+        ],
+        "notes": notes,
+    }
+    return web.json_response(data)
+
+
 def create_app(state: Any) -> web.Application:
     app = web.Application()
     app["state"] = state
     app.router.add_get("/api/areas", handle_areas)
     app.router.add_get("/api/board", handle_board)
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/api/web/data", handle_web_data)
+    app.router.add_get("/api/web/task", handle_web_task)
     return app
 
 
