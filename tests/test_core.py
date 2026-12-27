@@ -29,6 +29,7 @@ from tgkanban.board import (
     archive_task,
     archived_tasks,
     area_counts,
+    area_digest,
     assign,
     block_task,
     blockers_of,
@@ -69,6 +70,7 @@ from tgkanban.board import (
     ensure_user,
     get_task,
     helpers_of,
+    import_tasks,
     invite,
     join_by_token,
     join_team,
@@ -93,6 +95,7 @@ from tgkanban.board import (
     notes_of,
     on_vacation,
     open_tasks_by,
+    parse_import,
     participants_of,
     rebind_chat,
     recurrence_catchup,
@@ -117,6 +120,7 @@ from tgkanban.board import (
     set_priority,
     set_recurrence,
     set_role,
+    set_setting,
     set_task_theme,
     set_task_type,
     set_theme_due,
@@ -143,6 +147,7 @@ from tgkanban.board import (
     unlink,
     use_template,
     watchers_of,
+    weekly_stats,
 )
 from tgkanban.db import connect, migrate, now, schema_version, tx
 from tgkanban.times import next_occurrence, parse_recurrence
@@ -1028,6 +1033,24 @@ def test_quiet_windows():
     assert not lifecycle.quiet(ts(28, 9), UTC)  # утро понедельника — уже рабочее
 
 
+def test_quiet_hours_are_configurable(conn):
+    def ts(day: int, hour: int) -> int:
+        return int(datetime(2026, 12, day, hour, 0, tzinfo=UTC).timestamp())
+
+    with tx(conn):
+        set_setting(conn, "quiet_hours", "20-08")
+    assert lifecycle.quiet(ts(23, 21), UTC, conn)
+    assert not lifecycle.quiet(ts(23, 19), UTC, conn)  # окно сдвинулось на 20:00
+    with tx(conn):
+        set_setting(conn, "quiet_hours", "off")
+    assert not lifecycle.quiet(ts(23, 23), UTC, conn)  # ночной тишины нет
+    assert lifecycle.quiet(ts(26, 12), UTC, conn)  # выходные тихие всегда
+    with tx(conn):
+        set_setting(conn, "quiet_hours", "12-14")
+    assert lifecycle.quiet(ts(23, 13), UTC, conn)  # дневное окно тоже умеет
+    assert not lifecycle.quiet(ts(23, 23), UTC, conn)
+
+
 def test_boss_report_queries(conn):
     with tx(conn):
         inv = invite(conn, 1, ANNA, "member", ROOT)
@@ -1100,6 +1123,69 @@ def test_watchers_auto_and_notices(conn):
         assert ROOT not in watchers_of(conn, int(t))
     finally:
         board_mod.EVENT_HOOK = prev
+
+
+# --- обзоры: область целиком и неделя цифрами ---------------------------
+
+
+def test_area_digest_and_weekly(conn):
+    with tx(conn):
+        conn.execute("INSERT INTO boards (area_id, name) VALUES (1, 'Вторая')")
+        b2 = int(conn.execute("SELECT id FROM boards WHERE name = 'Вторая'").fetchone()["id"])
+        add_default_columns(conn, b2)
+        a = create_task(conn, board_id=BOARD, actor_id=ROOT, title="просрочено")["id"]
+        set_due(conn, int(a), ROOT, now() - 3600)
+        b = create_task(conn, board_id=BOARD, actor_id=ROOT, title="в блоке")["id"]
+        block_task(conn, int(b), ROOT, "ждём сервер")
+        c = create_task(conn, board_id=b2, actor_id=ROOT, title="закрыта")["id"]
+        tp = create_type(conn, 1, ROOT, "Отчёт")
+        set_task_type(conn, int(c), ROOT, int(tp["id"]))
+        set_estimate(conn, int(c), ROOT, 60)
+        add_spent(conn, int(c), ROOT, 90)
+        close_task(conn, int(c), ROOT)
+    data = area_digest(conn, 1)
+    assert data["total"] == {"open": 2, "late": 1, "blocked": 1, "closed24": 1}
+    assert {b["name"] for b in data["boards"]} == {"Основной", "Вторая"}
+    w = weekly_stats(conn, 1, now() - 7 * 86400, now() + 60)
+    assert w["closed"] == 1
+    assert w["late"] == 1
+    assert w["by_type"][0]["name"] == "Отчёт"
+    assert w["by_type"][0]["est"] == 60
+    assert w["by_type"][0]["sp"] == 90
+    assert w["median_span"] is not None
+
+
+# --- импорт CSV ----------------------------------------------------------
+
+
+def test_parse_import_and_skips(conn):
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+    csv_text = (
+        "задача;исполнитель;ярлыки;приоритет;срок;колонка\n"
+        "покрасить;@anna;#dom,красота;высокий;12.12;Очередь\n"
+        "починить;нет-кого;;;завтра;\n"
+        ";;;\n"
+        "без колонки;@anna;;обычный;;кукуруза\n"
+    )
+    rows = parse_import(csv_text)
+    assert len(rows) == 3
+    created, skipped = import_tasks(conn, BOARD, ROOT, rows, UTC)
+    assert created == 1
+    assert [t["title"] for t in board_tasks(conn, BOARD)] == ["покрасить"]
+    assert len(skipped) == 2  # нет такого человека + нет такой колонки
+    # круг через /export csv: английская шапка, epoch-срок, исполнитель по username
+    eng = (
+        "id;title;column;priority;assignee;labels;due_at;created_at;closed_at\n"
+        "1;экспорт;Очередь;обычный;anna;hotfix;1766000000;1765000000;\n"
+    )
+    created2, skipped2 = import_tasks(conn, BOARD, ROOT, parse_import(eng), UTC)
+    assert created2 == 1
+    assert skipped2 == []
+    t = next(x for x in board_tasks(conn, BOARD) if x["title"] == "экспорт")
+    assert int(t["assignee_id"]) == ANNA
+    assert int(t["due_at"]) == 1766000000
 
 
 # --- фаза 4: приёмка, время, отпуск, передача ----------------------------

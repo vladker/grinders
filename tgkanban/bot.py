@@ -98,6 +98,9 @@ DIGEST_LAST = "digest_last"
 BOSS_REPORT = "boss_report"
 BOSS_LAST = "boss_last"
 BOSS_TIMES = (("morning", "10:00"), ("evening", "18:00"))
+WEEKLY_REPORT = "weekly_report"
+WEEKLY_LAST = "weekly_last"
+WEEKLY_AT = "10:00"
 
 
 class State:
@@ -638,7 +641,7 @@ async def cmd_menu(message: Message) -> None:
 
 
 @router.message(Command("add"))
-async def cmd_add(message: Message, bot: Bot, command: CommandObject) -> None:
+async def cmd_add(message: Message, bot: Bot, command: CommandObject, skip_dup: bool = False) -> None:
     ctx = await scope(message)
     if ctx is None:
         return
@@ -666,6 +669,19 @@ async def cmd_add(message: Message, bot: Bot, command: CommandObject) -> None:
             parsed = parse_add(str(reply.text or reply.caption or ""))
         if not parsed["title"]:
             await message.answer("нужен текст задачи: /add починить экспорт")
+            return
+    if not skip_dup:
+        hit = board.similar_open_task(st().conn, ctx.board_id, str(parsed["title"]))
+        if hit is not None:
+            st().conn.execute(
+                "INSERT OR REPLACE INTO flows (chat_id, action, arg, updated_at) VALUES (?, 'dup', ?, ?)",
+                (int(message.chat.id), command.args or "", now()),
+            )
+            await message.answer(
+                f"похожая задача уже есть: #{hit[0]['id']} «{render.esc(str(hit[0]['title']))}» — "
+                "добавить всё равно?",
+                reply_markup=_kb([[_btn("✅ добавить", "dup:yes"), _btn("✖ не надо", "dup:no")]]),
+            )
             return
     assignee_id = None
     if parsed["mention"]:
@@ -2160,16 +2176,121 @@ async def cmd_export(message: Message, command: CommandObject) -> None:
     await message.answer_document(BufferedInputFile(data, filename=name), caption=f"задач: {len(rows)}")
 
 
-@router.message(Command("digest"))
-async def cmd_digest(message: Message) -> None:
+@router.message(Command("import"))
+async def cmd_import(message: Message, bot: Bot, command: CommandObject) -> None:
     ctx = await scope(message)
     if ctx is None:
+        return
+    text = (command.args or "").strip()
+    if text:
+        await _finish_import(message, bot, ctx, text)
+        return
+    flow_set(int(message.chat.id), "import")
+    await message.answer(
+        "скинь CSV файлом или вставь текстом: «задача;исполнитель;ярлыки;приоритет;срок;колонка» · "
+        "шапка принимает и русские имена, и английские из /export csv"
+    )
+
+
+async def _download_file(bot: Bot, file_id: str) -> bytes:
+    tg_file = await bot.get_file(file_id)
+    return await bot.download_file(str(tg_file.file_path))  # type: ignore[union-attr]
+
+
+async def _import_document(message: Message, bot: Bot) -> None:
+    ctx = await scope(message)
+    if ctx is None or message.document is None:
+        return
+    try:
+        data = await _download_file(bot, message.document.file_id)
+    except Exception:  # сеть рвётся — просим повторить, а не роняем приём
+        await message.answer("файл не дошёл — попробуй ещё раз")
+        return
+    flow_clear(int(message.chat.id))
+    await _finish_import(message, bot, ctx, data.decode("utf-8-sig", errors="replace"))
+
+
+async def _finish_import(message: Message, bot: Bot, ctx: Ctx, text: str) -> None:
+    rows = board.parse_import(text)
+    if not rows:
+        await message.answer("в файле нет понятных строк", reply_markup=menu_main())
+        return
+    try:
+        with tx(st().conn):
+            created, skipped = board.import_tasks(
+                st().conn, ctx.board_id, int(ctx.who.id), rows, st().tz
+            )
+    except board.BoardError as exc:
+        await message.answer(f"импорт не вышел: {exc}")
+        return
+    lines = [f"импортировано {created}"]
+    if skipped:
+        lines.append("пропущено: " + "; ".join(skipped[:8]))
+    await message.answer("\n".join(lines), reply_markup=menu_main())
+    await push_feeds(bot, ctx.board_id)
+
+
+@router.message(Command("digest"))
+async def cmd_digest(message: Message, command: CommandObject | None = None) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    spec = ((command.args if command else "") or "").strip().lower()
+    if spec in ("area", "область"):
+        area = board.area(st().conn, ctx.area_id)
+        data = board.area_digest(st().conn, ctx.area_id, now())
+        await message.answer(render.area_digest_text(str(area["name"]), data, st().tz, now()))
+        return
+    if spec in ("off", "нет", "выкл"):
+        with tx(st().conn):
+            st().conn.execute(
+                "INSERT OR REPLACE INTO board_settings (board_id, key, value) VALUES (?, ?, ?)",
+                (ctx.board_id, DIGEST_AT, "off"),
+            )
+        await message.answer("сводку в этот чат выключил")
+        return
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", spec)
+    if m and 0 <= int(m.group(1)) < 24 and 0 <= int(m.group(2)) < 60:
+        at = f"{int(m.group(1)):02}:{m.group(2)}"
+        with tx(st().conn):
+            st().conn.execute(
+                "INSERT OR REPLACE INTO board_settings (board_id, key, value) VALUES (?, ?, ?)",
+                (ctx.board_id, DIGEST_AT, at),
+            )
+        await message.answer(f"сводка в этот чат теперь в {at}")
         return
     current = board.board_for_chat(st().conn, int(message.chat.id)) or {}
     summary = board.digest(st().conn, ctx.board_id, now())
     area = board.area(st().conn, ctx.area_id)
     text = render.digest_text(str(area["name"]), str(current.get("name", "")), summary, st().tz, now())
     await message.answer(text)
+
+
+@router.message(Command("quiet"))
+async def cmd_quiet(message: Message, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    spec = (command.args or "").strip().lower()
+    if not spec:
+        await message.answer(
+            f"ночные тихие часы: {lifecycle.quiet_hours_of(st().conn)} · "
+            "/quiet 22-09 · /quiet off (выходные тихие всегда)"
+        )
+        return
+    if spec in ("off", "нет", "выкл"):
+        value = "off"
+    else:
+        m = re.fullmatch(r"(\d{1,2})\s*[\-–]\s*(\d{1,2})", spec)
+        if not m or not all(0 <= int(g) < 24 for g in m.groups()):
+            await message.answer("формат: «22-09» (часы, от и до) или «off»")
+            return
+        value = f"{int(m.group(1)):02}-{int(m.group(2)):02}"
+    with tx(st().conn):
+        board.set_setting(
+            st().conn, "quiet_hours", value, actor_id=int(ctx.who.id), area_id=ctx.area_id
+        )
+    await message.answer(f"тихие часы: {value}")
 
 
 @router.message(Command("focus"))
@@ -2339,8 +2460,7 @@ async def cmd_area(message: Message, command: CommandObject) -> None:
                 f"{counts['labels']} ярлыков. Копию сделаю заранее.",
             )
         elif action in ("list", "all") or not parts:
-            show_all = action == "all" or (len(parts) > 1 and parts[1].lower() in ("all", "все"))
-            rows = board.list_areas(st().conn, who, include_archived=show_all)
+            rows = board.list_areas(st().conn, who, include_archived=True)
             if not rows:
                 await message.answer("ты пока ни в одной области")
                 return
@@ -2750,6 +2870,13 @@ async def _task_proposal(cb: CallbackQuery, bot: Bot, rest: str, ctx: Ctx) -> No
 @router.message(F.content_type.in_({"photo", "document", "video", "voice", "audio", "video_note"}))
 async def on_media(message: Message, bot: Bot) -> None:
     caption = message.caption or ""
+    if message.document:
+        flow = flow_get(int(message.chat.id))
+        if caption.strip().lower() == "/import" or (
+            flow is not None and str(flow["action"]) == "import"
+        ):
+            await _import_document(message, bot)
+            return
     if not caption.startswith("/attach"):
         # ответ на сообщение без своей подписи — предложение задачи из процитированного
         quoted = message.reply_to_message
@@ -2966,6 +3093,22 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
                 )
             await cb.answer("включены: будни 10:00 и 18:00" if off else "выключены")
             return
+        if head == "wrt":
+            off = _area_flag(st(), ctx.area_id, WEEKLY_REPORT) == "off"
+            with tx(st().conn):
+                _area_flag_set(st(), ctx.area_id, WEEKLY_REPORT, "on" if off else "off")
+            await cb.answer("включён: понедельник 10:00" if off else "выключен")
+            return
+        if head == "dup":
+            row = flow_get(chat_id)
+            flow_clear(chat_id)
+            origin = cb.message
+            if rest == "yes" and row is not None and str(row["action"]) == "dup" and origin:
+                await cmd_add(
+                    origin, bot, CommandObject(command="add", args=str(row["arg"])), True
+                )
+            await cb.answer("добавил" if rest == "yes" else "как скажешь")
+            return
         if head == "pn":
             await _person_card(cb, bot, chat_id, ctx.area_id, int(rest))
             return
@@ -3087,7 +3230,7 @@ async def tick(bot: Bot, state: State) -> None:
     born = board.recurrence_catchup(state.conn, ts, state.tz)
     if born:
         log.info("повторяющиеся серии пополнились: %d задач", born)
-    if not lifecycle.quiet(ts, state.tz):  # выходные и ночь: ни звонка
+    if not lifecycle.quiet(ts, state.tz, state.conn):  # выходные и ночь: ни звонка
         for task, kind in board.due_reminders(state.conn, ts):
             due_at = render.stamp(int(task["due_at"]), state.tz)
             text = f"⏰ #{task['id']} {render.esc(task['title'])} · срок {due_at}"
@@ -3105,9 +3248,10 @@ async def tick(bot: Bot, state: State) -> None:
     await send_standups(bot, state, ts)
     await send_digests(bot, state, ts)
     await send_boss_reports(bot, state, ts)
+    await send_weekly_reports(bot, state, ts)
     await auto_backup(bot, state, ts)
     keep_house(state, ts)
-    if not lifecycle.quiet(ts, state.tz):
+    if not lifecycle.quiet(ts, state.tz, state.conn):
         await ask_finished_themes(bot)
 
 
@@ -3126,7 +3270,7 @@ def keep_house(state: State, ts: int) -> None:
 
 async def send_digests(bot: Bot, state: State, ts: int) -> None:
     """Сводка по расписанию каждого борда; отметка живёт в настройках борда."""
-    if lifecycle.quiet(ts, state.tz):
+    if lifecycle.quiet(ts, state.tz, state.conn):
         return  # в выходные и ночью сводки не будят чат
     local = datetime.fromtimestamp(ts, state.tz)
     today = local.strftime("%Y-%m-%d")
@@ -3159,7 +3303,7 @@ async def send_boss_reports(bot: Bot, state: State, ts: int) -> None:
 
     Будни (выходные отсекает тихое окно); тумблер «📣 отчёты» в меню «🧰 профи».
     """
-    if lifecycle.quiet(ts, state.tz):
+    if lifecycle.quiet(ts, state.tz, state.conn):
         return
     local = datetime.fromtimestamp(ts, state.tz)
     today = local.strftime("%Y-%m-%d")
@@ -3214,10 +3358,67 @@ async def send_boss_reports(bot: Bot, state: State, ts: int) -> None:
                 done_marks = f"{done_marks} {today}:{mode[0]}".strip()
 
 
+def _area_flag(state: State, area_id: int, key: str) -> str:
+    row = state.conn.execute(
+        "SELECT value FROM settings_scoped WHERE scope = 'area' AND scope_id = ? AND key = ?",
+        (area_id, key),
+    ).fetchone()
+    return "" if row is None else str(row["value"])
+
+
+def _area_flag_set(state: State, area_id: int, key: str, value: str) -> None:
+    state.conn.execute(
+        "INSERT INTO settings_scoped (scope, scope_id, key, value, updated_at) VALUES ('area', ?, ?, ?, ?) "
+        "ON CONFLICT(scope, scope_id, key) DO UPDATE SET value = excluded.value, "
+        "updated_at = excluded.updated_at",
+        (area_id, key, value, now()),
+    )
+
+
+async def send_weekly_reports(bot: Bot, state: State, ts: int) -> None:
+    """Понедельник 10:00 — неделя области цифрами в личку руководителям."""
+    if lifecycle.quiet(ts, state.tz, state.conn):
+        return
+    local = datetime.fromtimestamp(ts, state.tz)
+    if local.weekday() != 0 or local.strftime("%H:%M") != WEEKLY_AT:
+        return
+    week = local.strftime("%G-W%V")
+    day_start = int(datetime(local.year, local.month, local.day, tzinfo=state.tz).timestamp())
+    week_start = day_start - 7 * 86400
+    rows = state.conn.execute(
+        "SELECT id, name FROM areas WHERE archived = 0 ORDER BY id"
+    ).fetchall()
+    for row in rows:
+        area_id = int(row["id"])
+        if _area_flag(state, area_id, WEEKLY_REPORT) == "off":
+            continue
+        if _area_flag(state, area_id, WEEKLY_LAST) == week:
+            continue
+        bosses = [
+            uid
+            for uid in board.bosses_of(state.conn, area_id)
+            if not board.on_vacation(state.conn, uid, ts)
+        ]
+        if not bosses:
+            continue
+        data = board.weekly_stats(state.conn, area_id, week_start, ts)
+        text = render.weekly_report_text(str(row["name"]), data, state.tz, week_start, ts)
+        arrived = False
+        for uid in bosses:
+            try:
+                await bot.send_message(uid, text)
+                arrived = True
+            except (TelegramForbiddenError, TelegramBadRequest) as exc:
+                log.info("недельный отчёт для %s не дошёл: %s", uid, exc)
+        if arrived:
+            with tx(state.conn):
+                _area_flag_set(state, area_id, WEEKLY_LAST, week)
+
+
 async def flush_notifications(bot: Bot, state: State, ts: int | None = None) -> None:
     """Личные уведомления очереди (назначили, упомянули) уходят в личку."""
     ts = ts or now()
-    if lifecycle.quiet(ts, state.tz):
+    if lifecycle.quiet(ts, state.tz, state.conn):
         return  # выходные и ночь: очередь терпеливо ждёт
     for note in lifecycle.pending(state.conn):
         if board.on_vacation(state.conn, int(note["user_id"]), ts):
@@ -3259,7 +3460,7 @@ STANDUP_LAST = "standup_last"
 
 async def send_standups(bot: Bot, state: State, ts: int) -> None:
     """Утренний стендап в личку тем, кто поставил /notify standup ЧЧ:ММ."""
-    if lifecycle.quiet(ts, state.tz):
+    if lifecycle.quiet(ts, state.tz, state.conn):
         return  # стендап — это про рабочие дни
     local = datetime.fromtimestamp(ts, state.tz)
     today = local.strftime("%Y-%m-%d")
@@ -3386,6 +3587,9 @@ ASKS: dict[str, tuple[str, str, str]] = {
     "hookadd": ("вебхук: «add URL create,move,close» или «del 3»", "hook", ""),
     "apikeyadd": ("ключ API: «create Имя» или «del 3»", "apikey", ""),
     "history": ("история задачи: номер, например «12»", "history", ""),
+    "digestat": ("время сводки в этот чат: «09:30» или «выкл»", "digest", ""),
+    "quiethours": ("ночные тихие часы: «22-09» (с 22 до 9) или «off»", "quiet", ""),
+    "import": ("скинь CSV файлом или вставь текст со строками задач", "import", ""),
 }
 
 # хвост аргументов для шагов меню, где команде нужен ключ (все участники сразу)
@@ -3477,7 +3681,13 @@ def menu_tools() -> InlineKeyboardMarkup:
             [_btn("🪝 вебхуки", "do:hook"), _btn("✏️ вебхук", "ask:hookadd")],
             [_btn("🔑 ключи API", "do:apikey"), _btn("✏️ ключ", "ask:apikeyadd")],
             [_btn("📊 журнал области", "do:usage"), _btn("🧩 мои шаблоны", "do:tpl")],
+            [
+                _btn("🗂 сводка по области", "do:digest:area"),
+                _btn("📊 недельный отчёт пн 10:00", "wrt:toggle"),
+            ],
             [_btn("📣 отчёт руководителю 10:00/18:00", "brt:toggle")],
+            [_btn("🤫 тихие часы", "ask:quiethours")],
+            [_btn("📥 импорт CSV", "ask:import")],
             [_btn("⬅ назад", "mn:root")],
         ]
     )
@@ -3506,6 +3716,7 @@ def menu_boards() -> InlineKeyboardMarkup:
                 _btn("🗂 мои по статусам в закреп", "do:pin:мои по статусам"),
             ],
             [_btn("🏗 создать область", "ask:area"), _btn("📄 мои области", "do:area:list")],
+            [_btn("⏰ время сводки в чат", "ask:digestat")],
             [_btn("⬅ назад", "mn:root")],
         ]
     )
@@ -3985,7 +4196,7 @@ async def auto_backup(bot: Bot, state: State, ts: int) -> None:
     manifest = backup.dump(state.conn, backup.BACKUP_DIR, tz=state.tz, why="по расписанию")
     backup.set_setting(state.conn, backup.BACKUP_LAST, today)
     chat = state.conn.execute("SELECT chat_id FROM chat_board LIMIT 1").fetchone()
-    if chat is None or lifecycle.quiet(ts, state.tz):
+    if chat is None or lifecycle.quiet(ts, state.tz, state.conn):
         return  # сама копия полезна и ночью, а трезвонить в чат — нечего
     try:
         await bot.send_message(int(chat["chat_id"]), f"💾 копия досок: {manifest['path']}")
@@ -4646,7 +4857,9 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "view": cmd_view,
     "views": cmd_views,
     "export": cmd_export,
+    "import": cmd_import,
     "digest": cmd_digest,
+    "quiet": cmd_quiet,
     "focus": cmd_focus,
     "load": cmd_load,
     "calendar": cmd_calendar,

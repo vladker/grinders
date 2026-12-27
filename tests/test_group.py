@@ -1,4 +1,4 @@
-# Групповой сценарий целиком: бот в чате с несколькими людьми — область из чата,
+﻿# Групповой сценарий целиком: бот в чате с несколькими людьми — область из чата,
 # команда из всех участников, общая доска, задачи и статусы из чата, напоминания по срокам.
 # Сеть не нужна: бот настоящий, сессия записывает вызовы API (как в test_bot.py).
 # pyright: reportOptionalSubscript=false
@@ -208,7 +208,7 @@ async def test_kanban_and_task_state_from_chat():
 
 
 async def test_due_reminder_reaches_assignee_once(monkeypatch):
-    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)  # рабочее окно
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda *_a: False)  # рабочее окно
     conn, bot, session = fresh()
     await three_people_posted(conn, bot)
     task_id = task_id_by_title(conn, "вторая задача")
@@ -236,7 +236,7 @@ async def test_due_reminder_reaches_assignee_once(monkeypatch):
 
 
 async def test_late_reminder_goes_to_chat_at_most_once_a_day(monkeypatch):
-    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)  # рабочее окно
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda *_a: False)  # рабочее окно
     conn, bot, session = fresh()
     await three_people_posted(conn, bot)
     task_id = task_id_by_title(conn, "вторая задача")

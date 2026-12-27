@@ -304,6 +304,68 @@ def boss_report_text(
     return "\n".join(lines)
 
 
+def area_digest_text(area_name: str, data: dict[str, Any], tz: ZoneInfo, ts: int) -> str:
+    """Сводка по области: одна картинка для всех досок сразу."""
+    lines = [f"<b>Область · {esc(area_name)}</b>", ""]
+    total = data["total"]
+    lines.append(
+        f"открытых {total['open']} · просрочено {total['late']} · "
+        f"в блоке {total['blocked']} · закрыто за сутки {total['closed24']}"
+    )
+    lines.append("")
+    for b in data["boards"]:
+        lines.append(
+            f"· {esc(b['name'])}: {b['open']} откр. · {b['late']} проср. · "
+            f"{b['blocked']} блок · {b['closed24']} готово"
+        )
+    if data["per_person"]:
+        lines.append("")
+        lines.append("<b>кто чем занят</b>")
+        for who, count in data["per_person"].items():
+            lines.append(f"· {esc(who)} — {count}")
+    lines.append("")
+    lines.append(f"<i>сводка на {stamp(ts, tz, '%d.%m %H:%M')}</i>")
+    return "\n".join(lines)
+
+
+def weekly_report_text(
+    area_name: str, data: dict[str, Any], tz: ZoneInfo, start: int, end: int
+) -> str:
+    """Недельный отчёт руководителю: итоги недели по области."""
+    period = f"{stamp(start, tz, '%d.%m')} — {stamp(end - 1, tz, '%d.%m')}"
+    lines = [f"<b>Неделя · {esc(area_name)}</b> · {period}", ""]
+    span = data["median_span"]
+    span_label = "—"
+    if span:
+        days, rem = divmod(span, 86400)
+        span_label = f"{days} дн." if days else f"{max(1, rem // 3600)} ч."
+    lines.append(
+        f"закрыто <b>{data['closed']}</b> · сейчас просрочено <b>{data['late']}</b> · "
+        f"медианный век задачи {span_label}"
+    )
+    if data["by_type"]:
+        lines.append("")
+        lines.append("<b>тип · задач · оценка → факт</b>")
+        for row in data["by_type"]:
+            est, sp = row.get("est"), row.get("sp")
+            plan = (
+                f"{_mins(est)} → {_mins(sp)}"
+                if est or sp
+                else "без времени"
+            )
+            lines.append(f"· {esc(str(row['name']))} · {row['n']} · {plan}")
+    lines.append("")
+    lines.append("<i>кнопка «📊 недельный отчёт» в 🧰 профи — выкл</i>")
+    return "\n".join(lines)
+
+
+def _mins(minutes: Any) -> str:
+    if not minutes:
+        return "—"
+    hours, rest = divmod(int(minutes), 60)
+    return f"{hours}ч{rest}м" if rest else f"{hours}ч"
+
+
 def load_text(board_name: str, people: list[dict[str, Any]], tz: ZoneInfo, ts: int) -> str:
     """Загрузка людей: полоска из задач, просрочки красным."""
     head = f"<b>Загрузка · {esc(board_name)}</b>"
@@ -503,13 +565,15 @@ _HELP_BLOCKS: list[tuple[str, str]] = [
         (
             "наблюдение",
             "/focus — где борд: лимиты и застоявшиеся задачи · /load — загрузка людей · "
-            "/calendar 30 — сроки и вехи тем на N дней · /digest — сводка сейчас",
+            "/calendar 30 — сроки и вехи тем на N дней · /digest — сводка сейчас · "
+            "/digest area — сводка по всем доскам области · /digest 09:30 — время сводки в чат",
         ),
         (
             "уведомления",
             "/notify on|off — лички «тебя назначили» и «тебя упомянули» · "
             "/notify standup 09:30 — утренний стендап в личку · /notify standup off · "
-            "в выходные и с 22:00 до 09:00 бот молчит, всё накопленное приходит в рабочее окно",
+            "в выходные и ночью бот молчит, всё накопленное приходит в рабочее окно · "
+            "/quiet 20-08 — ночное окно, /quiet off — ночью не молчать",
         ),
         (
             "приёмка и время",
@@ -569,7 +633,9 @@ _HELP_BLOCKS: list[tuple[str, str]] = [
         ),
         (
             "страховка",
-            "/undo · /undo list — выбрать, что отменять · /export · /digest · /usage — журнал области",
+            "/undo · /undo list — выбрать, что отменять · /export · /import (CSV-файл) · /digest "
+            "· /usage — журнал области · "
+            "отчёты руководителю: день 10:00/18:00 и неделя по понедельникам — тумблеры в 🧰 профи",
         ),
         ("меню", "/menu — все действия кнопками: ничего печатать не нужно, бот сам спросит, что он хочет"),
         (

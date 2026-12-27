@@ -1,4 +1,4 @@
-# Тесты гоняют слой мессенджера без сети: бот настоящий, сессия записывает вызовы.
+﻿# Тесты гоняют слой мессенджера без сети: бот настоящий, сессия записывает вызовы.
 # pyright: reportOptionalSubscript=false
 from __future__ import annotations
 
@@ -12,7 +12,15 @@ from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.filters import CommandObject
 from aiogram.methods import EditMessageText, SendMessage
-from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, PhotoSize, User
+from aiogram.types import (
+    CallbackQuery,
+    Chat,
+    Document,
+    InlineKeyboardMarkup,
+    Message,
+    PhotoSize,
+    User,
+)
 
 from tgkanban import board, lifecycle
 from tgkanban import bot as layer
@@ -185,7 +193,7 @@ async def test_next_grabs_the_top_of_the_queue():
 
 
 async def test_due_reminder_fires_once(monkeypatch):
-    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)  # рабочее окно
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda *_a: False)  # рабочее окно
     conn, bot, session = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("обычная без срока"))
     await layer.cmd_add(msg(bot, "/add"), bot, args("просроченная срок сегодня"))
@@ -828,7 +836,7 @@ async def test_tools_submenu_and_bulk_button():
 
 
 async def test_boss_reports_evening_morning_toggle(monkeypatch):
-    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda *_a: False)
     _, bot, session = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("сделанное"))
     await layer.cmd_add(msg(bot, "/add"), bot, args("работается"))
@@ -878,7 +886,7 @@ async def test_person_card_from_name_button():
 
 
 async def test_edit_desc_watch_flows(monkeypatch):
-    monkeypatch.setattr(layer.lifecycle, "quiet", lambda ts, tz: False)
+    monkeypatch.setattr(layer.lifecycle, "quiet", lambda *_a: False)
     conn, bot, session = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("старое имя"))
     await layer.cmd_invite(msg(bot, "/invite"), bot, args("@ivan"))
@@ -904,6 +912,87 @@ async def test_edit_desc_watch_flows(monkeypatch):
     await layer.cmd_move(msg(bot, "/move"), bot, args("1 готово"))
     await layer.flush_notifications(bot, layer.st())
     assert any("закрыта задача" in t and "новое имя" in t for t in sent_texts(session))
+
+
+async def test_area_digest_and_weekly_report():
+    _, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+    await layer.cmd_due(msg(bot, "/due"), bot, args("1 01.01.2025"))
+    await layer.cmd_digest(msg(bot, "/digest"), CommandObject(args="area"))
+    assert any("Область ·" in t and "просрочено 1" in t for t in sent_texts(session))
+    monday = int(datetime(2026, 12, 28, 10, 0, tzinfo=layer.st().tz).timestamp())
+    await layer.send_weekly_reports(bot, layer.st(), monday)
+    assert any("Неделя ·" in t for t in sent_texts(session))
+    before = len(sent_texts(session))
+    await layer.send_weekly_reports(bot, layer.st(), monday + 60)  # эта же неделя — дедуп
+    assert len(sent_texts(session)) == before
+    await layer.on_callback(callback(bot, "wrt:toggle"), bot)  # выкл
+    next_monday = int(datetime(2027, 1, 4, 10, 0, tzinfo=layer.st().tz).timestamp())
+    await layer.send_weekly_reports(bot, layer.st(), next_monday)
+    assert len(sent_texts(session)) == before
+
+
+async def test_digest_time_and_off(monkeypatch):
+    conn, bot, session = fresh()
+    await layer.cmd_digest(msg(bot, "/digest"), CommandObject(args="10:30"))
+    at = conn.execute("SELECT value FROM board_settings WHERE key = 'digest_time'").fetchone()["value"]
+    assert at == "10:30"
+    monday = int(datetime(2026, 12, 28, 10, 30, tzinfo=layer.st().tz).timestamp())
+    await layer.send_digests(bot, layer.st(), monday)
+    assert any("Сводка ·" in t for t in sent_texts(session))
+    await layer.cmd_digest(msg(bot, "/digest"), CommandObject(args="off"))
+    await layer.send_digests(bot, layer.st(), monday + 86400)
+    assert "Сводка ·" not in sent_texts(session)[-1]
+
+
+async def test_quiet_hours_command():
+    conn, bot, session = fresh()
+    await layer.cmd_quiet(msg(bot, "/quiet"), CommandObject(args="20-08"))
+    assert layer.lifecycle.quiet_hours_of(conn) == "20-08"
+    await layer.cmd_quiet(msg(bot, "/quiet"), CommandObject(args="25-99"))
+    assert any("формат" in t for t in sent_texts(session))
+    await layer.cmd_quiet(msg(bot, "/quiet"), CommandObject(args="off"))
+    assert layer.lifecycle.quiet_hours_of(conn) == "off"
+
+
+async def test_import_text_and_document(monkeypatch):
+    conn, bot, session = fresh()
+    await layer.cmd_import(
+        msg(bot, "/import"), bot, CommandObject(args="починить кран;@ann;быт;высокий;завтра;")
+    )
+    assert any("импортировано 1" in t for t in sent_texts(session))
+    assert board.get_task(conn, 1)["title"] == "починить кран"
+    # кнопка «📥 импорт CSV» → ждём файл; приходит документ — задачи создаются
+    await layer.cmd_import(msg(bot, "/import"), bot, CommandObject(args=""))
+    assert any("скинь CSV" in t for t in sent_texts(session))
+
+    async def fake_dl(bot_obj: object, file_id: str) -> bytes:
+        return "собрать отчёт;@ann;;;05.02;".encode()
+
+    monkeypatch.setattr(layer, "_download_file", fake_dl)
+    doc = msg(bot, "").model_copy(
+        update={
+            "document": Document.model_construct(
+                file_id="f1", file_unique_id="u1", file_name="t.csv", file_size=10
+            )
+        }
+    )
+    await layer.on_media(doc, bot)
+    assert any("импортировано 1" in t for t in sent_texts(session)[-2:])
+    assert board.get_task(conn, 2)["title"] == "собрать отчёт"
+
+
+async def test_add_dedup_confirm():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("починить экспорт в суперсете"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("починить экспорт в супрете"))
+    assert any("похожая задача уже есть" in t for t in sent_texts(session))
+    assert len(board.board_tasks(conn, 1)) == 1
+    await layer.on_callback(callback(bot, "dup:yes"), bot)
+    assert len(board.board_tasks(conn, 1)) == 2
+    await layer.cmd_add(msg(bot, "/add"), bot, args("починить экспорт в суперсете"))
+    await layer.on_callback(callback(bot, "dup:no"), bot)
+    assert len(board.board_tasks(conn, 1)) == 2
 
 
 def utc_ts(day: int, hour: int) -> int:

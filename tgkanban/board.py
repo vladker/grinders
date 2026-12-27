@@ -13,6 +13,9 @@
 
 from __future__ import annotations
 
+import csv
+import difflib
+import io
 import json
 import re
 import secrets
@@ -22,7 +25,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .db import now
-from .times import next_occurrence, parse_recurrence
+from .times import next_occurrence, parse_due, parse_recurrence
 
 
 class BoardError(Exception):
@@ -3426,6 +3429,86 @@ def tasks_done_on(
     return [dict(r) for r in rows]
 
 
+def area_boards(conn: sqlite3.Connection, area_id: int) -> list[dict[str, Any]]:
+    """Живые доски области: обзор смотрит на все, архив — нет."""
+    rows = conn.execute(
+        "SELECT * FROM boards WHERE area_id = ? AND archived_at IS NULL ORDER BY id", (area_id,)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def area_digest(conn: sqlite3.Connection, area_id: int, ts: int | None = None) -> dict[str, Any]:
+    """Взгляд на область целиком: открытые, просрочки, блок, закрыто за сутки — по всем доскам."""
+    ts = ts or now()
+    total = {"open": 0, "late": 0, "blocked": 0, "closed24": 0}
+    boards: list[dict[str, Any]] = []
+    per_person: dict[int, int] = {}
+    for b in area_boards(conn, area_id):
+        bid = int(b["id"])
+        row = conn.execute(
+            "SELECT "
+            "SUM(CASE WHEN t.closed_at IS NULL THEN 1 ELSE 0 END) AS open, "
+            "SUM(CASE WHEN t.closed_at IS NULL AND t.due_at IS NOT NULL AND t.due_at < ? "
+            "THEN 1 ELSE 0 END) AS late, "
+            "SUM(CASE WHEN t.closed_at IS NULL AND c.kind = 'blocked' THEN 1 ELSE 0 END) AS blocked, "
+            "SUM(CASE WHEN t.closed_at IS NOT NULL AND t.closed_at >= ? THEN 1 ELSE 0 END) AS closed24 "
+            "FROM tasks t JOIN columns c ON c.id = t.column_id "
+            "WHERE t.board_id = ? AND t.archived_at IS NULL",
+            (ts, ts - 86400, bid),
+        ).fetchone()
+        item = {"name": str(b["name"]), **{k: int(row[k] or 0) for k in total}}
+        boards.append(item)
+        for k in total:
+            total[k] += item[k]
+        for r in conn.execute(
+            "SELECT t.assignee_id, COUNT(*) AS n FROM tasks t JOIN columns c ON c.id = t.column_id "
+            "WHERE t.board_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
+            "AND c.kind IN ('doing','blocked','review') AND t.assignee_id IS NOT NULL "
+            "GROUP BY t.assignee_id",
+            (bid,),
+        ):
+            per_person[int(r["assignee_id"])] = per_person.get(int(r["assignee_id"]), 0) + int(r["n"])
+    return {
+        "boards": boards,
+        "total": total,
+        "per_person": {
+            display_name(conn, k): v for k, v in sorted(per_person.items(), key=lambda kv: -kv[1])
+        },
+    }
+
+
+def weekly_stats(conn: sqlite3.Connection, area_id: int, start: int, end: int) -> dict[str, Any]:
+    """Неделя области цифрами: закрыто, просрочено сейчас, оценка vs факт по типам, век задачи."""
+    closed = conn.execute(
+        "SELECT t.* FROM tasks t JOIN boards b ON b.id = t.board_id "
+        "WHERE b.area_id = ? AND t.closed_at IS NOT NULL AND t.closed_at >= ? AND t.closed_at < ? "
+        "AND t.archived_at IS NULL",
+        (area_id, start, end),
+    ).fetchall()
+    late_now = conn.execute(
+        "SELECT COUNT(*) FROM tasks t JOIN boards b ON b.id = t.board_id "
+        "WHERE b.area_id = ? AND t.closed_at IS NULL AND t.archived_at IS NULL "
+        "AND t.due_at IS NOT NULL AND t.due_at < ?",
+        (area_id, now()),
+    ).fetchone()[0]
+    by_type = conn.execute(
+        "SELECT COALESCE(tt.name, 'без типа') AS name, COUNT(*) AS n, "
+        "SUM(t.planned_min) AS est, SUM(t.spent_min) AS sp "
+        "FROM tasks t JOIN boards b ON b.id = t.board_id "
+        "LEFT JOIN task_types tt ON tt.id = t.type_id "
+        "WHERE b.area_id = ? AND t.closed_at IS NOT NULL AND t.closed_at >= ? AND t.closed_at < ? "
+        "AND t.archived_at IS NULL GROUP BY tt.name ORDER BY COUNT(*) DESC",
+        (area_id, start, end),
+    ).fetchall()
+    spans = sorted(int(r["closed_at"]) - int(r["created_at"]) for r in closed if r["created_at"])
+    return {
+        "closed": len(closed),
+        "late": late_now,
+        "by_type": [dict(r) for r in by_type],
+        "median_span": spans[len(spans) // 2] if spans else None,
+    }
+
+
 def tasks_in_progress(conn: sqlite3.Connection, board_id: int) -> list[dict[str, Any]]:
     """Открытые задачи в рабочих колонках: «в работе», «блок», «ревью»."""
     rows = conn.execute(
@@ -3438,6 +3521,153 @@ def tasks_in_progress(conn: sqlite3.Connection, board_id: int) -> list[dict[str,
         (board_id,),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+# --- импорт борда из CSV ------------------------------------------------
+
+
+IMPORT_ALIASES = {
+    "задача": "title",
+    "title": "title",
+    "исполнитель": "assignee",
+    "assignee": "assignee",
+    "ярлыки": "labels",
+    "labels": "labels",
+    "приоритет": "priority",
+    "priority": "priority",
+    "срок": "due",
+    "due": "due",
+    "due_at": "due",
+    "колонка": "column",
+    "column": "column",
+}
+IMPORT_ORDER = ("title", "assignee", "labels", "priority", "due", "column")
+
+
+def similar_open_task(
+    conn: sqlite3.Connection, board_id: int, title: str, threshold: float = 0.8
+) -> tuple[dict[str, Any], float] | None:
+    """Похожая открытая задача — защита от дублей при добавлении."""
+    low = (title or "").strip().lower()
+    if len(low) < 4:
+        return None
+    best: tuple[dict[str, Any], float] | None = None
+    for t in board_tasks(conn, board_id):
+        other = str(t["title"]).strip().lower()
+        if not other:
+            continue
+        ratio = difflib.SequenceMatcher(None, low, other).ratio()
+        if ratio >= threshold and (best is None or ratio > best[1]):
+            best = (t, ratio)
+    return best
+
+
+def parse_import(text: str) -> list[dict[str, str]]:
+    """CSV (или табулированный) текст в строки импорта: разделители «;» и «,».
+
+    Шапка бывает русская, английская (как у /export csv) или отсутствует —
+    тогда колонки идут в порядке «задача;исполнитель;ярлыки;приоритет;срок;колонка».
+    """
+    text = (text or "").lstrip("\ufeff").strip()
+    if not text:
+        return []
+    first = text.splitlines()[0]
+    delim = ";" if ";" in first else ("," if "," in first else "\t")
+    out: list[dict[str, str]] = []
+    header: list[str] | None = None
+    for raw in csv.reader(io.StringIO(text), delimiter=delim):
+        cells = [c.strip() for c in raw]
+        if not any(cells):
+            continue
+        mapped = [IMPORT_ALIASES.get(c.lower()) for c in cells]
+        if header is None and any(mapped):
+            header = [m or "" for m in mapped]
+            continue
+        if header is not None:
+            out.append({k: v for k, v in zip(header, cells, strict=False) if k and v})
+        else:
+            out.append({k: v for k, v in zip(IMPORT_ORDER, cells, strict=False) if v})
+    return out
+
+
+def import_tasks(
+    conn: sqlite3.Connection,
+    board_id: int,
+    actor_id: int,
+    rows: list[dict[str, str]],
+    tz: ZoneInfo,
+) -> tuple[int, list[str]]:
+    """Строки импорта становятся задачами; плохие строки отщёлкиваются, не роняя остальные."""
+    area_id = area_for_board(conn, board_id)
+    require(conn, actor_id, area_id, "task.create")
+    created = 0
+    skipped: list[str] = []
+    prio_inv = {label.lower(): prio for prio, label in PRIO_LABEL.items()}
+    for i, row in enumerate(rows, start=1):
+        title = (row.get("title") or "").strip()
+        if not title:
+            skipped.append(f"строка {i}: пусто")
+            continue
+        col_ref = (row.get("column") or "").strip()
+        if col_ref:
+            try:
+                pick_column(conn, board_id, col_ref)
+            except NotFound:
+                skipped.append(f"строка {i}: нет колонки «{col_ref}»")
+                continue
+        priority = 1
+        pspec = (row.get("priority") or "").strip().lower()
+        if pspec:
+            if pspec.isdigit() and 0 <= int(pspec) <= 3:
+                priority = int(pspec)
+            elif pspec in prio_inv:
+                priority = prio_inv[pspec]
+            else:
+                skipped.append(f"строка {i}: непонятный приоритет «{pspec}»")
+                continue
+        assignee: int | None = None
+        aspec = (row.get("assignee") or "").strip().lstrip("@")
+        if aspec:
+            person = conn.execute(
+                "SELECT u.tg_user_id FROM users u "
+                "JOIN area_members am ON am.user_id = u.tg_user_id AND am.area_id = ? "
+                "WHERE lower(u.username) = lower(?) OR u.full_name = ?",
+                (area_id, aspec, aspec),
+            ).fetchone()
+            if person is None:
+                skipped.append(f"строка {i}: в области нет человека «{aspec}»")
+                continue
+            assignee = int(person["tg_user_id"])
+        labels = tuple(
+            s for s in (x.strip().lstrip("#") for x in (row.get("labels") or "").split(",")) if s
+        )
+        due_spec = (row.get("due") or "").strip()
+        due_at: int | None = None
+        if due_spec:
+            if due_spec.isdigit() and len(due_spec) >= 9:  # как в /export csv: epoch
+                due_at = int(due_spec)
+            else:
+                try:
+                    due_at = parse_due(due_spec, tz)
+                except ValueError:
+                    skipped.append(f"строка {i}: непонятный срок «{due_spec}»")
+                    continue
+        try:
+            create_task(
+                conn,
+                board_id=board_id,
+                actor_id=actor_id,
+                title=title,
+                priority=priority,
+                assignee_id=assignee,
+                due_at=due_at,
+                labels=labels,
+                column_ref=col_ref or None,
+            )
+            created += 1
+        except (BoardError, ValueError) as exc:
+            skipped.append(f"строка {i}: {exc}")
+    return created, skipped
 
 
 # --- сохранённые фильтры (view) ---------------------------------------

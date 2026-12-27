@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Any
@@ -145,17 +146,43 @@ def set_policy(
     )
 
 
-# Тихое окно: выходные весь день, ночь — с 22:00 до 09:00 по местному
-# времени борда. В это время бот не шлёт напоминания, уведомлений,
-# стендапов и сводок; очереди копят и догоняют в ближайшее рабочее окно.
+# Тихое окно: выходные весь день; ночь — по глобальной настройке «quiet_hours»
+# вида «22-09» (по умолчанию), «off» — ночной тишины нет. В тихое время бот не
+# шлёт напоминания, уведомлений, стендапов и сводок; очереди копят и догоняют
+# в ближайшее рабочее окно.
 QUIET_FROM_HOUR = 22
 QUIET_TO_HOUR = 9
+QUIET_SPEC = re.compile(r"(\d{1,2})\s*[\-–]\s*(\d{1,2})")
 
 
-def quiet(ts: int, tz: ZoneInfo) -> bool:
-    """Сейчас тишина: суббота/воскресенье или ночь."""
+def quiet_hours_of(conn: sqlite3.Connection | None) -> str:
+    """Действующее ночное окно: «22-09» или «off»; пусто — значения по умолчанию."""
+    if conn is None:
+        return f"{QUIET_FROM_HOUR:02}-{QUIET_TO_HOUR:02}"
+    prefs = board.settings_for(conn, "quiet_hours") or {}
+    return str(prefs.get("value", "") or "").strip().lower()
+
+
+def quiet(ts: int, tz: ZoneInfo, conn: sqlite3.Connection | None = None) -> bool:
+    """Сейчас тишина: суббота/воскресенье или ночное окно настройки."""
     local = datetime.fromtimestamp(ts, tz)
-    return local.weekday() >= 5 or local.hour >= QUIET_FROM_HOUR or local.hour < QUIET_TO_HOUR
+    if local.weekday() >= 5:
+        return True  # выходные — как заказчик просил, весь день
+    spec = quiet_hours_of(conn)
+    if spec in ("off", "нет", "выкл"):
+        return False
+    if spec:
+        m = QUIET_SPEC.fullmatch(spec)
+        if not m:
+            return False
+        start, end = int(m.group(1)) % 24, int(m.group(2)) % 24
+    else:
+        start, end = QUIET_FROM_HOUR, QUIET_TO_HOUR
+    if start == end:
+        return False
+    if start < end:  # дневное окно, например «12-14»
+        return start <= local.hour < end
+    return local.hour >= start or local.hour < end
 
 
 def run_retention(conn: sqlite3.Connection, ts: int | None = None) -> dict[str, int]:
