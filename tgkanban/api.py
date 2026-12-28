@@ -177,7 +177,12 @@ def _web_scope(conn: Any, user_id: int, board_ref: str) -> tuple[dict[str, Any] 
 
 
 async def handle_index(request: web.Request) -> web.Response:
-    return web.Response(text=(WEB_DIR / "index.html").read_text(encoding="utf-8"), content_type="text/html")
+    # no-store: TMA/браузеры агрессивно кэшируют HTML — борд обязан обновляться сразу
+    return web.Response(
+        text=(WEB_DIR / "index.html").read_text(encoding="utf-8"),
+        content_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def handle_web_data(request: web.Request) -> web.Response:

@@ -151,6 +151,8 @@ main::-webkit-scrollbar{display:none}
 /* drag&drop: перетаскиваемая карточка и плейсхолдер места вставки */
 .card.dragging{opacity:.35}
 .card.nodrop{cursor:grabbing}
+.ghost{position:fixed; left:0; top:0; z-index:60; pointer-events:none; width:256px;
+  background:#fff; box-shadow:0 8px 24px rgba(9,30,66,.35); opacity:.95; transform-origin:0 0}
 .ph{border:2px dashed #b3bac5; background:rgba(255,255,255,.55); border-radius:var(--r);
   min-height:44px; flex:none}
 .list.drop-hi{outline:2px solid rgba(255,255,255,.7); outline-offset:2px}
@@ -528,7 +530,10 @@ document.addEventListener('click', e => {
   if (e.target.closest('[data-compclose]')) { compOpen = null; renderBoard(); return; }
   if (e.target.closest('[data-save]')) { createFromComposer(); return; }
   const card = e.target.closest('.card');
-  if (card) { openTask(card.dataset.id); return; }
+  if (card) {
+    if (Date.now() - (window.__draggedAt || 0) < 500) return;  // палец закончил drag — не открывать
+    openTask(card.dataset.id); return;
+  }
   const pick = e.target.closest('.pickrow');
   if (pick) { closePicker(); loadBoard(pick.dataset.board); }
 });
@@ -591,6 +596,14 @@ async function doMove(id, col, taskBlocked) {
     if (reason === null) return;
     reason = reason.trim();
     if (!reason) { toast('для колонки «Блок» нужна причина'); return; }
+  }
+  // оптимистично: карточка переезжает сразу, сеть догоняем в фоне
+  const from = DATA.columns.find(c => c.tasks.some(t => t.id === id));
+  const task = from && from.tasks.find(t => t.id === id);
+  if (task && from.id !== col.id) {
+    from.tasks = from.tasks.filter(t => t.id !== id);
+    col.tasks.push(task);
+    renderBoard();
   }
   try {
     await mut({action:'move', id, to: col.slug, reason});
@@ -669,6 +682,78 @@ function dragCleanup() {
   lanes.querySelectorAll('.dragging').forEach(c => c.classList.remove('dragging'));
   lanes.querySelectorAll('.drop-hi').forEach(l => l.classList.remove('drop-hi'));
 }
+
+/* --- палцевой drag (телефон/планшет): long-press 350мс -> карточка под пальцем --- */
+let tDrag = null;
+lanes.addEventListener('pointerdown', e => {
+  if (e.pointerType !== 'touch' || tDrag) return;
+  const card = e.target.closest('.card');
+  if (!card) return;
+  tDrag = {id: Number(card.dataset.id), card, pid: e.pointerId,
+    x0: e.clientX, y0: e.clientY, px: e.clientX, py: e.clientY, started: false,
+    timer: setTimeout(() => beginTouch(tDrag), 350)};
+  try { card.setPointerCapture(tDrag.pid); } catch (err) {}
+});
+lanes.addEventListener('pointermove', e => {
+  if (!tDrag || e.pointerId !== tDrag.pid) return;
+  if (!tDrag.started) {
+    if (Math.hypot(e.clientX - tDrag.x0, e.clientY - tDrag.y0) > 12) endTouch(false);
+    return;
+  }
+  e.preventDefault();
+  tDrag.px = e.clientX; tDrag.py = e.clientY;
+  tDrag.ghost.style.transform = `translate(${e.clientX - 110}px, ${e.clientY - 26}px) rotate(2deg)`;
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  const zone = el && el.closest('.cards');
+  if (zone) {
+    let ph = lanes.querySelector('.ph');
+    if (!ph) { ph = document.createElement('div'); ph.className = 'ph'; }
+    const after = [...zone.querySelectorAll('.card:not(.dragging)')]
+      .find(c => e.clientY < c.getBoundingClientRect().top + c.getBoundingClientRect().height / 2);
+    if (after) zone.insertBefore(ph, after); else zone.appendChild(ph);
+  }
+}, {passive: false});
+function beginTouch(t) {
+  if (!tDrag) return;
+  t.started = true;
+  t.ghost = t.card.cloneNode(true);
+  t.ghost.className = 'card ghost';
+  document.body.appendChild(t.ghost);
+  t.card.classList.add('dragging');
+  haptic('medium');
+  t.scrollTimer = setInterval(() => {   // авто-скролл канваса у краёв экрана
+    if (!tDrag || !tDrag.started) return clearInterval(t.scrollTimer);
+    const r = lanes.getBoundingClientRect();
+    if (t.px < r.left + 56) lanes.scrollLeft -= 14;
+    else if (t.px > r.right - 56) lanes.scrollLeft += 14;
+  }, 80);
+}
+function endTouch(commit) {
+  if (!tDrag) return;
+  clearTimeout(tDrag.timer);
+  if (tDrag.started) {
+    clearInterval(tDrag.scrollTimer);
+    tDrag.ghost.remove();
+    window.__draggedAt = Date.now();    // подавляем клик, который шлёт палец после drag
+    const id = tDrag.id, px = tDrag.px, py = tDrag.py;
+    dragCleanup();
+    tDrag = null;
+    if (commit) {
+      const el = document.elementFromPoint(px, py);
+      const list = el && el.closest('.list');
+      const col = list && DATA.columns.find(c => c.id === Number(list.dataset.col));
+      const task = DATA.columns.flatMap(c => c.tasks).find(t => t.id === id);
+      const fromCol = DATA.columns.find(c => c.tasks.some(t => t.id === id));
+      if (col && task && fromCol && col.id !== fromCol.id) doMove(id, col, !!task.blocked);
+    }
+  } else {
+    tDrag = null;                        // короткий тап — обычное открытие карточки
+  }
+}
+lanes.addEventListener('pointerup', e => {
+  if (tDrag && e.pointerId === tDrag.pid) endTouch(tDrag.started);
+});
+lanes.addEventListener('pointercancel', () => endTouch(false));
 
 $('lanes').innerHTML = '<section class="list"><div class="list-h"><h2>…</h2></div><div class="cards"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div></section>'.repeat(3);
 loadBoard();
