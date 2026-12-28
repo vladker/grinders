@@ -1579,6 +1579,24 @@ def close_task(
     return move_task(conn, task_id, actor_id, to="done")
 
 
+def reopen_task(conn: sqlite3.Connection, task_id: int, actor_id: int) -> dict[str, Any]:
+    """Вернуть закрытое к жизни: подзадача встаёт в колонку родителя,
+    остальным возвращаем closed_at = NULL в их же колонке."""
+    t = _guard_edit(conn, task_id, actor_id)
+    if t["closed_at"] is None:
+        raise BadInput("задача и так открыта")
+    column_id = int(t["column_id"])
+    if t["parent_id"] is not None:
+        column_id = int(get_task(conn, int(t["parent_id"]))["column_id"])
+    _undo(conn, actor_id, t, "reopen")
+    conn.execute(
+        "UPDATE tasks SET column_id = ?, closed_at = NULL, updated_at = ? WHERE id = ?",
+        (column_id, now(), int(task_id)),
+    )
+    _event(conn, int(task_id), actor_id, "reopen", None)
+    return get_task(conn, task_id)
+
+
 # --- приёмка ------------------------------------------------------------
 
 

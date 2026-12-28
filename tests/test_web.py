@@ -51,6 +51,10 @@ def conn():
         ensure_user(c, uid, name, name.title())
     with tx(c):
         area = create_area(c, "Разработка", ROOT)
+        c.execute(
+            "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)",
+            (area["id"], ANNA, int(time.time())),
+        )
         c.execute("INSERT INTO boards (area_id, name) VALUES (?, 'Основной')", (area["id"],))
         board_id = c.execute("SELECT id FROM boards WHERE area_id = ?", (area["id"],)).fetchone()["id"]
         add_default_columns(c, board_id)
@@ -96,6 +100,153 @@ async def test_web_data_shows_columns_and_rollups(client):
     assert task["late"] is True
     assert task["sub"] == {"total": 1, "done": 0, "planned_min": 0, "spent_min": 0}
     assert task["checks"] == {"total": 1, "done": 0}
+
+
+async def test_web_data_carries_pickers(client):
+    """Справочники области для пикеров модалки: люди, роли, словари."""
+    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT)})
+    data = await resp.json()
+    assert data["me_id"] == ROOT
+    assert data["role"] == "owner"
+    assert {m["name"] for m in data["members"]} == {"@root", "@anna"}
+    for key in ("labels", "types", "themes"):
+        assert isinstance(data[key], list)
+
+
+async def test_web_parity_actions_via_post(client):
+    """Все карточные действия бота доступны из борда: люди, чек-листы, метки,
+    заметки, подзадачи, зависимости, оценки, повтор, блок, копирование, удаление."""
+    conn = conn_of(client)
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn, BOARD_REF) if t["title"] == "собрать борд"
+    )
+
+    async def post(**body):
+        body.setdefault("id", task_id)
+        return await client.post("/api/web/task", params={"tma": initdata(ROOT)}, json=body)
+
+    # чек-лист: add / toggle / delete — ответ содержит свежее тело карточки
+    resp = await post(action="check_add", text="проверить борд")
+    assert resp.status == 200
+    assert len((await resp.json())["task"]["checks"]) == 2
+    resp = await post(action="check_toggle", index=2)
+    assert (await resp.json())["task"]["checks"][1]["done"] is True
+    resp = await post(action="check_del", index=2)
+    assert len((await resp.json())["task"]["checks"]) == 1
+
+    # заметки
+    resp = await post(action="note", text="комментарий с бора")
+    note = (await resp.json())["task"]["notes"][-1]
+    assert note["body"] == "комментарий с бора"
+    assert note["author_id"] == ROOT
+    resp = await post(action="note_del", note=note["id"])
+    assert (await resp.json())["task"]["notes"] == []
+
+    # ярлыки: неявный рождается и исчезает
+    resp = await post(action="label_add", name="#Срочно")
+    assert (await resp.json())["task"]["labels"] == ["срочно"]
+    resp = await post(action="label_del", name="срочно")
+    assert (await resp.json())["task"]["labels"] == []
+
+    # люди: исполнитель, помощник, приёмка, наблюдение
+    assert (await post(action="assign", user=ROOT)).status == 200
+    assert int(board.get_task(conn, task_id)["assignee_id"]) == ROOT
+    assert (await post(action="helper_add", user=ANNA)).status == 200
+    assert (await post(action="helper_del", user=ANNA)).status == 200
+    resp = await post(action="review", user=ANNA)
+    assert (await resp.json())["task"]["accept"] == "@anna"
+    resp = await post(action="watch")
+    assert (await resp.json())["watch"] is False  # автор следит автоматически — первый тап снимает
+    resp = await post(action="watch")
+    assert (await resp.json())["watch"] is True
+
+    # время и повтор
+    resp = await post(action="est", minutes=90)
+    assert (await resp.json())["task"]["estimate"] == 90
+    resp = await post(action="spent", minutes=30)
+    assert (await resp.json())["task"]["spent"] == 30
+    resp = await post(action="repeat", spec="каждый пн")
+    assert (await resp.json())["task"]["repeat"] == "каждый пн"
+    resp = await post(action="repeat", spec="нет")
+    assert (await resp.json())["task"]["repeat"] == ""
+
+    # подзадачи: создание, закрытие, возврат к жизни
+    resp = await post(action="sub_add", text="пункт работ")
+    sub_id = (await resp.json())["id"]
+    resp = await post(action="sub_close", sub=sub_id)
+    assert next(s for s in (await resp.json())["task"]["subtasks"] if s["id"] == sub_id)["done"] is True
+    resp = await post(action="sub_reopen", sub=sub_id)
+    assert next(s for s in (await resp.json())["task"]["subtasks"] if s["id"] == sub_id)["done"] is False
+
+    # зависимости
+    queue = board.pick_column(conn, BOARD_REF, "queue")
+    with tx(conn):
+        other = create_task(conn, board_id=BOARD_REF, actor_id=ROOT, title="ждать меня",
+                            column_id=int(queue["id"]))
+    resp = await post(action="dep_add", blocker=int(other["id"]))
+    assert (await resp.json())["task"]["blockers"][0]["id"] == int(other["id"])
+    resp = await post(action="dep_del", blocker=int(other["id"]))
+    assert (await resp.json())["task"]["blockers"] == []
+
+    # блок и разблок
+    resp = await post(action="block", reason="ждём доступ")
+    assert (await resp.json())["task"]["blocked"] == "ждём доступ"
+    resp = await post(action="unblock")
+    assert (await resp.json())["task"]["blocked"] is None
+
+    # дубль и удаление с отменой
+    resp = await post(action="dup")
+    copy_id = (await resp.json())["id"]
+    assert board.get_task(conn, copy_id)["title"] == "собрать борд"
+    resp = await post(action="del", id=copy_id)
+    assert (await resp.json())["title"] == "собрать борд"
+    undo = await post(action="undo")
+    assert (await undo.json())["ok"] is True
+
+    # back — вернуть выдавшему (ROOT создатель, у задачи другой исполнитель)
+    assert (await post(action="assign", user=ANNA)).status == 200
+    resp = await post(action="back", reason="нужны детали")
+    t = (await resp.json())["task"]
+    assert t["assignee"] == "@root"
+    assert t["notes"]  # причина осталась заметкой
+
+    # ошибка прав: не-участник не может ничего из этого
+    out = await client.post(
+        "/api/web/task", params={"tma": initdata(999)},
+        json={"action": "note", "id": task_id, "text": "грязь"},
+    )
+    assert out.status == 403
+
+
+async def test_web_archived_and_search(client):
+    """Панели архива и поиска: GET с той же подписью, чужой — 403."""
+    conn = conn_of(client)
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn, BOARD_REF) if t["title"] == "собрать борд"
+    )
+    await client.post(
+        "/api/web/task", params={"tma": initdata(ROOT)}, json={"action": "archive", "id": task_id}
+    )
+    resp = await client.get("/api/web/archived", params={"tma": initdata(ROOT), "board": BOARD_REF})
+    rows = await resp.json()
+    assert rows
+    assert rows[0]["id"] == task_id
+    assert rows[0]["column"]
+    # вернуть из архива прямо из панели
+    resp = await client.post(
+        "/api/web/task", params={"tma": initdata(ROOT)},
+        json={"action": "archive", "id": task_id, "on": False},
+    )
+    assert resp.status == 200
+
+    resp = await client.get(
+        "/api/web/search", params={"tma": initdata(ROOT), "board": BOARD_REF, "q": "собрать"}
+    )
+    assert [r["id"] for r in await resp.json()] == [task_id]
+    outsider = await client.get(
+        "/api/web/search", params={"tma": initdata(999), "board": BOARD_REF, "q": "собрать"}
+    )
+    assert outsider.status == 403
 
 
 async def test_web_task_detail_and_outsider(client):

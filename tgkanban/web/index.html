@@ -35,7 +35,15 @@ header{
 .pick h1{font-size:17px; font-weight:700; text-shadow:0 1px 1px rgba(9,30,66,.3)}
 .pick .chev{width:26px; height:26px; border-radius:6px; background:rgba(255,255,255,.24);
   display:grid; place-items:center; color:#fff}
-.me{margin-left:auto; margin-top:12px}
+.tools{display:flex; align-items:center; gap:6px; margin-left:auto; margin-top:12px}
+.tools input{background:rgba(255,255,255,.24); color:#fff; border:none; border-radius:6px;
+  padding:6px 9px; font:inherit; font-size:13px; width:150px; outline:none}
+.tools input::placeholder{color:rgba(255,255,255,.7)}
+.tbtn{height:30px; border-radius:6px; background:rgba(255,255,255,.24); color:#fff;
+  padding:0 10px; font-size:13px; display:inline-flex; align-items:center; gap:5px}
+.tbtn:hover{background:rgba(255,255,255,.36)}
+.tbtn.on{background:#fff; color:var(--accent); font-weight:700}
+.me{margin-top:12px}
 main{
   display:flex; gap:12px; align-items:flex-start; overflow-x:auto; overflow-y:hidden;
   padding:2px 12px calc(12px + env(safe-area-inset-bottom)); height:calc(100vh - 60px);
@@ -83,14 +91,14 @@ main::-webkit-scrollbar{display:none}
 .ov{position:fixed; inset:0; z-index:9; display:none; place-items:center; padding:24px;
   background:rgba(9,30,66,.56)}
 .ov.on{display:grid}
-.dlg{width:min(760px,94vw); max-height:92dvh; overflow-y:auto; background:#f7f8fa;
+.dlg{width:min(820px,94vw); max-height:92dvh; overflow-y:auto; background:#f7f8fa;
   border-radius:12px; box-shadow:0 8px 24px rgba(9,30,66,.4); color:var(--ink)}
 .dlg-h{position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:8px;
   padding:10px 14px; background:#f7f8fa; border-bottom:1px solid var(--line)}
 .dlg-h .x{width:28px; height:28px; border-radius:6px; color:var(--sub); font-size:15px}
 .dlg-h .x:hover{background:#e3e6ea}
 .dlg-h .cid{font-size:13px; color:var(--faint)}
-.dlg-in{display:grid; grid-template-columns:1fr 216px; gap:0}
+.dlg-in{display:grid; grid-template-columns:1fr 232px; gap:0}
 .dlg-main{padding:14px 16px 24px; min-width:0}
 .dlg h2{font-size:19px; font-weight:600; margin:10px 0 2px; overflow-wrap:anywhere}
 .dlg .subhead{font-size:12.5px; color:var(--faint)}
@@ -100,16 +108,34 @@ main::-webkit-scrollbar{display:none}
 .blk{background:#fff; border-radius:8px; box-shadow:var(--shadow); padding:10px 12px; margin:12px 0}
 .blk h3{font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.04em;
   color:var(--sub); margin-bottom:8px; display:flex; gap:6px; align-items:center}
-.item{display:flex; gap:8px; align-items:flex-start; font-size:14px; padding:4px 0}
+.item{display:flex; gap:8px; align-items:flex-start; font-size:14px; padding:4px 0; cursor:pointer}
 .item .box{width:16px; height:16px; border-radius:4px; border:2px solid #8c9bab; flex:none;
   margin-top:2px; display:grid; place-items:center; font-size:10px; color:#fff}
 .item .box.on{background:var(--accent); border-color:var(--accent)}
 .item.done .txt{color:var(--faint); text-decoration:line-through}
+.item .txt{flex:1; overflow-wrap:anywhere; min-width:0}
+.ix{color:var(--faint); font-size:14px; padding:0 2px; flex:none; visibility:hidden}
+.item:hover .ix, .lb:hover .ix{visibility:visible}
+.ix:hover{color:var(--danger)}
+.addrow{display:flex; gap:6px; margin-top:6px; align-items:center}
+.addrow input{flex:1; min-width:0; background:#fff; border:2px solid var(--accent);
+  border-radius:6px; padding:6px 9px; font:inherit; font-size:13.5px; outline:none}
+.linkbtn{display:flex; align-items:center; gap:6px; color:var(--sub); font-size:13px;
+  padding:5px 0; border-radius:4px; width:100%; text-align:left}
+.linkbtn:hover{background:#eef1f4; color:var(--ink)}
 .act{display:flex; gap:10px; padding:9px 0; border-top:1px solid var(--line); font-size:13.5px}
 .act .av2{width:30px; height:30px; border-radius:99px; background:#5e6c84; color:#fff;
   font-size:11px; font-weight:700; display:grid; place-items:center; flex:none}
 .act .who{font-size:12.5px; color:var(--sub); margin-bottom:3px}
 .act .body{white-space:pre-wrap; overflow-wrap:anywhere}
+.note-in{display:flex; gap:10px; margin-top:10px}
+.note-in textarea{flex:1; background:#fff; border-radius:8px; box-shadow:var(--shadow);
+  padding:8px 10px; font:inherit; font-size:14px; resize:none; border:1px solid var(--line);
+  outline:none; min-height:38px}
+.note-in textarea:focus{border-color:var(--accent)}
+.hitem{display:flex; gap:8px; align-items:baseline; font-size:12.5px; color:var(--sub);
+  padding:5px 0; border-top:1px solid var(--line)}
+.hitem .hwhen{margin-left:auto; color:var(--faint); white-space:nowrap; font-size:11.5px}
 .side{padding:14px 14px 24px; border-left:1px solid var(--line)}
 .side h3{font-size:12px; font-weight:700; color:var(--sub); margin:0 0 6px}
 .srow{display:flex; gap:8px; align-items:flex-start; font-size:13.5px; padding:6px 0;
@@ -119,7 +145,18 @@ main::-webkit-scrollbar{display:none}
   padding:7px 8px; border-radius:6px; font-size:13.5px; color:var(--ink)}
 .sbtn:disabled{color:var(--faint); cursor:default}
 .sbtn:not(:disabled):hover{background:#eef1f4}
+.sbtn b{margin-left:auto; font-weight:600; text-align:right; overflow-wrap:anywhere}
+.sbtn.on{color:var(--accent); font-weight:600}
 .side .grp{margin-top:16px}
+.avrow{display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:2px 0 4px}
+.chip{display:inline-flex; align-items:center; gap:5px; border-radius:99px; padding:3px 9px;
+  font-size:12.5px; background:#eef1f4; color:var(--ink)}
+.chip .ix{visibility:visible; font-size:13px}
+.mini-add{width:24px; height:24px; border-radius:99px; background:#dcdfe4; color:var(--sub);
+  font-size:15px; display:grid; place-items:center; flex:none}
+.mini-add:hover{background:#c8ccd3; color:var(--ink)}
+.lb.clk{cursor:pointer}
+.lb .ix{visibility:visible; color:rgba(9,30,66,.6)}
 /* inline-редактирование в модалке (P3a): клик по полю -> textarea/input, автосейв */
 .fld{cursor:text; border-radius:4px}
 .fld:hover{background:rgba(9,30,66,.05)}
@@ -164,18 +201,25 @@ main::-webkit-scrollbar{display:none}
   display:flex; align-items:center; gap:12px}
 .toast.on{opacity:1; transform:translate(-50%,0); pointer-events:auto}
 .toast button{color:#85c8f5; font-weight:700; font-size:13.5px}
-/* борд-пикер — bottom sheet, палитра Trello (референс open-ui tag-bottom-sheet) */
+/* bottom sheet: борд-пикер и все общие пикеры (open-ui tag-bottom-sheet) */
 .picker{position:fixed; left:0; right:0; bottom:0; z-index:10; max-height:70dvh;
   background:var(--list); border-radius:16px 16px 0 0; box-shadow:0 -6px 24px rgba(9,30,66,.35);
   transform:translateY(102%); transition:transform .32s cubic-bezier(.32,.72,0,1);
-  padding:8px 0 calc(10px + env(safe-area-inset-bottom))}
+  padding:8px 0 calc(10px + env(safe-area-inset-bottom)); overflow-y:auto}
 .picker.on{transform:translateY(0)}
+#sheet{z-index:12}
 .grab{width:36px; height:4px; border-radius:99px; background:#b3bac5; margin:2px auto 8px}
 .picker h2{font-size:15px; padding:0 16px 8px; color:var(--sub)}
 .pickrow{display:flex; align-items:center; gap:10px; padding:12px 16px; font-size:15px;
   color:var(--ink); background:var(--list); border-top:1px solid #dcdfe4; cursor:pointer}
 .pickrow.cur{color:var(--accent); font-weight:700}
 .pickrow .area{margin-left:auto; font-size:12px; color:var(--faint)}
+.pickrow .sub{margin-left:auto; font-size:12px; color:var(--faint); max-width:45%;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pickrow .ldot{width:14px; height:14px; border-radius:4px; flex:none}
+.sheet-in{display:flex; gap:6px; padding:10px 16px 4px; align-items:center}
+.sheet-in input{flex:1; min-width:0; background:#fff; border:1px solid var(--line);
+  border-radius:6px; padding:7px 9px; font:inherit; font-size:14px; outline:none}
 .state{position:fixed; inset:0; display:none; place-items:center; z-index:20;
   background:var(--canvas); text-align:center; padding:32px; color:#fff}
 .state .box{max-width:340px}
@@ -191,6 +235,8 @@ main::-webkit-scrollbar{display:none}
   .dlg{width:100%; max-width:none; height:100dvh; max-height:100dvh; border-radius:0}
   .dlg-in{grid-template-columns:1fr}
   .side{border-left:none; border-bottom:1px solid var(--line); order:-1}
+  .tools input{width:90px}
+  .tbtn span{display:none}
 }
 @media (prefers-reduced-motion:reduce){.card,.picker{transition:none}}
 </style>
@@ -199,6 +245,12 @@ main::-webkit-scrollbar{display:none}
 <header>
   <div class="crumb" id="crumb"></div>
   <div class="pick" id="pick"><h1 id="bname">…</h1><span class="chev">▾</span></div>
+  <div class="tools">
+    <input id="q" placeholder="поиск…" autocomplete="off">
+    <button class="tbtn" id="btn-mine" title="только мои задачи">◉ <span>мои</span></button>
+    <button class="tbtn" id="btn-undo" title="отменить последнее действие">↶</button>
+    <button class="tbtn" id="btn-arch" title="архив доски">▤</button>
+  </div>
   <div class="me" id="me"></div>
 </header>
 <main id="lanes"></main>
@@ -219,6 +271,12 @@ main::-webkit-scrollbar{display:none}
   <div id="picker-body"></div>
 </div>
 
+<div class="picker" id="sheet" aria-hidden="true">
+  <div class="grab"></div>
+  <h2 id="sheet-h"></h2>
+  <div id="sheet-body"></div>
+</div>
+
 <div class="state" id="state"><div class="box" id="state-box"></div></div>
 <div class="toast" id="toast" role="status"></div>
 
@@ -231,12 +289,18 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 const fmt = ts => ts ? new Date(ts*1000).toLocaleDateString('ru-RU',{day:'2-digit',month:'short'}) : '';
 const fmtFull = ts => ts ? new Date(ts*1000).toLocaleString('ru-RU') : '';
 const initials = name => String(name||'?').trim().split(/\s+/).map(w=>w[0]).slice(0,2).join('').toUpperCase();
+const dur = min => { min = min|0; if (!min) return ''; const h = Math.floor(min/60), r = min%60;
+  return (h ? h + ' ч' : '') + (h && r ? ' ' : '') + (r ? r + ' мин' : ''); };
 
-// палитра меток Trello, цвет закрепляется за именем (детерминированно)
-const LABEL_COLORS = ['#61bd4f','#f2d600','#ff9f1a','#eb5a46','#0079bf','#ff78cb','#a864a8','#00c2e0','#8790a3'];
-const labelColor = name => {
+// палитра меток Trello; цвет из словаря области (эмодзи) либо по хэшу имени
+const EMO_COLOR = {'⚪':'#dfe4ea','🔴':'#eb5a46','🟠':'#ff9f1a','🟡':'#f2d600','🟢':'#61bd4f',
+  '🔵':'#0079bf','🟣':'#a864a8','⚫':'#172b4d'};
+const FALLBACK_COLORS = ['#61bd4f','#f2d600','#ff9f1a','#eb5a46','#0079bf','#ff78cb','#a864a8','#00c2e0','#8790a3'];
+const labelColor = (name, dict) => {
+  const emo = dict && dict[name];
+  if (emo && EMO_COLOR[emo]) return EMO_COLOR[emo];
   let h = 0; for (const c of String(name)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return LABEL_COLORS[h % LABEL_COLORS.length];
+  return FALLBACK_COLORS[h % FALLBACK_COLORS.length];
 };
 const PRIO = {2:{c:'#ff9f1a'}, 3:{c:'#eb5a46'}};
 const KIND_DOT = {backlog:'#8c9bab', queue:'#0079bf', doing:'#ff9f1a', blocked:'#eb5a46', review:'#a864a8', done:'#61bd4f'};
@@ -254,7 +318,22 @@ const ICON = {
   tag:'<svg viewBox="0 0 24 24"><path d="M20 13.5 13.5 20a2 2 0 0 1-2.8 0L4 13.3a2 2 0 0 1-.6-1.5V5a1 1 0 0 1 1-1h6.8a2 2 0 0 1 1.5.6l7.3 7.2a2 2 0 0 1 0 1.7z"/><circle cx="8" cy="8" r="1"/></svg>',
   move:'<svg viewBox="0 0 24 24"><path d="M5 12h14M13 5l7 7-7 7"/></svg>',
   archive:'<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></svg>',
+  eye:'<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>',
+  repeat:'<svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>',
+  clock:'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>',
+  star:'<svg viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6 .8-4.4 4.2 1.1 6.1L12 16.8 6.6 19.7l1.1-6.1L3.3 9.4l6-.8z"/></svg>',
+  copy:'<svg viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  back:'<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>',
+  trash:'<svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></svg>',
+  link:'<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>',
+  done:'<svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>',
 };
+const ACT_RU = {create:'создал(а)', move:'переместил(а)', close:'закрыл(а)', reopen:'вернул(а)',
+  assign:'назначил(а)', priority:'приоритет', due:'срок', block:'заблокировал(а)', unblock:'разблокировал(а)',
+  label:'ярлык', check:'чек-лист', note:'заметка', helper:'помощник', accept:'приёмка', est:'оценка',
+  spent:'время', repeat:'повтор', type:'тип', theme:'тема', archive:'в архив', unarchive:'из архива',
+  order:'порядок', attach:'вложение', depends:'зависимость', unlink:'снял(а) зависимость',
+  delete:'удалил(а)', result:'результат'};
 
 async function api(path, params) {
   const q = new URLSearchParams(params||{});
@@ -272,10 +351,14 @@ function showError(err) {
   $('state').style.display = 'grid';
 }
 
-function labsHtml(labels) {
-  return labels.length ? `<div class="labs">${labels.map(l=>
-    `<span class="lb" style="background:${labelColor(l)}">${esc(l)}</span>`).join('')}</div>` : '';
+function labsHtml(labels, dict, removable) {
+  if (!labels.length) return '';
+  return `<div class="labs">${labels.map(l =>
+    `<span class="lb${removable?' clk':''}" style="background:${labelColor(l, dict)}"
+      ${removable?`data-lbl="${esc(l)}"`:''}>${esc(l)}${removable?`<span class="ix" data-dellabel="${esc(l)}">×</span>`:''}</span>`).join('')}</div>`;
 }
+
+let mineOnly = false;
 
 function cardHtml(t) {
   const m = [];
@@ -283,7 +366,7 @@ function cardHtml(t) {
     `<span class="m" style="color:${PRIO[t.priority].c};font-weight:600">${ICON.flag}${esc({2:'высокий',3:'критический'}[t.priority])}</span>`);
   if (t.due_at) m.push(`<span class="m ${t.late?'late':''}">${ICON.cal}${fmt(t.due_at)}</span>`);
   if (t.checks.total) m.push(`<span class="m">${ICON.check}${t.checks.done}/${t.checks.total}</span>`);
-  if (t.sub.total) m.push(`<span class="m ${t.sub.done===t.sub.total?'':''}">${ICON.sub}${t.sub.done}/${t.sub.total}</span>`);
+  if (t.sub.total) m.push(`<span class="m">${ICON.sub}${t.sub.done}/${t.sub.total}</span>`);
   if (t.notes) m.push(`<span class="m">${ICON.chat}${t.notes}</span>`);
   if (t.helpers) m.push(`<span class="m">${ICON.users}${t.helpers}</span>`);
   if (t.blocked) m.push(`<span class="m blk" title="${esc(t.blocked)}">${ICON.ban}заблокирована</span>`);
@@ -303,9 +386,11 @@ function renderBoard() {
   $('crumb').textContent = DATA.board.area || '';
   $('bname').textContent = DATA.board.name;
   $('me').innerHTML = `<span class="av" style="margin-left:0;background:rgba(255,255,255,.28)" title="${esc(DATA.me)}">${esc(initials(DATA.me))}</span>`;
+  $('btn-mine').classList.toggle('on', mineOnly);
   $('lanes').innerHTML = DATA.columns.map(c => {
     const over = c.wip != null && c.count > c.wip ? ' over' : '';
-    const cards = c.tasks.map(cardHtml).join('') || '<div class="empty">пусто</div>';
+    const tasks = mineOnly ? c.tasks.filter(t => t.assignee === DATA.me) : c.tasks;
+    const cards = tasks.map(cardHtml).join('') || `<div class="empty">${mineOnly && c.tasks.length ? 'здесь нет ваших задач' : 'пусто'}</div>`;
     const comp = compOpen === c.id ? composerHtml() : '';
     return `<section class="list" data-col="${c.id}"><div class="list-h">
       <span class="dot" style="background:${KIND_DOT[c.kind]||'#8c9bab'}"></span>
@@ -328,6 +413,7 @@ async function loadBoard(boardId) {
   const p = {}; if (boardId) p.board = boardId;
   try { DATA = await api('/api/web/data', p); renderBoard(); } catch(e) { if (!e.shown) console.error(e); showError(e); }
 }
+const refreshSoon = () => loadBoard(DATA ? DATA.board.id : null);   // борд догоняет без блокировки модалки
 
 /* --- модалка карточки: фокус внутрь, возврат открывателю (open-ui Asana impl checks) --- */
 let lastFocus = null;
@@ -362,11 +448,8 @@ addEventListener('pointerup', e => {
   if (dy > 80) closeDlg();
 });
 
-function itemRow(done, text) {
-  return `<div class="item${done?' done':''}"><span class="box${done?' on':''}">${done?'✓':''}</span><span class="txt">${esc(text)}</span></div>`;
-}
-
 async function openTask(id) {
+  chkEditing = false; subEditing = false;
   openDlg('<div style="padding:16px"><div class="skel"></div><div class="skel"></div></div>', '#'+id);
   let d; try { d = await api('/api/web/task', {id}); } catch(e) { openDlg(`<div style="padding:16px"><p>${esc(e.message)}</p></div>`, '#'+id); return; }
   renderTask(d);
@@ -376,42 +459,89 @@ const PRIO_NAMES = ['низкий','обычный','высокий','крити
 
 function renderTask(d) {
   CUR = d;
-  const sec = [];
-  if (d.checks.length) sec.push(`<div class="blk"><h3>${ICON.check}чек-лист ${d.checks.filter(c=>c.done).length}/${d.checks.length}</h3>
-    ${d.checks.map(c=>itemRow(c.done, c.text)).join('')}</div>`);
-  if (d.subtasks.length) sec.push(`<div class="blk"><h3>${ICON.sub}подзадачи ${d.subtasks.filter(s=>s.done).length}/${d.subtasks.length}</h3>
-    ${d.subtasks.map(s=>itemRow(s.done, s.title)).join('')}</div>`);
-  const notes = d.notes.length ? `<div class="blk"><h3>${ICON.chat}активность</h3>
-    ${d.notes.slice().reverse().map(n=>`<div class="act"><span class="av2">${esc(initials(n.author))}</span>
-      <div><div class="who">${esc(n.author)} · ${fmt(n.at)}</div><div class="body">${esc(n.body)}</div></div></div>`).join('')}</div>` : '';
+  const dict = d.label_colors || {};
+
+  // --- левая колонка: чек-лист, подзадачи, зависимости, комментарии, история ---
+  const chk = `<div class="blk"><h3>${ICON.check}чек-лист ${d.checks.filter(c=>c.done).length}/${d.checks.length}</h3>
+    ${d.checks.map(c=>`<div class="item${c.done?' done':''}" data-chk="${c.index}">
+      <span class="box${c.done?' on':''}">${c.done?'✓':''}</span><span class="txt">${esc(c.text)}</span>
+      <button class="ix" data-chkdel="${c.index}" aria-label="удалить пункт">×</button></div>`).join('')}
+    <button class="linkbtn" data-chkadd>+ добавить пункт</button>
+    ${chkEditing ? `<div class="addrow"><input id="chk-in" placeholder="пункт чек-листа…">
+      <button class="cbtn" data-chksave>Добавить</button></div>` : ''}
+  </div>`;
+  const subs = `<div class="blk"><h3>${ICON.sub}подзадачи ${d.subtasks.filter(s=>s.done).length}/${d.subtasks.length}</h3>
+    ${d.subtasks.map(s=>`<div class="item${s.done?' done':''}" data-subtoggle="${s.id}" data-done="${s.done?1:0}">
+      <span class="box${s.done?' on':''}">${s.done?'✓':''}</span><span class="txt">${esc(s.title)}</span></div>`).join('')}
+    <button class="linkbtn" data-subadd>+ добавить подзадачу</button>
+    ${subEditing ? `<div class="addrow"><input id="sub-in" placeholder="название подзадачи…">
+      <button class="cbtn" data-subsave>Добавить</button></div>` : ''}
+  </div>`;
+  const deps = (d.blockers.length || d.dependents.length) ? `<div class="blk"><h3>${ICON.link}зависимости</h3>
+    ${d.blockers.map(b=>`<div class="item" data-open="${b.id}"><span class="txt">${b.closed?'✓ ':''}ждёт #${b.id}: ${esc(b.title)}</span>
+      <button class="ix" data-depdel="${b.id}" aria-label="снять">×</button></div>`).join('')}
+    ${d.dependents.map(b=>`<div class="item" data-open="${b.id}"><span class="txt">ждёт нас: #${b.id} ${esc(b.title)}</span></div>`).join('')}
+  </div>` : '';
+  const notes = `${d.notes.map(n=>`<div class="act"><span class="av2">${esc(initials(n.author))}</span>
+    <div style="flex:1;min-width:0"><div class="who">${esc(n.author)} · ${fmtFull(n.at)}
+      ${n.author_id === DATA.me_id ? `<button class="ix" data-notedel="${n.id}" aria-label="удалить">×</button>` : ''}</div>
+      <div class="body">${esc(n.body)}</div></div></div>`).join('')}
+    <div class="note-in"><textarea id="note-in" rows="1" placeholder="написать комментарий…"></textarea>
+      <button class="cbtn" data-notesave>Ок</button></div>`;
+  const hist = d.history.length ? `<div class="blk"><h3>история</h3>
+    ${d.history.map(h=>`<div class="hitem"><span>${esc(h.who)} · ${esc(ACT_RU[h.action]||h.action)}${h.detail?' — '+esc(h.detail):''}</span>
+      <span class="hwhen">${fmt(h.at)}</span></div>`).join('')}</div>` : '';
+
+  // --- правая колонка: все карточные действия бота ---
   const side = [];
+  side.push(`<h3>участники</h3>`);
+  side.push(`<button class="sbtn" data-pick="assign">${ICON.person}исполнитель <b>${esc(d.assignee || 'не назначен')}</b></button>`);
+  side.push(`<div class="avrow">${d.helpers.map(h=>
+    `<span class="chip"><span class="av" style="width:18px;height:18px;font-size:9px;margin-left:0;background:#8c9bab">${esc(initials(h.name))}</span>${esc(h.name)}<button class="ix" data-delhelper="${h.id}" aria-label="убрать">×</button></span>`).join('')}
+    <button class="mini-add" data-pick="helper" aria-label="добавить помощника">+</button></div>`);
+  side.push(`<button class="sbtn${d.watch?' on':''}" data-act="watch">${ICON.eye}${d.watch?'наблюдаю':'следить за задачей'}</button>`);
+  side.push(`<button class="sbtn" data-pick="review">${ICON.done}приёмка <b>${esc(d.accept || 'не нужна')}</b></button>`);
+
+  side.push(`<div class="grp"><h3>детали</h3>`);
   side.push(`<div class="srow">${ICON.list}${esc(d.column)}</div>`);
+  side.push(`<div class="srow fld${d.late?' late':''}" data-fld="due">${ICON.cal}${d.due_at?fmtFull(d.due_at):'срок не задан'}</div>`);
+  side.push(`<button class="sbtn" data-act="rep">${ICON.repeat}повтор <b>${esc(d.repeat || 'нет')}</b></button>`);
   side.push(`<div class="prchips">${[0,1,2,3].map(p =>
     `<button class="prp p${p}${p === (d.priority|0) ? ' on' : ''}" data-prio="${p}">${PRIO_NAMES[p]}</button>`).join('')}</div>`);
-  side.push(`<div class="srow fld${d.late?' late':''}" data-fld="due">${ICON.cal}${d.due_at?fmtFull(d.due_at):'срок не задан'}</div>`);
-  if (d.assignee) side.push(`<div class="srow">${ICON.person}${esc(d.assignee)}</div>`);
-  if (d.helpers.length) side.push(`<div class="srow">${ICON.users}${esc(d.helpers.join(', '))}</div>`);
-  side.push(`<div class="srow">${ICON.person}создал(а): ${esc(d.creator)}</div>`);
-  if (d.theme) side.push(`<div class="srow">${ICON.tag}${esc(d.theme)}</div>`);
-  if (d.type) side.push(`<div class="srow">${ICON.tag}${esc(d.type)}</div>`);
+  side.push(`<button class="sbtn" data-act="est">${ICON.clock}оценка <b>${esc(dur(d.estimate) || '—')}</b></button>`);
+  side.push(`<button class="sbtn" data-act="spent">${ICON.clock}потрачено <b>${esc(dur(d.spent) || '—')}</b></button>`);
+  side.push(`<button class="sbtn" data-pick="type">${ICON.tag}тип <b>${esc(d.type || 'нет')}</b></button>`);
+  side.push(`<button class="sbtn" data-pick="theme">${ICON.tag}тема <b>${esc(d.theme || 'нет')}</b></button>`);
+  side.push(`<button class="sbtn" data-act="deps">${ICON.link}ждёт задачу…</button>`);
+  side.push(`</div>`);
+
+  side.push(`<div class="grp"><h3>ярлыки</h3>
+    ${labsHtml(d.labels, dict, true) || '<p class="subhead">нет ярлыков</p>'}
+    <button class="sbtn" data-act="lbl">${ICON.tag}изменить ярлыки</button></div>`);
+
+  const doneCol = DATA.columns.find(c => c.kind === 'done');
+  side.push(`<div class="grp"><h3>действия</h3><div id="mv-panel">
+    ${doneCol && d.column !== doneCol.name ? `<button class="sbtn" data-act="close">${ICON.done}закрыть</button>` : ''}
+    <button class="sbtn" data-act="mv">${ICON.move}переместить</button>
+    ${d.blocked ? `<button class="sbtn" data-act="unblock">${ICON.ban}снять блок</button>`
+                : `<button class="sbtn" data-act="block">${ICON.ban}заблокировать</button>`}
+    <button class="sbtn" data-act="back">${ICON.back}вернуть выдавшему</button>
+    <button class="sbtn" data-act="dup">${ICON.copy}дублировать</button>
+    <button class="sbtn" data-act="arch">${ICON.archive}архивировать</button>
+    <button class="sbtn" style="color:var(--danger)" data-act="del">${ICON.trash}удалить</button>
+  </div></div>`);
+
   openDlg(`<div class="dlg-in"><div class="dlg-main">
-      ${labsHtml(d.labels)}
+      ${labsHtml(d.labels, dict)}
       <h2 class="fld" data-fld="title">${esc(d.title)}</h2>
       ${d.blocked ? `<div class="banner">${ICON.ban} ${esc(d.blocked)}</div>` : ''}
       ${d.description ? `<div class="desc fld" data-fld="desc">${esc(d.description)}</div>` : '<p class="subhead fld" data-fld="desc">+ добавить описание</p>'}
-      ${sec.join('')}
-      ${notes || '<p class="subhead" style="margin-top:14px">комментариев нет</p>'}
-    </div><aside class="side">
-      <h3>подробнее</h3>${side.join('')}
-      ${d.labels.length ? `<div class="grp"><h3>ярлыки</h3><div class="labs">${d.labels.map(l=>
-        `<span class="lb" style="background:${labelColor(l)}">${esc(l)}</span>`).join('')}</div></div>` : ''}
-      <div class="grp"><h3>действия</h3>
-        <div id="mv-panel">
-          <button class="sbtn" data-act="mv">${ICON.move}переместить</button>
-          <button class="sbtn" data-act="arch">${ICON.archive}архивировать</button>
-        </div>
-      </div>
-    </aside></div>`, '#'+d.id);
+      ${chk}${subs}${deps}
+      <div class="blk"><h3>${ICON.chat}активность</h3>${notes}</div>
+      ${hist}
+    </div><aside class="side">${side.join('')}</aside></div>`, '#'+d.id);
+  if (chkEditing) { const i = $('chk-in'); if (i) i.focus(); }
+  if (subEditing) { const i = $('sub-in'); if (i) i.focus(); }
 }
 
 /* --- P3a: inline-редактирование карточки (title/desc/priority/due), optimistic + 409 --- */
@@ -454,11 +584,8 @@ async function saveEdit(action, value) {
   if (action === 'set_due') body.value = value; else body.text = value;
   try {
     const r = await mut(body);
-    CUR.updated_at = r.updated_at;
-    if (action === 'set_title') CUR.title = String(value);
-    if (action === 'set_desc') CUR.description = value;
-    if (action === 'set_due') { CUR.due_at = value; CUR.late = value != null && value < Math.floor(Date.now()/1000); }
-    hapticDone(); renderTask(CUR); loadBoard(DATA.board.id);
+    if (r.task) { CUR = r.task; hapticDone(); renderTask(CUR); }
+    refreshSoon();
   } catch (err) {
     toast(err.message);
     if (err.conflict && err.task) renderTask(err.task);
@@ -469,12 +596,82 @@ async function setPriority(p) {
   if (p === (CUR.priority|0)) return;
   try {
     const r = await mut({action:'set_priority', id: CUR.id, value: p, if_updated_at: CUR.updated_at});
-    CUR.priority = p; CUR.updated_at = r.updated_at;
-    hapticDone(); renderTask(CUR); loadBoard(DATA.board.id);
+    if (r.task) { CUR = r.task; hapticDone(); renderTask(CUR); }
+    refreshSoon();
   } catch (err) {
     toast(err.message);
     if (err.conflict && err.task) renderTask(err.task);
   }
+}
+
+/* --- универсальный bottom-sheet (пикеры, архив, поиск) --- */
+function openSheet(title, bodyHtml) {
+  $('sheet-h').textContent = title;
+  $('sheet-body').innerHTML = bodyHtml;
+  $('sheet').classList.add('on'); $('sheet').setAttribute('aria-hidden','false');
+  $('sheet').scrollTop = 0;
+  haptic('light');
+}
+function closeSheet() {
+  $('sheet').classList.remove('on'); $('sheet').setAttribute('aria-hidden','true');
+}
+const sheetEl = $('sheet');
+sheetEl.addEventListener('click', e => { if (e.target === sheetEl) closeSheet(); });
+let sheetY = null, sheetDrag = false;
+sheetEl.addEventListener('pointerdown', e => { sheetDrag = true; sheetY = e.clientY; sheetEl.style.transition = 'none'; });
+addEventListener('pointermove', e => {
+  if (!sheetDrag) return;
+  sheetEl.style.transform = `translateY(${Math.max(0, e.clientY - sheetY)}px)`;
+});
+addEventListener('pointerup', e => {
+  if (!sheetDrag) return;
+  sheetDrag = false; sheetEl.style.transition = '';
+  if (e.clientY - sheetY > 70) closeSheet(); else sheetEl.style.transform = '';
+});
+
+function memberRows(kind) {
+  const cur = kind === 'assign' ? CUR.assignee_id : kind === 'review' ? CUR.accept_id : null;
+  const rows = DATA.members.map(m =>
+    `<div class="pickrow${m.id===cur?' cur':''}" data-set="${kind}" data-user="${m.id}">
+      <span class="av" style="margin-left:0;width:28px;height:28px">${esc(initials(m.name))}</span>${esc(m.name)}</div>`);
+  const clear = {assign: 'снять исполнителя', helper: null, review: 'приёмка не нужна'}[kind];
+  if (clear) rows.unshift(`<div class="pickrow" data-set="${kind}" data-user=""><b style="color:var(--sub)">${clear}</b></div>`);
+  openSheet(kind === 'assign' ? 'исполнитель' : kind === 'helper' ? 'добавить помощника' : 'кто принимает работу', rows.join(''));
+}
+function pickRows(kind) {
+  const opts = kind === 'type'
+    ? (DATA.types||[]).map(t => ({id: t.id, name: t.name, on: t.id === CUR.type_id}))
+    : (DATA.themes||[]).map(t => ({id: t.id, name: t.title, on: t.id === CUR.theme_id}));
+  const rows = opts.map(o => `<div class="pickrow${o.on?' cur':''}" data-set="${kind}" data-id="${o.id}">${esc(o.name)}</div>`);
+  rows.unshift(`<div class="pickrow" data-set="${kind}" data-id=""><b style="color:var(--sub)">${kind==='type'?'без типа':'убрать тему'}</b></div>`);
+  openSheet(kind === 'type' ? 'тип задачи' : 'тема', rows.join(''));
+}
+function openLabelPick() {
+  const known = new Map((DATA.labels||[]).map(l => [l.name, l]));
+  const all = new Set([...(DATA.labels||[]).map(l=>l.name), ...CUR.labels]);
+  const rows = [...all].sort().map(n => {
+    const on = CUR.labels.includes(n);
+    const l = known.get(n);
+    return `<div class="pickrow${on?' cur':''}" data-lbltoggle="${esc(n)}">
+      <span class="ldot" style="background:${labelColor(n, CUR.label_colors)}"></span>
+      ${esc(n)}${on?' ✓':''}</div>`;
+  });
+  openSheet('ярлыки', `<div class="sheet-in"><input id="lbl-new" placeholder="новый ярлык…">
+    <button class="cbtn" data-lblcreate>создать</button></div>` + rows.join(''));
+}
+async function openArchived() {
+  let rows;
+  try { rows = await api('/api/web/archived', {board: DATA.board.id}); } catch(e) { toast(e.message); return; }
+  openSheet('архив доски', rows.length ? rows.map(t => `<div class="pickrow" data-unarch="${t.id}">
+    ${esc(t.title)}<span class="sub">${esc(t.column)} · ${fmt(t.archived_at)}</span>
+    <b style="color:var(--accent)">вернуть</b></div>`).join('') : '<div class="pickrow" style="color:var(--faint)">архив пуст</div>');
+}
+async function doSearch(q) {
+  let rows;
+  try { rows = await api('/api/web/search', {board: DATA.board.id, q}); } catch(e) { toast(e.message); return; }
+  openSheet('поиск: ' + q, rows.length ? rows.map(t => `<div class="pickrow" data-open="${t.id}">
+    #${t.id} ${esc(t.title)}<span class="sub">${esc(t.column)}</span></div>`).join('')
+    : '<div class="pickrow" style="color:var(--faint)">ничего не найдено</div>');
 }
 
 /* --- борд-пикер: bottom sheet --- */
@@ -504,6 +701,85 @@ addEventListener('pointerup', e => {
   if (e.clientY - pickY > 70) closePicker(); else pickerEl.style.transform = '';
 });
 
+/* --- карточные действия: один диспетчер на все кнопки модалки --- */
+let chkEditing = false, subEditing = false;
+
+async function act(action, extra) {
+  try {
+    const r = await mut(Object.assign({action, id: CUR.id}, extra||{}));
+    if (action === 'watch') { CUR.watch = r.watch; hapticDone(); renderTask(CUR); return; }
+    if (r.task) { CUR = r.task; hapticDone(); renderTask(CUR); }
+    else hapticDone();
+    refreshSoon();
+  } catch (err) { toast(err.message); }
+}
+
+function actionButtons(btn) {
+  const a = btn.dataset.act;
+  if (a === 'mv') { toggleMovePanel(); return; }
+  if (a === 'mvback') { renderActions(); return; }
+  if (a === 'arch') { archiveTask(); return; }
+  if (a === 'watch') { act('watch'); return; }
+  if (a === 'dup') {
+    mut({action:'dup', id: CUR.id})
+      .then(() => { hapticDone(); toast('копия создана в очереди'); refreshSoon(); })
+      .catch(err => toast(err.message));
+    return;
+  }
+  if (a === 'close') {
+    const doneCol = DATA.columns.find(c => c.kind === 'done');
+    doMove(CUR.id, doneCol, !!CUR.blocked);
+    return;
+  }
+  if (a === 'block') {
+    const reason = window.prompt('Причина блока:');
+    if (reason === null) return;
+    if (!reason.trim()) { toast('нужна причина'); return; }
+    act('block', {reason});
+    return;
+  }
+  if (a === 'unblock') { act('unblock'); return; }
+  if (a === 'back') {
+    const reason = window.prompt('Почему возвращаете? (можно пусто)');
+    if (reason === null) return;
+    act('back', {reason});
+    return;
+  }
+  if (a === 'del') {
+    if (!window.confirm(`Удалить задачу «${CUR.title}»?`)) return;
+    const id = CUR.id;
+    mut({action:'del', id}).then(r => {
+      closeDlg(); refreshSoon();
+      toast('удалена', async () => { await mut({action:'undo'}); await loadBoard(DATA.board.id); });
+    }).catch(err => toast(err.message));
+    return;
+  }
+  if (a === 'deps') {
+    const raw = window.prompt('Номер задачи, которую ждём:');
+    if (raw === null || !/^\d+$/.test(raw.trim())) { if (raw) toast('нужен номер задачи'); return; }
+    act('dep_add', {blocker: Number(raw.trim())});
+    return;
+  }
+  if (a === 'lbl') { openLabelPick(); return; }
+  if (a === 'rep') {
+    const opts = ['каждый день','по будням','каждый месяц','каждые 3 дня','нет'];
+    openSheet('повтор задачи', opts.map(o => `<div class="pickrow${(o==='нет'? !CUR.repeat : CUR.repeat===o)?' cur':''}" data-rep="${esc(o)}">${esc(o)}</div>`).join('')
+      + '<div class="pickrow" data-rep="__own">своя формулировка… <span class="sub">каждый пн, каждые 10 дней</span></div>');
+    return;
+  }
+  if (a === 'est') {
+    openSheet('оценка времени', [['30 мин',30],['1 час',60],['2 часа',120],['4 часа',240],['своя…',null],['снять',-1]]
+      .map(([n,v]) => `<div class="pickrow" data-est="${v}">${n}</div>`).join(''));
+    return;
+  }
+  if (a === 'spent') {
+    openSheet('потрачено', [['+30 мин',30],['+1 час',60],['+4 часа',240],['своя…',null],['обнулить',-1]]
+      .map(([n,v]) => `<div class="pickrow" data-spent="${v}">${n}</div>`).join(''));
+    return;
+  }
+}
+
+/* --- большой кликабельный диспетчер документа --- */
 document.addEventListener('click', e => {
   const prb = e.target.closest('[data-prio]');
   if (prb && CUR) { setPriority(Number(prb.dataset.prio)); return; }
@@ -519,12 +795,132 @@ document.addEventListener('click', e => {
     return;
   }
   if (e.target.closest('[data-clear-due]')) { saveEdit('set_due', null); return; }
-  const fld = e.target.closest('.fld');
-  if (fld && CUR && $('ov').classList.contains('on')) { startEdit(fld); return; }
-  const act = e.target.closest('[data-act]');
-  if (act && CUR) { act.dataset.act === 'mv' ? toggleMovePanel() : archiveTask(); return; }
+
+  if (CUR) {
+    const dl = e.target.closest('[data-dellabel]');
+    if (dl) { act('label_del', {name: dl.dataset.dellabel}); return; }
+    const lt = e.target.closest('[data-lbltoggle]');
+    if (lt) {
+      const n = lt.dataset.lbltoggle;
+      const off = CUR.labels.includes(n);
+      act(off ? 'label_del' : 'label_add', {name: n});
+      return;
+    }
+    if (e.target.closest('[data-lblcreate]')) {
+      const inp = $('lbl-new');
+      const n = inp && inp.value.trim();
+      if (!n) { toast('введите имя ярлыка'); return; }
+      act('label_add', {name: n}).then(openLabelPick);
+      return;
+    }
+    const chkdel = e.target.closest('[data-chkdel]');
+    if (chkdel) { act('check_del', {index: Number(chkdel.dataset.chkdel)}); return; }
+    const chk = e.target.closest('[data-chk]');
+    if (chk) { act('check_toggle', {index: Number(chk.dataset.chk)}); return; }
+    if (e.target.closest('[data-chkadd]')) { chkEditing = !chkEditing; renderTask(CUR); return; }
+    if (e.target.closest('[data-chksave]')) {
+      const inp = $('chk-in'); const v = inp && inp.value.trim();
+      if (v) { chkEditing = true; act('check_add', {text: v}); }
+      return;
+    }
+    const sub = e.target.closest('[data-subtoggle]');
+    if (sub) {
+      const id = Number(sub.dataset.subtoggle), done = sub.dataset.done === '1';
+      act(done ? 'sub_reopen' : 'sub_close', {sub: id});
+      return;
+    }
+    if (e.target.closest('[data-subadd]')) { subEditing = !subEditing; renderTask(CUR); return; }
+    if (e.target.closest('[data-subsave]')) {
+      const inp = $('sub-in'); const v = inp && inp.value.trim();
+      if (v) { subEditing = true; act('sub_add', {text: v}); }
+      return;
+    }
+    const ndel = e.target.closest('[data-notedel]');
+    if (ndel) { act('note_del', {note: Number(ndel.dataset.notedel)}); return; }
+    if (e.target.closest('[data-notesave]')) {
+      const ta = $('note-in'); const v = ta && ta.value.trim();
+      if (v) act('note', {text: v});
+      return;
+    }
+    const depdel = e.target.closest('[data-depdel]');
+    if (depdel) { act('dep_del', {blocker: Number(depdel.dataset.depdel)}); return; }
+    const hh = e.target.closest('[data-delhelper]');
+    if (hh) { act('helper_del', {user: Number(hh.dataset.delhelper)}); return; }
+    const pk = e.target.closest('[data-pick]');
+    if (pk) {
+      const k = pk.dataset.pick;
+      if (k === 'type' || k === 'theme') pickRows(k); else memberRows(k);
+      return;
+    }
+    const act2 = e.target.closest('[data-act]');
+    if (act2) { actionButtons(act2); return; }
+  }
   const mv = e.target.closest('[data-mv-slug]');
   if (mv && CUR) { doMove(CUR.id, DATA.columns.find(c=>c.slug===mv.dataset.mvSlug), !!CUR.blocked); return; }
+  if (e.target.closest('[data-act="mvback"]')) { renderActions(); return; }
+
+  // sheet-строки (работают и с открытой модалкой, и без неё)
+  const set = e.target.closest('[data-set]');
+  if (set && CUR) {
+    const kind = set.dataset.set;
+    if ('user' in set.dataset) {
+      const u = set.dataset.user === '' ? null : Number(set.dataset.user);
+      closeSheet(); act(kind, {user: u});
+    } else {
+      const id = set.dataset.id === '' ? null : Number(set.dataset.id);
+      closeSheet(); act(kind === 'type' ? 'type_set' : 'theme_set', {[kind === 'type' ? 'type' : 'theme']: id});
+    }
+    return;
+  }
+  const rep = e.target.closest('[data-rep]');
+  if (rep && CUR) {
+    closeSheet();
+    if (rep.dataset.rep === '__own') {
+      const spec = window.prompt('Как повторять? примеры: каждый пн, каждые 3 дня, каждый месяц');
+      if (spec && spec.trim()) act('repeat', {spec: spec.trim()});
+      return;
+    }
+    act('repeat', {spec: rep.dataset.rep});
+    return;
+  }
+  const est = e.target.closest('[data-est]');
+  if (est && CUR) {
+    closeSheet();
+    let v = Number(est.dataset.est);
+    if (v === -1) { act('est', {minutes: null}); return; }
+    if (v === null || est.dataset.est === 'null') {
+      const raw = window.prompt('Оценка в минутах:');
+      if (!raw || !/^\d+$/.test(raw.trim())) return;
+      v = Number(raw.trim());
+    }
+    act('est', {minutes: v});
+    return;
+  }
+  const sp = e.target.closest('[data-spent]');
+  if (sp && CUR) {
+    closeSheet();
+    let v = Number(sp.dataset.spent);
+    if (v === -1) { act('spent', {minutes: null}); return; }
+    if (sp.dataset.spent === 'null') {
+      const raw = window.prompt('Сколько минут приписать?');
+      if (!raw || !/^\d+$/.test(raw.trim())) return;
+      v = Number(raw.trim());
+    }
+    act('spent', {minutes: v});
+    return;
+  }
+  const ua = e.target.closest('[data-unarch]');
+  if (ua) {
+    closeSheet();
+    mut({action:'archive', id: Number(ua.dataset.unarch), on: false})
+      .then(() => { refreshSoon(); toast('возвращена из архива'); }).catch(err => toast(err.message));
+    return;
+  }
+  const op = e.target.closest('[data-open]');
+  if (op) { closeSheet(); openTask(op.dataset.open); return; }
+
+  const fld = e.target.closest('.fld');
+  if (fld && CUR && $('ov').classList.contains('on')) { startEdit(fld); return; }
   const add = e.target.closest('[data-add]');
   if (add) { compOpen = Number(add.dataset.add); renderBoard(); return; }
   if (e.target.closest('[data-compclose]')) { compOpen = null; renderBoard(); return; }
@@ -535,8 +931,10 @@ document.addEventListener('click', e => {
     openTask(card.dataset.id); return;
   }
   const pick = e.target.closest('.pickrow');
-  if (pick) { closePicker(); loadBoard(pick.dataset.board); }
+  if (pick && pick.dataset.board) { closePicker(); loadBoard(pick.dataset.board); }
 });
+
+// Enter в полях чек-листа/подзадач/комментария
 document.addEventListener('keydown', e => {
   const ta = document.activeElement;
   if (ta && ta.tagName === 'TEXTAREA' && ta.closest('.comp')) {
@@ -544,11 +942,35 @@ document.addEventListener('keydown', e => {
     if (e.key === 'Escape') { compOpen = null; renderBoard(); }
     return;
   }
-  if (e.key === 'Escape') { closeDlg(); closePicker(); }
+  if (ta && ta.id === 'chk-in' && e.key === 'Enter') { chkEditing = true; act('check_add', {text: ta.value.trim()}); return; }
+  if (ta && ta.id === 'sub-in' && e.key === 'Enter') { subEditing = true; act('sub_add', {text: ta.value.trim()}); return; }
+  if (ta && ta.id === 'note-in' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); act('note', {text: ta.value.trim()}); return; }
+  if (ta && ta.id === 'lbl-new' && e.key === 'Enter') {
+    const n = ta.value.trim();
+    if (n) act('label_add', {name: n}).then(openLabelPick);
+    return;
+  }
+  if (e.key === 'Enter' && document.activeElement === $('q')) { const v = $('q').value.trim(); if (v) doSearch(v); return; }
+  if (e.key === 'Escape') {
+    if ($('sheet').classList.contains('on')) { closeSheet(); return; }
+    closeDlg(); closePicker();
+  }
   if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('card')) openTask(e.target.dataset.id);
 });
 
-/* --- мутации P2: композер, перемещение, архив (оптимистично + откат тостом) --- */
+/* --- кнопка «Отменить» в шапке (ботовый /undo) --- */
+$('btn-undo').addEventListener('click', async () => {
+  try {
+    const r = await mut({action: 'undo'});
+    toast(r.message || 'отменено');
+    await loadBoard(DATA.board.id);
+    if (CUR) { try { renderTask(await api('/api/web/task', {id: CUR.id})); } catch(e){ closeDlg(); } }
+  } catch (err) { toast(err.message); }
+});
+$('btn-mine').addEventListener('click', () => { mineOnly = !mineOnly; if (DATA) renderBoard(); });
+$('btn-arch').addEventListener('click', openArchived);
+
+/* --- мутации: композер, перемещение, архив (оптимистично + откат тостом) --- */
 let CUR = null;          // открытая в модалке задача
 let compOpen = null;     // id списка с открытым композером (переживает перезагрузку)
 
@@ -623,8 +1045,7 @@ function toggleMovePanel() {
 function renderActions() {
   const panel = $('mv-panel');
   delete panel.dataset.open;
-  panel.innerHTML = `<button class="sbtn" data-act="mv">${ICON.move}переместить</button>
-    <button class="sbtn" data-act="arch">${ICON.archive}архивировать</button>`;
+  renderTask(CUR);
 }
 async function archiveTask() {
   const id = CUR.id;
@@ -635,11 +1056,9 @@ async function archiveTask() {
     toast('архивирована', async () => { await mut({action:'archive', id, on: false}); await loadBoard(DATA.board.id); });
   } catch (err) { toast(err.message); }
 }
-document.addEventListener('click', e => {
-  if (e.target.closest('[data-act="mvback"]')) renderActions();
-});
 
-/* --- drag&drop только для указателя-мыши; на тач-экранах — «переместить» в модалке --- */let dragId = null;
+/* --- drag&drop только для указателя-мыши; на тач-экранах — long-press drag --- */
+let dragId = null;
 const lanes = $('lanes');
 lanes.addEventListener('dragstart', e => {
   const card = e.target.closest('.card');
@@ -683,7 +1102,7 @@ function dragCleanup() {
   lanes.querySelectorAll('.drop-hi').forEach(l => l.classList.remove('drop-hi'));
 }
 
-/* --- палцевой drag (телефон/планшет): long-press 350мс -> карточка под пальцем --- */
+/* --- пальцевой drag (телефон/планшет): long-press 350мс -> карточка под пальцем --- */
 let tDrag = null;
 lanes.addEventListener('pointerdown', e => {
   if (e.pointerType !== 'touch' || tDrag) return;
@@ -757,7 +1176,7 @@ lanes.addEventListener('pointercancel', () => endTouch(false));
 
 $('lanes').innerHTML = '<section class="list"><div class="list-h"><h2>…</h2></div><div class="cards"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div></section>'.repeat(3);
 loadBoard();
-setInterval(() => { if (DATA && !$('ov').classList.contains('on') && !$('picker').classList.contains('on')) loadBoard(DATA.board.id); }, 45000);
+setInterval(() => { if (DATA && !$('ov').classList.contains('on') && !$('picker').classList.contains('on') && !$('sheet').classList.contains('on')) loadBoard(DATA.board.id); }, 45000);
 </script>
 </body>
 </html>

@@ -18,7 +18,7 @@ import aiohttp
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 from aiohttp import web
 
-from . import board
+from . import board, times
 
 log = logging.getLogger("tgkanban.api")
 
@@ -219,9 +219,23 @@ async def handle_web_data(request: web.Request) -> web.Response:
             "kind": str(c["kind"]), "wip": c["wip_limit"], "count": board.active_count(conn, int(c["id"])),
             "tasks": tasks,
         })
+    # справочники области — для пикеров модалки (исполнитель, метки, тип, тема)
+    area_id = board.area_for_board(conn, int(picked["id"]))
+    members = [
+        {"id": int(m["user_id"]), "name": board.display_name(conn, int(m["user_id"]))}
+        for m in board.members(conn, area_id)
+    ]
     return web.json_response({
         "me": board.display_name(conn, user_id),
+        "me_id": user_id,
+        "role": board.role_of(conn, user_id, area_id),
         "boards": options, "board": picked, "columns": columns, "ts": ts,
+        "members": members,
+        "labels": [{"name": str(lb["name"]), "color": str(lb["color"] or "")}
+                   for lb in board.list_labels(conn, area_id)],
+        "types": [{"id": int(x["id"]), "name": str(x["name"])} for x in board.list_types(conn, area_id)],
+        "themes": [{"id": int(x["id"]), "title": str(x["title"])}
+                   for x in board.list_themes(conn, area_id)],
     })
 
 
@@ -244,47 +258,86 @@ async def handle_web_task(request: web.Request) -> web.Response:
         conn.execute("SELECT title FROM themes WHERE id = ?", (t["theme_id"],)).fetchone()
         if t["theme_id"] is not None else None
     )
-    return web.json_response(_web_task_json(conn, t, theme_row))
+    return web.json_response(_web_task_json(conn, t, theme_row, user_id=user_id))
 
 
-def _web_task_json(conn: Any, t: dict[str, Any], theme_row: Any = None) -> dict[str, Any]:
-    """Карточка задачи для модалки: GET и ответ 409 (конфликт) используют одно тело."""
+def _web_task_json(
+    conn: Any, t: dict[str, Any], theme_row: Any = None, user_id: int | None = None
+) -> dict[str, Any]:
+    """Карточка задачи для модалки: GET, ответы мутаций и 409 используют одно тело."""
     if t.get("theme_id") is not None and theme_row is None:
         theme_row = conn.execute(
             "SELECT title FROM themes WHERE id = ?", (t["theme_id"],)
         ).fetchone()
     notes = [
-        {"body": str(n["body"]), "author": board.display_name(conn, n["author_id"]), "at": n["created_at"]}
-        for n in board.notes_of(conn, int(t["id"]))[-8:]
+        {"id": int(n["id"]), "body": str(n["body"]), "author": board.display_name(conn, n["author_id"]),
+         "author_id": int(n["author_id"]), "at": n["created_at"]}
+        for n in board.notes_of(conn, int(t["id"]))[-40:]
+    ]
+    checks = [
+        {"index": i + 1, "text": str(c["text"]), "done": bool(c["done"])}
+        for i, c in enumerate(board.checks_of(conn, int(t["id"])))
+    ]
+    helpers = [
+        {"id": int(h["tg_user_id"]), "name": board.display_name(conn, h["tg_user_id"])}
+        for h in board.helpers_of(conn, int(t["id"]))
+    ]
+
+    def link_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {"id": int(r["id"]), "title": str(r["title"]), "closed": r["closed_at"] is not None}
+            for r in rows
+        ]
+
+    history = [
+        {"who": board.display_name(conn, h["actor_id"]), "action": str(h["action"]),
+         "detail": h["detail"], "at": h["created_at"]}
+        for h in board.history(conn, int(t["id"]), 15)
     ]
     return {
         "id": int(t["id"]), "title": str(t["title"]), "description": t["description"],
         "column": board.column(conn, int(t["column_id"]))["name"],
         "priority": int(t["priority"] or 1), "prio_label": board.PRIO_LABEL[int(t["priority"] or 1)],
         "assignee": board.display_name(conn, t["assignee_id"]),
+        "assignee_id": t["assignee_id"],
         "creator": board.display_name(conn, t["created_by"]),
         "due_at": t["due_at"], "late": t["due_at"] is not None and int(t["due_at"]) < board.now(),
         "blocked": t["blocked_reason"],
         "labels": board.labels_of(conn, int(t["id"])),
+        "label_colors": {
+            str(lb["name"]): str(lb["color"]) for lb in board.list_labels(
+                conn, board.area_for_board(conn, int(t["board_id"]))) if lb["color"]
+        },
         "theme": None if theme_row is None else str(theme_row["title"]),
+        "theme_id": t["theme_id"],
         "type": board.type_of(conn, int(t["id"])),
-        "checks": [
-            {"text": str(c["text"]), "done": bool(c["done"])} for c in board.checks_of(conn, int(t["id"]))
-        ],
-        "helpers": [board.display_name(conn, h["tg_user_id"]) for h in board.helpers_of(conn, int(t["id"]))],
+        "type_id": t["type_id"],
+        "checks": checks,
+        "helpers": helpers,
+        "watch": user_id is not None and user_id in board.watchers_of(conn, int(t["id"])),
+        "accept": None if t["accept_by_id"] is None else board.display_name(conn, int(t["accept_by_id"])),
+        "accept_id": t["accept_by_id"],
+        "estimate": int(t["planned_min"] or 0),
+        "spent": int(t["spent_min"] or 0),
+        "repeat": times.recurrence_label(t["recurrence"]),
+        "blockers": link_rows(board.blockers_of(conn, int(t["id"]))),
+        "dependents": link_rows(board.dependents_of(conn, int(t["id"]))),
         "subtasks": [
             {"id": int(s["id"]), "title": str(s["title"]), "done": s["closed_at"] is not None}
             for s in board.children_of(conn, int(t["id"]))
         ],
         "notes": notes,
+        "history": history,
         "updated_at": t["updated_at"],
     }
 
 
 async def handle_web_task_post(request: web.Request) -> web.Response:
-    """Мутации борда из Mini App: create / move / archive / undo.
+    """Мутации борда из Mini App: полный набор действий бота.
 
-    Права не дублируем — create_task/move_task/arch… сами вызывают require().
+    Права не дублируем — board.* сами вызывают require()/guard. Ответы,
+    меняющие карточку, возвращают свежее тело task — UI перерисовывает модалку
+    без перезагрузки борда.
     """
     user_id = _web_user(request)
     if user_id is None:
@@ -297,6 +350,16 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
         return web.json_response({"error": "нужен JSON-объект"}, status=400)
     conn = request.app["state"].conn
     action = str(payload.get("action", ""))
+
+    def _uid(raw: Any) -> int | None:
+        return None if raw is None else int(raw)
+
+    def ok_task(t: dict[str, Any]) -> web.Response:
+        return web.json_response({"ok": True, "task": _web_task_json(conn, t, user_id=user_id)})
+
+    def fresh(task_id: int) -> web.Response:
+        return ok_task(board.get_task(conn, task_id))
+
     try:
         if action == "create":
             board_id = int(payload.get("board", 0))
@@ -334,7 +397,7 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
                 if cur["updated_at"] is None or int(stamp) != int(cur["updated_at"]):
                     return web.json_response(
                         {"error": "задача изменилась — показываю свежую", "conflict": True,
-                         "task": _web_task_json(conn, cur)},
+                         "task": _web_task_json(conn, cur, user_id=user_id)},
                         status=409,
                     )
             if action == "set_title":
@@ -351,14 +414,134 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
             else:
                 raw = payload.get("value")
                 t = board.set_due(conn, task_id, user_id, None if raw is None else int(raw))
-            return web.json_response({"ok": True, "updated_at": t["updated_at"]})
+            return ok_task(t)
+
+        # --- карточные действия бота: люди, чек-листы, метки, заметки, связи ---
+        task_id = int(payload.get("id", 0))
+        if action == "assign":
+            return ok_task(board.assign(conn, task_id, user_id, _uid(payload.get("user"))))
+        if action == "review":  # /review 12 @anna — заказчик приёмки
+            return ok_task(board.set_acceptance(conn, task_id, user_id, _uid(payload.get("user"))))
+        if action == "helper_add":
+            return ok_task(board.add_helper(conn, task_id, user_id, _uid(payload.get("user"))))
+        if action == "helper_del":
+            return ok_task(board.remove_helper(conn, task_id, user_id, _uid(payload.get("user"))))
+        if action == "watch":
+            on = board.toggle_watch(conn, task_id, user_id)
+            return web.json_response({"ok": True, "watch": on})
+        if action == "note":
+            board.add_note(conn, task_id, user_id, str(payload.get("text", "")))
+            return fresh(task_id)
+        if action == "note_del":
+            board.delete_note(conn, int(payload.get("note", 0)), user_id)
+            return fresh(task_id)
+        if action == "check_add":
+            board.add_check(conn, task_id, str(payload.get("text", "")), user_id)
+            return fresh(task_id)
+        if action == "check_toggle":
+            board.toggle_check(conn, task_id, int(payload.get("index", 0)), user_id)
+            return fresh(task_id)
+        if action == "check_del":
+            board.delete_check(conn, task_id, int(payload.get("index", 0)), user_id)
+            return fresh(task_id)
+        if action == "label_add":
+            board.add_label(conn, task_id, str(payload.get("name", "")), user_id)
+            return fresh(task_id)
+        if action == "label_del":
+            board.remove_label(conn, task_id, str(payload.get("name", "")), user_id)
+            return fresh(task_id)
+        if action == "sub_add":
+            sub = board.create_subtask(conn, task_id, user_id, str(payload.get("text", "")))
+            return web.json_response(
+                {"ok": True, "id": int(sub["id"]),
+                 "task": _web_task_json(conn, board.get_task(conn, task_id), user_id=user_id)}
+            )
+        if action == "sub_close":
+            board.close_task(conn, int(payload.get("sub", 0)), user_id)
+            return fresh(task_id)
+        if action == "sub_reopen":
+            board.reopen_task(conn, int(payload.get("sub", 0)), user_id)
+            return fresh(task_id)
+        if action == "block":
+            return ok_task(
+                board.block_task(conn, task_id, user_id, str(payload.get("reason", "")).strip() or None)
+            )
+        if action == "unblock":
+            return ok_task(board.unblock_task(conn, task_id, user_id))
+        if action == "back":  # /back 12 причина — вернуть выдавшему
+            reason = str(payload.get("reason", "")).strip() or None
+            t, _moved = board.return_task(conn, task_id, user_id, reason)
+            return ok_task(t)
+        if action == "est":
+            raw = payload.get("minutes")
+            return ok_task(board.set_estimate(conn, task_id, user_id, None if raw is None else int(raw)))
+        if action == "spent":
+            raw = payload.get("minutes")
+            return ok_task(board.add_spent(conn, task_id, user_id, None if raw is None else int(raw)))
+        if action == "type_set":
+            return ok_task(board.set_task_type(conn, task_id, user_id, _uid(payload.get("type"))))
+        if action == "theme_set":
+            return ok_task(board.set_task_theme(conn, task_id, user_id, _uid(payload.get("theme"))))
+        if action == "repeat":  # /repeat 12 «каждый пн»; «нет» снимает
+            spec = str(payload.get("spec", "")).strip() or None
+            return ok_task(board.set_recurrence(conn, task_id, user_id, spec))
+        if action == "dup":
+            copy = board.duplicate_task(conn, task_id, user_id)
+            return web.json_response({"ok": True, "id": int(copy["id"])})
+        if action == "del":
+            title = board.delete_task(conn, task_id, user_id)
+            return web.json_response({"ok": True, "title": title})
+        if action == "dep_add":
+            board.depend(conn, task_id, int(payload.get("blocker", 0)), user_id)
+            return fresh(task_id)
+        if action == "dep_del":
+            board.unlink(conn, task_id, int(payload.get("blocker", 0)), user_id)
+            return fresh(task_id)
     except board.NotFound as exc:
         return web.json_response({"error": str(exc)}, status=404)
     except board.Forbidden as exc:
         return web.json_response({"error": str(exc)}, status=403)
     except board.BoardError as exc:
         return web.json_response({"error": str(exc)}, status=400)
+    except (TypeError, ValueError):
+        return web.json_response({"error": "кривые параметры"}, status=400)
     return web.json_response({"error": f"неизвестное действие «{action}»"}, status=400)
+
+
+async def handle_web_archived(request: web.Request) -> web.Response:
+    """Архив доски для панели «архив»: свежие сверху."""
+    user_id = _web_user(request)
+    if user_id is None:
+        return web.json_response({"error": "нет подписи Telegram"}, status=401)
+    conn = request.app["state"].conn
+    board_id = int(request.query.get("board", 0) or 0)
+    if board.role_of(conn, user_id, board.area_for_board(conn, board_id)) is None:
+        return web.json_response({"error": "нет доступа к этой доске"}, status=403)
+    return web.json_response([
+        {"id": int(t["id"]), "title": str(t["title"]),
+         "column": board.column(conn, int(t["column_id"]))["name"],
+         "archived_at": t["archived_at"]}
+        for t in board.archived_tasks(conn, board_id)
+    ])
+
+
+async def handle_web_search(request: web.Request) -> web.Response:
+    """Поиск по доске (/find): id, заголовок, колонка — клик открывает карточку."""
+    user_id = _web_user(request)
+    if user_id is None:
+        return web.json_response({"error": "нет подписи Telegram"}, status=401)
+    conn = request.app["state"].conn
+    board_id = int(request.query.get("board", 0) or 0)
+    if board.role_of(conn, user_id, board.area_for_board(conn, board_id)) is None:
+        return web.json_response({"error": "нет доступа к этой доске"}, status=403)
+    q = request.query.get("q", "").strip()
+    if not q:
+        return web.json_response([])
+    return web.json_response([
+        {"id": int(t["id"]), "title": str(t["title"]),
+         "column": board.column(conn, int(t["column_id"]))["name"]}
+        for t in board.search(conn, board_id, q)[:30]
+    ])
 
 
 def create_app(state: Any) -> web.Application:
@@ -370,6 +553,8 @@ def create_app(state: Any) -> web.Application:
     app.router.add_get("/api/web/data", handle_web_data)
     app.router.add_get("/api/web/task", handle_web_task)
     app.router.add_post("/api/web/task", handle_web_task_post)
+    app.router.add_get("/api/web/archived", handle_web_archived)
+    app.router.add_get("/api/web/search", handle_web_search)
     return app
 
 
