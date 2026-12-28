@@ -116,6 +116,7 @@ main::-webkit-scrollbar{display:none}
 .item .txt{flex:1; overflow-wrap:anywhere; min-width:0}
 .ix{color:var(--faint); font-size:14px; padding:0 2px; flex:none; visibility:hidden}
 .item:hover .ix, .lb:hover .ix{visibility:visible}
+.ix2{color:var(--faint); font-size:11px; border:1px solid currentColor; border-radius:8px; padding:1px 6px; flex:none; opacity:.7}
 .ix:hover{color:var(--danger)}
 .addrow{display:flex; gap:6px; margin-top:6px; align-items:center}
 .addrow input{flex:1; min-width:0; background:#fff; border:2px solid var(--accent);
@@ -250,6 +251,7 @@ main::-webkit-scrollbar{display:none}
     <button class="tbtn" id="btn-mine" title="только мои задачи">◉ <span>мои</span></button>
     <button class="tbtn" id="btn-undo" title="отменить последнее действие">↶</button>
     <button class="tbtn" id="btn-arch" title="архив доски">▤</button>
+    <button class="tbtn" id="btn-xlsx" title="Excel-форма импорта">⬇</button>
   </div>
   <div class="me" id="me"></div>
 </header>
@@ -478,9 +480,10 @@ function renderTask(d) {
       <button class="cbtn" data-subsave>Добавить</button></div>` : ''}
   </div>`;
   const deps = (d.blockers.length || d.dependents.length) ? `<div class="blk"><h3>${ICON.link}зависимости</h3>
-    ${d.blockers.map(b=>`<div class="item" data-open="${b.id}"><span class="txt">${b.closed?'✓ ':''}ждёт #${b.id}: ${esc(b.title)}</span>
+    ${d.blockers.map(b=>`<div class="item" data-open="${b.id}"><span class="txt">${b.closed?'✓ ':''}ждёт #${b.id}: ${esc(b.title)}${b.lag?` · +${b.lag} дн`:''}</span>
+      <button class="ix2" data-deplag="${b.id}" aria-label="лаг связи">лаг</button>
       <button class="ix" data-depdel="${b.id}" aria-label="снять">×</button></div>`).join('')}
-    ${d.dependents.map(b=>`<div class="item" data-open="${b.id}"><span class="txt">ждёт нас: #${b.id} ${esc(b.title)}</span></div>`).join('')}
+    ${d.dependents.map(b=>`<div class="item" data-open="${b.id}"><span class="txt">ждёт нас: #${b.id} ${esc(b.title)}${b.lag?` · +${b.lag} дн`:''}</span></div>`).join('')}
   </div>` : '';
   const notes = `${d.notes.map(n=>`<div class="act"><span class="av2">${esc(initials(n.author))}</span>
     <div style="flex:1;min-width:0"><div class="who">${esc(n.author)} · ${fmtFull(n.at)}
@@ -513,6 +516,11 @@ function renderTask(d) {
   side.push(`<button class="sbtn" data-pick="type">${ICON.tag}тип <b>${esc(d.type || 'нет')}</b></button>`);
   side.push(`<button class="sbtn" data-pick="theme">${ICON.tag}тема <b>${esc(d.theme || 'нет')}</b></button>`);
   side.push(`<button class="sbtn" data-act="deps">${ICON.link}ждёт задачу…</button>`);
+  side.push(`</div>`);
+
+  side.push(`<div class="grp"><h3>план</h3>`);
+  side.push(`<div class="srow fld" data-fld="start">${ICON.cal}${d.start_at?fmtFull(d.start_at):'старт не задан'}</div>`);
+  side.push(`<button class="sbtn" data-act="dur">${ICON.cal}длительность <b>${d.duration_days==null?'не задана':(d.duration_days===0?'веха':d.duration_days+' раб. дн')}</b></button>`);
   side.push(`</div>`);
 
   side.push(`<div class="grp"><h3>ярлыки</h3>
@@ -567,12 +575,13 @@ function startEdit(el) {
       <button class="sbtn" data-cancel-edit>Отмена</button></div>`;
     el.replaceWith(wrap);
     wrap.querySelector('textarea').focus();
-  } else if (fld === 'due') {
-    const c = CUR.due_at ? new Date(CUR.due_at*1000) : null;
+  } else if (fld === 'due' || fld === 'start') {
+    const ts = fld === 'due' ? CUR.due_at : CUR.start_at;
+    const c = ts ? new Date(ts*1000) : null;
     const iso = c ? new Date(c.getTime() - c.getTimezoneOffset()*60000).toISOString().slice(0,10) : '';
     wrap.innerHTML = `<input type="date" value="${iso}">
-      <div class="crow"><button class="cbtn" data-save-due>Срок</button>
-      <button class="sbtn" data-clear-due>убрать</button>
+      <div class="crow"><button class="cbtn" data-save-date="${fld}">${fld === 'due' ? 'Срок' : 'Старт'}</button>
+      <button class="sbtn" data-clear-date="${fld}">убрать</button>
       <button class="sbtn" data-cancel-edit>Отмена</button></div>`;
     el.replaceWith(wrap);
     wrap.querySelector('input').focus();
@@ -581,7 +590,7 @@ function startEdit(el) {
 
 async function saveEdit(action, value) {
   const body = {action, id: CUR.id, if_updated_at: CUR.updated_at};
-  if (action === 'set_due') body.value = value; else body.text = value;
+  if (action === 'set_title' || action === 'set_desc') body.text = value; else body.value = value;
   try {
     const r = await mut(body);
     if (r.task) { CUR = r.task; hapticDone(); renderTask(CUR); }
@@ -772,6 +781,11 @@ function actionButtons(btn) {
       .map(([n,v]) => `<div class="pickrow" data-est="${v}">${n}</div>`).join(''));
     return;
   }
+  if (a === 'dur') {
+    openSheet('длительность в рабочих днях', [['веха (0 дней)',0],['1 день',1],['3 дня',3],['неделя',5],['две недели',10],['своя…',null],['снять',-1]]
+      .map(([n,v]) => `<div class="pickrow${v !== null && CUR.duration_days === v ? ' cur' : ''}" data-dur="${v}">${n}</div>`).join(''));
+    return;
+  }
   if (a === 'spent') {
     openSheet('потрачено', [['+30 мин',30],['+1 час',60],['+4 часа',240],['своя…',null],['обнулить',-1]]
       .map(([n,v]) => `<div class="pickrow" data-spent="${v}">${n}</div>`).join(''));
@@ -786,15 +800,18 @@ document.addEventListener('click', e => {
   const sv = e.target.closest('[data-save-desc]');
   if (sv) { saveEdit('set_desc', sv.closest('.ed').querySelector('textarea').value.trim() || null); return; }
   if (e.target.closest('[data-cancel-edit]')) { if (CUR) renderTask(CUR); return; }
-  const sd = e.target.closest('[data-save-due]');
+  const sd = e.target.closest('[data-save-date]');
   if (sd) {
     const inp = sd.closest('.ed').querySelector('input');
     if (!inp.value) { toast('выберите дату'); return; }
     const [y, m, dd] = inp.value.split('-').map(Number);
-    saveEdit('set_due', Math.floor(new Date(y, m-1, dd, 18, 0, 0).getTime() / 1000));
+    const hour = sd.dataset.saveDate === 'due' ? 18 : 9;  // срок — вечер, старт — утро
+    saveEdit(sd.dataset.saveDate === 'due' ? 'set_due' : 'set_start',
+      Math.floor(new Date(y, m-1, dd, hour, 0, 0).getTime() / 1000));
     return;
   }
-  if (e.target.closest('[data-clear-due]')) { saveEdit('set_due', null); return; }
+  const cd = e.target.closest('[data-clear-date]');
+  if (cd) { saveEdit(cd.dataset.clearDate === 'due' ? 'set_due' : 'set_start', null); return; }
 
   if (CUR) {
     const dl = e.target.closest('[data-dellabel]');
@@ -844,6 +861,13 @@ document.addEventListener('click', e => {
     }
     const depdel = e.target.closest('[data-depdel]');
     if (depdel) { act('dep_del', {blocker: Number(depdel.dataset.depdel)}); return; }
+    const lg = e.target.closest('[data-deplag]');
+    if (lg) {
+      const raw = window.prompt('Задержка после предшественника, рабочих дней (0 — сразу):');
+      if (raw === null || !/^\d*$/.test(raw.trim())) { if (raw) toast('нужно число'); return; }
+      act('dep_lag', {blocker: Number(lg.dataset.deplag), lag: Number(raw.trim() || 0)});
+      return;
+    }
     const hh = e.target.closest('[data-delhelper]');
     if (hh) { act('helper_del', {user: Number(hh.dataset.delhelper)}); return; }
     const pk = e.target.closest('[data-pick]');
@@ -909,6 +933,19 @@ document.addEventListener('click', e => {
     act('spent', {minutes: v});
     return;
   }
+  const du = e.target.closest('[data-dur]');
+  if (du && CUR) {
+    closeSheet();
+    let v = Number(du.dataset.dur);
+    if (du.dataset.dur === '-1') { act('set_duration', {value: null}); return; }
+    if (du.dataset.dur === 'null') {
+      const raw = window.prompt('Длительность в рабочих днях:');
+      if (!raw || !/^\d+$/.test(raw.trim())) return;
+      v = Number(raw.trim());
+    }
+    act('set_duration', {value: v});
+    return;
+  }
   const ua = e.target.closest('[data-unarch]');
   if (ua) {
     closeSheet();
@@ -918,6 +955,15 @@ document.addEventListener('click', e => {
   }
   const op = e.target.closest('[data-open]');
   if (op) { closeSheet(); openTask(op.dataset.open); return; }
+  const xx = e.target.closest('[data-xlsx]');
+  if (xx) {
+    closeSheet();
+    const tma = (tg && tg.initData) || new URLSearchParams(location.search).get('tma') || '';
+    const a = document.createElement('a');
+    a.href = `/api/web/template?board=${DATA.board.id}&mode=${xx.dataset.xlsx}&tma=${encodeURIComponent(tma)}`;
+    document.body.appendChild(a); a.click(); a.remove();
+    return;
+  }
 
   const fld = e.target.closest('.fld');
   if (fld && CUR && $('ov').classList.contains('on')) { startEdit(fld); return; }
@@ -969,6 +1015,11 @@ $('btn-undo').addEventListener('click', async () => {
 });
 $('btn-mine').addEventListener('click', () => { mineOnly = !mineOnly; if (DATA) renderBoard(); });
 $('btn-arch').addEventListener('click', openArchived);
+$('btn-xlsx').addEventListener('click', () => {
+  openSheet('форма Excel', '<div class="pickrow" data-xlsx="blank">пустая — заполнить с нуля</div>'
+    + '<div class="pickrow" data-xlsx="tasks">с задачами — правка по ID</div>'
+    + '<p class="subhead">заполни и пришли файл боту в /import</p>');
+});
 
 /* --- мутации: композер, перемещение, архив (оптимистично + откат тостом) --- */
 let CUR = null;          // открытая в модалке задача

@@ -41,7 +41,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from . import api, backup, board, boardpic, lifecycle, render, tgnet
+from . import api, backup, board, boardpic, lifecycle, render, tgnet, xlsxio
 from .db import now, tx
 from .times import get_tz, minutes_label, parse_due, parse_minutes, recurrence_label
 
@@ -87,6 +87,7 @@ MY_COMMANDS = [
     BotCommand(command="tpl", description="шаблоны задач: /tpl Название"),
     BotCommand(command="archive", description="архив задач: /archive, /archive 12"),
     BotCommand(command="del", description="удалить задачу: /del 12 (спросит)"),
+    BotCommand(command="template", description="Excel-форма импорта: /template [задачи]"),
     BotCommand(command="web", description="веб-борд: ссылка на Mini App"),
     BotCommand(command="views", description="сохранённые фильтры: список"),
     BotCommand(command="view", description="фильтр: создать, запустить, share"),
@@ -2370,9 +2371,28 @@ async def cmd_import(message: Message, bot: Bot, command: CommandObject) -> None
         return
     flow_set(int(message.chat.id), "import")
     await message.answer(
-        "скинь CSV файлом или вставь текстом: «задача;исполнитель;ярлыки;приоритет;срок;колонка» · "
-        "шапка принимает и русские имена, и английские из /export csv"
+        "скинь CSV или заполненную Excel-форму файлом, или вставь текстом: "
+        "«задача;исполнитель;ярлыки;приоритет;срок;колонка» · "
+        "шапка принимает и русские имена, и английские из /export csv · "
+        "пустую форму с плановыми колонками даст /template (или кнопка «⬇ форма» на борду)"
     )
+
+
+@router.message(Command("template"))
+async def cmd_template(message: Message, command: CommandObject) -> None:
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    mode = (command.args or "").strip().lower()
+    with_tasks = mode in ("задачи", "tasks", "план", "plan")
+    data = xlsxio.form_xlsx(st().conn, ctx.board_id, st().tz, with_tasks=with_tasks)
+    name = "board-plan.xlsx" if with_tasks else "board-form.xlsx"
+    caption = (
+        "заполни и пришли обратно в /import · ID заполнен — обновит задачу, пустой — создаст"
+        if with_tasks
+        else "пустая форма: заполни и пришли сюда в /import · справочники — в выпадашках"
+    )
+    await message.answer_document(BufferedInputFile(data, filename=name), caption=caption)
 
 
 async def _download_file(bot: Bot, file_id: str) -> bytes:
@@ -2390,23 +2410,40 @@ async def _import_document(message: Message, bot: Bot) -> None:
         await message.answer("файл не дошёл — попробуй ещё раз")
         return
     flow_clear(int(message.chat.id))
+    name = (message.document.file_name or "").lower()
+    if name.endswith(".xlsx") or data[:2] == b"PK":  # Excel-форма борда
+        try:
+            rows = xlsxio.rows_from_xlsx(data)
+        except Exception:  # битый файл не должен ронять приём
+            await message.answer("лист не читается — возьми форму через /template или пришли CSV")
+            return
+        await _finish_import_rows(message, bot, ctx, rows)
+        return
     await _finish_import(message, bot, ctx, data.decode("utf-8-sig", errors="replace"))
 
 
 async def _finish_import(message: Message, bot: Bot, ctx: Ctx, text: str) -> None:
-    rows = board.parse_import(text)
+    await _finish_import_rows(message, bot, ctx, board.parse_import(text))
+
+
+async def _finish_import_rows(message: Message, bot: Bot, ctx: Ctx, rows: list[dict]) -> None:
     if not rows:
         await message.answer("в файле нет понятных строк", reply_markup=menu_main())
         return
     try:
         with tx(st().conn):
-            created, skipped = board.import_tasks(
+            created, updated, skipped = board.import_tasks(
                 st().conn, ctx.board_id, int(ctx.who.id), rows, st().tz
             )
     except board.BoardError as exc:
         await message.answer(f"импорт не вышел: {exc}")
         return
-    lines = [f"импортировано {created}"]
+    parts = []
+    if created:
+        parts.append(f"создано {created}")
+    if updated:
+        parts.append(f"обновлено {updated}")
+    lines = ["импортировано: " + (", ".join(parts) if parts else "ничего")]
     if skipped:
         lines.append("пропущено: " + "; ".join(skipped[:8]))
     await message.answer("\n".join(lines), reply_markup=menu_main())

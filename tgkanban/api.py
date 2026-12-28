@@ -18,7 +18,7 @@ import aiohttp
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 from aiohttp import web
 
-from . import board, times
+from . import board, times, xlsxio
 
 log = logging.getLogger("tgkanban.api")
 
@@ -285,7 +285,8 @@ def _web_task_json(
 
     def link_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
-            {"id": int(r["id"]), "title": str(r["title"]), "closed": r["closed_at"] is not None}
+            {"id": int(r["id"]), "title": str(r["title"]), "closed": r["closed_at"] is not None,
+             "lag": int(r.get("lag_days") or 0)}
             for r in rows
         ]
 
@@ -302,6 +303,7 @@ def _web_task_json(
         "assignee_id": t["assignee_id"],
         "creator": board.display_name(conn, t["created_by"]),
         "due_at": t["due_at"], "late": t["due_at"] is not None and int(t["due_at"]) < board.now(),
+        "start_at": t["start_at"], "duration_days": t["duration_days"],
         "blocked": t["blocked_reason"],
         "labels": board.labels_of(conn, int(t["id"])),
         "label_colors": {
@@ -389,7 +391,9 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
             return web.json_response({"ok": True})
         if action == "undo":
             return web.json_response({"ok": True, "message": board.undo_last(conn, user_id)})
-        if action in ("set_title", "set_desc", "set_priority", "set_due"):
+        if action in (
+            "set_title", "set_desc", "set_priority", "set_due", "set_start", "set_duration"
+        ):
             task_id = int(payload.get("id", 0))
             stamp = payload.get("if_updated_at")
             if stamp is not None:  # optimistic lock: карточку успели изменить из другого окна
@@ -411,9 +415,19 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
                 if pr not in board.PRIO_LABEL:
                     return web.json_response({"error": "приоритет: 0..3"}, status=400)
                 t = board.set_priority(conn, task_id, user_id, pr)
-            else:
+            elif action == "set_due":
                 raw = payload.get("value")
                 t = board.set_due(conn, task_id, user_id, None if raw is None else int(raw))
+            elif action == "set_start":
+                raw = payload.get("value")
+                t = board.set_schedule(
+                    conn, task_id, user_id, start_at=None if raw is None else int(raw)
+                )
+            else:  # set_duration
+                raw = payload.get("value")
+                t = board.set_schedule(
+                    conn, task_id, user_id, duration_days=None if raw is None else int(raw)
+                )
             return ok_task(t)
 
         # --- карточные действия бота: люди, чек-листы, метки, заметки, связи ---
@@ -492,11 +506,19 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
             title = board.delete_task(conn, task_id, user_id)
             return web.json_response({"ok": True, "title": title})
         if action == "dep_add":
-            board.depend(conn, task_id, int(payload.get("blocker", 0)), user_id)
+            board.depend(
+                conn, task_id, int(payload.get("blocker", 0)), user_id,
+                lag_days=payload.get("lag"),
+            )
             return fresh(task_id)
         if action == "dep_del":
             board.unlink(conn, task_id, int(payload.get("blocker", 0)), user_id)
             return fresh(task_id)
+        if action == "dep_lag":
+            t = board.set_link_lag(
+                conn, task_id, int(payload.get("blocker", 0)), user_id, int(payload.get("lag", 0))
+            )
+            return ok_task(t)
     except board.NotFound as exc:
         return web.json_response({"error": str(exc)}, status=404)
     except board.Forbidden as exc:
@@ -544,6 +566,27 @@ async def handle_web_search(request: web.Request) -> web.Response:
     ])
 
 
+async def handle_web_template(request: web.Request) -> web.Response:
+    """Excel-форма импорта: пустая или с незакрытыми задачами (правка по ID)."""
+    user_id = _web_user(request)
+    if user_id is None:
+        return web.json_response({"error": "нет подписи Telegram"}, status=401)
+    state = request.app["state"]
+    conn = state.conn
+    board_id = int(request.query.get("board", 0) or 0)
+    if board.role_of(conn, user_id, board.area_for_board(conn, board_id)) is None:
+        return web.json_response({"error": "нет доступа к этой доске"}, status=403)
+    with_tasks = request.query.get("mode", "") in ("tasks", "задачи", "план")
+    tz = getattr(state, "tz", None) or times.get_tz("Europe/Moscow")
+    data = xlsxio.form_xlsx(conn, board_id, tz, with_tasks=with_tasks)
+    name = "board-plan.xlsx" if with_tasks else "board-form.xlsx"
+    return web.Response(
+        body=data,
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
 def create_app(state: Any) -> web.Application:
     app = web.Application()
     app["state"] = state
@@ -555,6 +598,7 @@ def create_app(state: Any) -> web.Application:
     app.router.add_post("/api/web/task", handle_web_task_post)
     app.router.add_get("/api/web/archived", handle_web_archived)
     app.router.add_get("/api/web/search", handle_web_search)
+    app.router.add_get("/api/web/template", handle_web_template)
     return app
 
 

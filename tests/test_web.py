@@ -458,4 +458,47 @@ async def test_menu_button_follows_web_url(conn, monkeypatch):
 
 
 BOARD_REF = 1
+
+
+async def test_web_plan_actions_and_template(client):
+    """Плановые действия (старт/длительность/лаг связи) и скачивание Excel-формы."""
+    conn = conn_of(client)
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn, BOARD_REF) if t["title"] == "собрать борд"
+    )
+    other = int(board.create_task(conn, board_id=BOARD_REF, actor_id=ROOT, title="ждаль")["id"])
+
+    async def post(**body):
+        body.setdefault("id", task_id)
+        return await client.post("/api/web/task", params={"tma": initdata(ROOT)}, json=body)
+
+    resp = await post(action="set_start", value=1767571200)
+    assert resp.status == 200
+    assert (await resp.json())["task"]["start_at"] == 1767571200
+    resp = await post(action="set_duration", value=0)
+    assert (await resp.json())["task"]["duration_days"] == 0
+
+    resp = await post(action="dep_add", blocker=other, lag=2)
+    assert resp.status == 200
+    blockers = (await resp.json())["task"]["blockers"]
+    assert next(b for b in blockers if b["id"] == other)["lag"] == 2
+    resp = await post(action="dep_lag", blocker=other, lag=5)
+    blockers = (await resp.json())["task"]["blockers"]
+    assert next(b for b in blockers if b["id"] == other)["lag"] == 5
+    resp = await post(action="dep_lag", blocker=other, lag=-1)
+    assert resp.status == 400
+
+    cur = board.get_task(conn, task_id)
+    resp = await post(action="set_start", value=1767600000, if_updated_at=int(cur["updated_at"]) + 7)
+    assert resp.status == 409
+
+    resp = await client.get("/api/web/template", params={"board": BOARD_REF})
+    assert resp.status == 401
+    resp = await client.get(
+        "/api/web/template", params={"board": BOARD_REF, "mode": "tasks", "tma": initdata(ROOT)}
+    )
+    assert resp.status == 200
+    assert "spreadsheetml" in resp.headers["Content-Type"]
+    assert resp.headers["Content-Disposition"].endswith('board-plan.xlsx"')
+    assert (await resp.read())[:2] == b"PK"
 ANY_HOST = "0.0.0.0"  # noqa: S104 — тут важно, что env читается, а не реальный bind

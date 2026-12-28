@@ -21,11 +21,12 @@ import re
 import secrets
 import sqlite3
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .db import now
-from .times import next_occurrence, parse_due, parse_recurrence
+from .times import DAY_END, next_occurrence, parse_due, parse_recurrence
 
 
 class BoardError(Exception):
@@ -2247,7 +2248,10 @@ def _mirror_link(conn: sqlite3.Connection, blocker_id: int, task_id: int, actor_
     )
 
 
-def depend(conn: sqlite3.Connection, task_id: int, blocker_id: int, actor_id: int) -> None:
+def depend(
+    conn: sqlite3.Connection, task_id: int, blocker_id: int, actor_id: int,
+    *, lag_days: int | None = None,
+) -> None:
     t, b = get_task(conn, task_id), get_task(conn, blocker_id)
     require(
         conn,
@@ -2259,12 +2263,45 @@ def depend(conn: sqlite3.Connection, task_id: int, blocker_id: int, actor_id: in
         raise BadInput("задача не может ждать сама себя")
     if _would_cycle(conn, task_id, blocker_id):
         raise BadInput(f"получается круг: {blocker_id} и так ждёт {task_id}")
+    if lag_days is not None:
+        lag_days = int(lag_days)
+        if lag_days < 0:
+            raise BadInput("лаг связи не может быть отрицательным")
     _mirror_link(conn, blocker_id, task_id, actor_id, "blocks")
-    conn.execute("INSERT OR IGNORE INTO links (task_id, depends_on) VALUES (?, ?)", (task_id, blocker_id))
+    conn.execute(
+        "INSERT OR IGNORE INTO links (task_id, depends_on) VALUES (?, ?)", (task_id, blocker_id)
+    )
+    if lag_days is not None:
+        conn.execute(
+            "UPDATE links SET lag_days = ? WHERE task_id = ? AND depends_on = ?",
+            (lag_days, task_id, blocker_id),
+        )
     _event(conn, task_id, actor_id, "depends", f"ждёт {blocker_id}")
     if b["closed_at"] is None and t["closed_at"] is None:
         reason = f"ждёт {blocker_id}: {b['title']}"
         move_to_blocked_reason(conn, task_id, actor_id, reason)
+
+
+def set_link_lag(
+    conn: sqlite3.Connection, task_id: int, blocker_id: int, actor_id: int, lag_days: int
+) -> dict[str, Any]:
+    """Задержка связи в рабочих днях (FS+lag из MS Project): преемник стартует
+    через lag рабочих дней после окончания предшественника."""
+    _guard_edit(conn, task_id, actor_id)
+    if conn.execute(
+        "SELECT 1 FROM links WHERE task_id = ? AND depends_on = ?", (task_id, blocker_id)
+    ).fetchone() is None:
+        raise NotFound(f"задача {task_id} не ждёт {blocker_id}")
+    lag_days = int(lag_days)
+    if lag_days < 0:
+        raise BadInput("лаг связи не может быть отрицательным")
+    conn.execute(
+        "UPDATE links SET lag_days = ? WHERE task_id = ? AND depends_on = ?",
+        (lag_days, task_id, blocker_id),
+    )
+    _touch(conn, task_id)
+    _event(conn, task_id, actor_id, "lag", f"лаг связи с {blocker_id}: {lag_days} дн")
+    return get_task(conn, task_id)
 
 
 def unlink(
@@ -2445,6 +2482,38 @@ def set_due(conn: sqlite3.Connection, task_id: int, actor_id: int, due_at: int |
     # «через 24 часа» не придёт, а «просрочено» останется от старого срока.
     conn.execute("DELETE FROM reminders WHERE task_id = ?", (task_id,))
     _event(conn, task_id, actor_id, "due", str(due_at))
+    return get_task(conn, task_id)
+
+
+_KEEP = object()  # «параметр не прислали — не трогаем поле»
+
+
+def set_schedule(
+    conn: sqlite3.Connection, task_id: int, actor_id: int,
+    *, start_at: Any = _KEEP, duration_days: Any = _KEEP,
+) -> dict[str, Any]:
+    """Поля проектного плана: старт (для планировщика — ограничение «не ранее»)
+    и длительность в рабочих днях; длительность 0 — веха."""
+    t = _guard_edit(conn, task_id, actor_id)
+    if duration_days is not _KEEP and duration_days is not None:
+        duration_days = int(duration_days)
+        if duration_days < 0:
+            raise BadInput("длительность не может быть отрицательной")
+    _undo(conn, actor_id, t, "schedule")
+    if start_at is not _KEEP:
+        conn.execute(
+            "UPDATE tasks SET start_at = ? WHERE id = ?",
+            (None if start_at is None else int(start_at), task_id),
+        )
+    if duration_days is not _KEEP:
+        conn.execute("UPDATE tasks SET duration_days = ? WHERE id = ?", (duration_days, task_id))
+    _touch(conn, task_id)
+    parts = []
+    if start_at is not _KEEP:
+        parts.append("старт: " + ("снят" if start_at is None else str(start_at)))
+    if duration_days is not _KEEP:
+        parts.append("длительность: " + ("снята" if duration_days is None else f"{duration_days} дн"))
+    _event(conn, task_id, actor_id, "schedule", "; ".join(parts))
     return get_task(conn, task_id)
 
 
@@ -3719,7 +3788,7 @@ def history(conn: sqlite3.Connection, task_id: int, limit: int = 20) -> list[dic
 
 def blockers_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT t.id, t.title, t.closed_at, c.name AS column_name FROM links l "
+        "SELECT t.id, t.title, t.closed_at, c.name AS column_name, l.lag_days FROM links l "
         "JOIN tasks t ON t.id = l.depends_on JOIN columns c ON c.id = t.column_id WHERE l.task_id = ?",
         (task_id,),
     ).fetchall()
@@ -3728,7 +3797,8 @@ def blockers_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
 
 def dependents_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT t.id, t.title FROM links l JOIN tasks t ON t.id = l.task_id WHERE l.depends_on = ?",
+        "SELECT t.id, t.title, l.lag_days FROM links l JOIN tasks t ON t.id = l.task_id "
+        "WHERE l.depends_on = ?",
         (task_id,),
     ).fetchall()
     return [dict(r) for r in rows]
@@ -3884,6 +3954,8 @@ def tasks_in_progress(conn: sqlite3.Connection, board_id: int) -> list[dict[str,
 IMPORT_ALIASES = {
     "задача": "title",
     "title": "title",
+    "описание": "description",
+    "description": "description",
     "исполнитель": "assignee",
     "assignee": "assignee",
     "ярлыки": "labels",
@@ -3895,6 +3967,34 @@ IMPORT_ALIASES = {
     "due_at": "due",
     "колонка": "column",
     "column": "column",
+    "тип": "type",
+    "type": "type",
+    "тема": "theme",
+    "theme": "theme",
+    "чек-лист": "checklist",
+    "чеклист": "checklist",
+    "checklist": "checklist",
+    "подзадачи": "subtasks",
+    "subtasks": "subtasks",
+    "оценка": "estimate",
+    "оценка, ч": "estimate",
+    "estimate": "estimate",
+    "старт": "start",
+    "start": "start",
+    "start_at": "start",
+    "длительность": "duration",
+    "длительность, раб.дн": "duration",
+    "duration": "duration",
+    "веха": "milestone",
+    "milestone": "milestone",
+    "предшественники": "preds",
+    "predecessors": "preds",
+    "лаг": "lag",
+    "lag": "lag",
+    "id": "id",
+    "№": "no",
+    "номер": "no",
+    "no": "no",
 }
 IMPORT_ORDER = ("title", "assignee", "labels", "priority", "due", "column")
 
@@ -3951,13 +4051,43 @@ def import_tasks(
     actor_id: int,
     rows: list[dict[str, str]],
     tz: ZoneInfo,
-) -> tuple[int, list[str]]:
-    """Строки импорта становятся задачами; плохие строки отщёлкиваются, не роняя остальные."""
+) -> tuple[int, int, list[str]]:
+    """Строки импорта (/import, заполненная форма) становятся задачами.
+
+    Строка с `ID` обновляет существующую задачу (пустая клетка — не трогать),
+    без ID — создаёт новую. Чек-листы и подзадачи — списки через «;».
+    Связи — второй проход: «предшественники» это номера строк `№` из листа,
+    а если такого номера нет — номер задачи. Возвращает (создано, обновлено,
+    пропущено); плохие строки отщёлкиваются, не роняя остальные.
+    """
     area_id = area_for_board(conn, board_id)
     require(conn, actor_id, area_id, "task.create")
     created = 0
+    updated = 0
     skipped: list[str] = []
     prio_inv = {label.lower(): prio for prio, label in PRIO_LABEL.items()}
+
+    def cell_date(spec: str, what: str, i: int) -> tuple[int | None, str | None]:
+        if spec.isdigit() and len(spec) >= 9:  # как в /export csv: epoch
+            return int(spec), None
+        full = re.fullmatch(r"(\d{1,2})\.(\d{1,2})\.(\d{4})(?: (\d{1,2}):(\d{2}))?", spec)
+        if full:  # явный год из Excel: без сдвига на следующий год, как у «12.12»
+            d, mth, y = (int(full.group(k)) for k in (1, 2, 3))
+            hh, mm = (int(full.group(k) or 0) for k in (4, 5))
+            if not full.group(4):
+                hh, mm = DAY_END.hour, DAY_END.minute  # дата без времени — конец раб. дня
+            try:
+                when = datetime(y, mth, d, hh, mm, tzinfo=tz)
+            except ValueError:
+                return None, f"строка {i}: непонятная {what} «{spec}»"
+            return int(when.timestamp()), None
+        try:
+            return parse_due(spec, tz), None
+        except ValueError:
+            return None, f"строка {i}: непонятный {what} «{spec}»"
+
+    row_task: dict[int, int] = {}
+    link_reqs: list[tuple[int, int, str, str]] = []
     for i, row in enumerate(rows, start=1):
         title = (row.get("title") or "").strip()
         if not title:
@@ -3994,35 +4124,178 @@ def import_tasks(
                 continue
             assignee = int(person["tg_user_id"])
         labels = tuple(
-            s for s in (x.strip().lstrip("#") for x in (row.get("labels") or "").split(",")) if s
+            s
+            for s in (
+                x.strip().lstrip("#")
+                for x in re.split(r"[;,]", row.get("labels") or "")
+            )
+            if s
         )
         due_spec = (row.get("due") or "").strip()
         due_at: int | None = None
         if due_spec:
-            if due_spec.isdigit() and len(due_spec) >= 9:  # как в /export csv: epoch
-                due_at = int(due_spec)
-            else:
-                try:
-                    due_at = parse_due(due_spec, tz)
-                except ValueError:
-                    skipped.append(f"строка {i}: непонятный срок «{due_spec}»")
-                    continue
+            due_at, err = cell_date(due_spec, "срок", i)
+            if err:
+                skipped.append(err)
+                continue
+        start_spec = (row.get("start") or "").strip()
+        start_at: int | None = None
+        if start_spec:
+            start_at, err = cell_date(start_spec, "старт", i)
+            if err:
+                skipped.append(err)
+                continue
+        duration: int | None = None
+        dspec = (row.get("duration") or "").strip()
+        if dspec:
+            if not dspec.isdigit():
+                skipped.append(f"строка {i}: длительность «{dspec}» — не число")
+                continue
+            duration = int(dspec)
+        if (row.get("milestone") or "").strip().lower() in ("да", "yes", "1", "x"):
+            duration = 0
+        estimate: int | None = None
+        espec = (row.get("estimate") or "").strip().replace(",", ".")
+        if espec:
+            try:
+                estimate = max(0, int(float(espec) * 60))
+            except ValueError:
+                skipped.append(f"строка {i}: оценка «{espec}» — не число часов")
+                continue
+        theme_id: int | None = None
+        tspec = (row.get("theme") or "").strip()
+        if tspec:
+            ref = conn.execute(
+                "SELECT id FROM themes WHERE area_id = ? AND lower(title) = lower(?)",
+                (area_id, tspec),
+            ).fetchone()
+            if ref is None:
+                skipped.append(f"строка {i}: нет темы «{tspec}» — создайте в борде")
+                continue
+            theme_id = int(ref["id"])
+        type_id: int | None = None
+        cspec = (row.get("type") or "").strip()
+        if cspec:
+            ref = conn.execute(
+                "SELECT id FROM task_types WHERE area_id = ? AND lower(name) = lower(?) "
+                "AND archived_at IS NULL",
+                (area_id, cspec),
+            ).fetchone()
+            if ref is None:
+                skipped.append(f"строка {i}: нет типа «{cspec}» — создайте в борде")
+                continue
+            type_id = int(ref["id"])
+
+        existing_id = (row.get("id") or "").strip()
         try:
-            create_task(
-                conn,
-                board_id=board_id,
-                actor_id=actor_id,
-                title=title,
-                priority=priority,
-                assignee_id=assignee,
-                due_at=due_at,
-                labels=labels,
-                column_ref=col_ref or None,
-            )
-            created += 1
+            if existing_id and existing_id.isdigit() and int(existing_id) > 0:
+                task = get_task(conn, int(existing_id))
+                if int(task["board_id"]) != int(board_id):
+                    skipped.append(f"строка {i}: задача {existing_id} не с этой доски")
+                    continue
+                tid = int(task["id"])
+                if title and title != str(task["title"]):
+                    set_title(conn, tid, actor_id, title)
+                desc = (row.get("description") or "").strip()
+                if desc and desc != (task["description"] or ""):
+                    set_description(conn, tid, actor_id, desc)
+                if assignee is not None and assignee != task["assignee_id"]:
+                    assign(conn, tid, actor_id, assignee)
+                if pspec and priority != int(task["priority"] or 1):
+                    set_priority(conn, tid, actor_id, priority)
+                if due_at is not None and due_at != task["due_at"]:
+                    set_due(conn, tid, actor_id, due_at)
+                if col_ref and pick_column(conn, board_id, col_ref)["id"] != task["column_id"]:
+                    move_task(conn, tid, actor_id, to=col_ref)
+                conn.execute(
+                    "UPDATE tasks SET start_at = COALESCE(?, start_at), "
+                    "duration_days = COALESCE(?, duration_days), theme_id = COALESCE(?, theme_id), "
+                    "type_id = COALESCE(?, type_id), planned_min = COALESCE(?, planned_min), "
+                    "updated_at = ? WHERE id = ?",
+                    (start_at, duration, theme_id, type_id, estimate, now(), tid),
+                )
+                for name in labels:
+                    add_label(conn, tid, name, actor_id)
+                is_update = True
+                updated += 1
+            else:
+                t = create_task(
+                    conn,
+                    board_id=board_id,
+                    actor_id=actor_id,
+                    title=title,
+                    priority=priority,
+                    assignee_id=assignee,
+                    due_at=due_at,
+                    labels=labels,
+                    column_ref=col_ref or None,
+                )
+                tid = int(t["id"])
+                desc = (row.get("description") or "").strip()
+                if desc:
+                    set_description(conn, tid, actor_id, desc)
+                conn.execute(
+                    "UPDATE tasks SET start_at = ?, duration_days = ?, theme_id = ?, "
+                    "type_id = ?, planned_min = ? WHERE id = ?",
+                    (start_at, duration, theme_id, type_id, estimate, tid),
+                )
+                is_update = False
+                created += 1
+            chk = (row.get("checklist") or "").strip()
+            if is_update and chk:  # клетка чек-листа заполнена — список целиком заменяется
+                conn.execute("DELETE FROM checks WHERE task_id = ?", (tid,))
+            for item in (x.strip() for x in chk.split(";")):
+                if item:
+                    add_check(conn, tid, item, actor_id)
+            have = {str(s["title"]).strip().lower() for s in children_of(conn, tid)}
+            for item in (x.strip() for x in (row.get("subtasks") or "").split(";")):
+                if item and item.lower() not in have:  # существующие подзадачи не дублируем
+                    create_task(
+                        conn,
+                        board_id=board_id,
+                        actor_id=actor_id,
+                        title=item,
+                        parent_id=tid,
+                    )
+                    have.add(item.lower())
+            spec_no = (row.get("no") or "").strip()
+            row_no = int(spec_no) if spec_no.isdigit() else i
+            row_task[row_no] = tid
+            preds = (row.get("preds") or "").strip()
+            if preds:
+                link_reqs.append((row_no, tid, preds, (row.get("lag") or "").strip()))
         except (BoardError, ValueError) as exc:
             skipped.append(f"строка {i}: {exc}")
-    return created, skipped
+
+    for row_no, tid, preds, lagspec in link_reqs:
+        lag: int | None = None
+        if lagspec:
+            if not lagspec.lstrip("-").isdigit():
+                skipped.append(f"связь строки {row_no}: лаг «{lagspec}» — не число")
+                continue
+            lag = max(0, int(lagspec))
+        for num in re.split(r"[;,\s]+", preds):
+            if not num:
+                continue
+            if not num.isdigit():
+                skipped.append(f"связь строки {row_no}: предшественник «{num}» — не номер")
+                continue
+            n = int(num)
+            blocker = row_task.get(n)
+            if blocker is None:
+                try:
+                    get_task(conn, n)
+                except NotFound:
+                    skipped.append(f"связь строки {row_no}: нет строки/задачи №{n}")
+                    continue
+                blocker = n
+            if blocker == tid:
+                continue
+            try:
+                depend(conn, tid, blocker, actor_id, lag_days=lag)
+            except BoardError as exc:
+                skipped.append(f"связь строки {row_no}: {exc}")
+    return created, updated, skipped
 
 
 # --- сохранённые фильтры (view) ---------------------------------------

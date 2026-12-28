@@ -659,9 +659,17 @@ DROP TABLE area_members;
 ALTER TABLE area_members_new RENAME TO area_members;
 """
 
+# v12: поля проектного плана (гантт): старт, длительность в рабочих днях,
+# лаг у связи «ждёт». calc_start/calc_finish появятся вместе с планировщиком.
+_V12 = """
+ALTER TABLE tasks ADD COLUMN start_at INTEGER;
+ALTER TABLE tasks ADD COLUMN duration_days INTEGER;
+ALTER TABLE links ADD COLUMN lag_days INTEGER NOT NULL DEFAULT 0;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7), (8, _V8), (9, _V9),
-    (10, _V10), (11, _V11),
+    (10, _V10), (11, _V11), (12, _V12),
 )
 
 

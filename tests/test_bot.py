@@ -963,7 +963,7 @@ async def test_import_text_and_document(monkeypatch):
     await layer.cmd_import(
         msg(bot, "/import"), bot, CommandObject(args="починить кран;@ann;быт;высокий;завтра;")
     )
-    assert any("импортировано 1" in t for t in sent_texts(session))
+    assert any("импортировано: создано 1" in t for t in sent_texts(session))
     assert board.get_task(conn, 1)["title"] == "починить кран"
     # кнопка «📥 импорт CSV» → ждём файл; приходит документ — задачи создаются
     await layer.cmd_import(msg(bot, "/import"), bot, CommandObject(args=""))
@@ -981,7 +981,7 @@ async def test_import_text_and_document(monkeypatch):
         }
     )
     await layer.on_media(doc, bot)
-    assert any("импортировано 1" in t for t in sent_texts(session)[-2:])
+    assert any("импортировано: создано 1" in t for t in sent_texts(session)[-2:])
     assert board.get_task(conn, 2)["title"] == "собрать отчёт"
 
 

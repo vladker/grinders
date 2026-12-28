@@ -131,9 +131,11 @@ from tgkanban.board import (
     set_estimate,
     set_guest_link,
     set_label_color,
+    set_link_lag,
     set_priority,
     set_recurrence,
     set_role,
+    set_schedule,
     set_setting,
     set_task_theme,
     set_task_type,
@@ -167,6 +169,7 @@ from tgkanban.board import (
 )
 from tgkanban.db import connect, migrate, now, schema_version, tx
 from tgkanban.times import next_occurrence, parse_recurrence
+from tgkanban.xlsxio import form_xlsx, rows_from_xlsx
 
 ROOT, ANNA, BOB, VERA = 1, 2, 3, 4
 BOARD = 1
@@ -195,12 +198,15 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 11
+    assert schema_version(conn) == 12
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "planned_min" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "parent_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    assert "start_at" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    assert "duration_days" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+    assert "lag_days" in [r[1] for r in conn.execute("PRAGMA table_info(links)")]
     assert "accept_by_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "guest_token" in [r[1] for r in conn.execute("PRAGMA table_info(boards)")]
     assert "due_at" in [r[1] for r in conn.execute("PRAGMA table_info(themes)")]
@@ -1188,21 +1194,120 @@ def test_parse_import_and_skips(conn):
     )
     rows = parse_import(csv_text)
     assert len(rows) == 3
-    created, skipped = import_tasks(conn, BOARD, ROOT, rows, UTC)
+    created, updated, skipped = import_tasks(conn, BOARD, ROOT, rows, UTC)
     assert created == 1
+    assert updated == 0
     assert [t["title"] for t in board_tasks(conn, BOARD)] == ["покрасить"]
     assert len(skipped) == 2  # нет такого человека + нет такой колонки
-    # круг через /export csv: английская шапка, epoch-срок, исполнитель по username
+    # круг через /export csv: английская шапка, epoch-срок, исполнитель по username.
+    # id в шапке — это update-by-ID: строка обновляет задачу 1, а не создаёт новую
     eng = (
         "id;title;column;priority;assignee;labels;due_at;created_at;closed_at\n"
         "1;экспорт;Очередь;обычный;anna;hotfix;1766000000;1765000000;\n"
     )
-    created2, skipped2 = import_tasks(conn, BOARD, ROOT, parse_import(eng), UTC)
-    assert created2 == 1
+    created2, updated2, skipped2 = import_tasks(conn, BOARD, ROOT, parse_import(eng), UTC)
+    assert created2 == 0
+    assert updated2 == 1
     assert skipped2 == []
-    t = next(x for x in board_tasks(conn, BOARD) if x["title"] == "экспорт")
+    rows_now = board_tasks(conn, BOARD)
+    assert [x["title"] for x in rows_now] == ["экспорт"]  # ту же задачу переименовало
+    t = rows_now[0]
     assert int(t["assignee_id"]) == ANNA
     assert int(t["due_at"]) == 1766000000
+
+
+def test_import_plan_fields_checklist_and_links(conn):
+    """Импорт новой формы: график, оценка, чек-лист, подзадачи, связи номерами строк с лагом."""
+    with tx(conn):
+        inv = invite(conn, 1, ANNA, "member", ROOT)
+        accept_invite(conn, int(inv["id"]), ANNA)
+    text = (
+        "№;задача;исполнитель;старт;длительность, раб.дн;оценка, ч;чек-лист;подзадачи;"
+        "предшественники;лаг;веха\n"
+        "1;собрать;@anna;05.01.2026;3;2;сводка;выгрузка;;;\n"
+        "2;сшить;;;;;;;1;2;\n"
+        "3;голова;@anna;06.01.2026;;;;;1;;да\n"
+    )
+    created, updated, skipped = import_tasks(conn, BOARD, ROOT, parse_import(text), UTC)
+    assert (created, updated, skipped) == (3, 0, [])
+    tasks = {t["title"]: t for t in board_tasks(conn, BOARD)}
+    a, b, m = tasks["собрать"], tasks["сшить"], tasks["голова"]
+    assert datetime.fromtimestamp(int(a["start_at"]), UTC).date() == date(2026, 1, 5)
+    assert int(a["duration_days"]) == 3
+    assert int(a["planned_min"]) == 120
+    assert [c["text"] for c in checks_of(conn, int(a["id"]))] == ["сводка"]
+    assert [s["title"] for s in children_of(conn, int(a["id"]))] == ["выгрузка"]
+    assert int(m["duration_days"]) == 0  # веха
+    bl = blockers_of(conn, int(b["id"]))
+    assert [int(x["id"]) for x in bl] == [int(a["id"])]
+    assert int(bl[0]["lag_days"]) == 2
+
+
+def test_import_update_by_id_replaces_checklist(conn):
+    """ID заполнен — та же задача обновляется; чек-лист заменяется, подзадачи не дублируются."""
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="посчитать")["id"]
+        add_check(conn, int(t), "старый пункт")
+        create_subtask(conn, int(t), ROOT, "мерить")
+    rows = parse_import(
+        "id;задача;чек-лист;подзадачи;длительность, раб.дн\n"
+        f"{int(t)};посчитать заново;новый пункт;мерить;5\n"
+    )
+    created, updated, skipped = import_tasks(conn, BOARD, ROOT, rows, UTC)
+    assert (created, updated, skipped) == (0, 1, [])
+    assert get_task(conn, int(t))["title"] == "посчитать заново"
+    assert [c["text"] for c in checks_of(conn, int(t))] == ["новый пункт"]
+    assert [s["title"] for s in children_of(conn, int(t))] == ["мерить"]
+    assert int(get_task(conn, int(t))["duration_days"]) == 5
+
+
+def test_set_schedule_and_link_lag_domain(conn):
+    """Доменные функции плана: старт/длительность, лаг связи, снятие значений."""
+    with tx(conn):
+        a = create_task(conn, board_id=BOARD, actor_id=ROOT, title="а")["id"]
+        b = create_task(conn, board_id=BOARD, actor_id=ROOT, title="б")["id"]
+        depend(conn, int(b), int(a), ROOT)
+        t = set_schedule(conn, int(a), ROOT, start_at=1767571200, duration_days=3)
+        assert t["start_at"] == 1767571200
+        assert t["duration_days"] == 3
+        t = set_schedule(conn, int(a), ROOT, duration_days=0)  # веха
+        assert t["duration_days"] == 0
+        t = set_link_lag(conn, int(b), int(a), ROOT, 2)
+        assert [x["lag_days"] for x in blockers_of(conn, int(b))] == [2]
+        with pytest.raises(BadInput):
+            set_link_lag(conn, int(b), int(a), ROOT, -1)
+        with pytest.raises(NotFound):
+            set_link_lag(conn, int(b), 999, ROOT, 1)
+
+
+def test_form_xlsx_blank_reference_and_roundtrip(conn):
+    """Генератор формы: листы, справочник скрыт, пример не импортируется; правка по ID возвращается."""
+    data = form_xlsx(conn, BOARD, UTC)
+    wb = load_workbook(io.BytesIO(data))
+    assert wb.sheetnames == ["Задачи", "Справочник", "Инструкция"]
+    assert wb["Справочник"].sheet_state == "hidden"
+    header = [c.value for c in wb["Задачи"][1]]
+    assert header[:3] == ["ID", "№", "Задача"]
+    assert "Предшественники" in header
+    assert str(wb["Задачи"].cell(row=2, column=3).value).startswith("пример")
+    assert len(wb["Задачи"].data_validations.dataValidation) >= 3  # колонки/люди/приоритеты
+    assert rows_from_xlsx(data) == []  # пустой бланк не создаёт задач
+
+    with tx(conn):
+        t = create_task(conn, board_id=BOARD, actor_id=ROOT, title="посчитать")["id"]
+        add_check(conn, int(t), "пункт")
+    wb2 = load_workbook(io.BytesIO(form_xlsx(conn, BOARD, UTC, with_tasks=True)))
+    assert wb2["Задачи"].cell(row=2, column=1).value == int(t)
+    wb2["Задачи"].cell(row=2, column=3, value="посчитать заново")
+    buf = io.BytesIO()
+    wb2.save(buf)
+    rows = rows_from_xlsx(buf.getvalue())
+    assert len(rows) == 1
+    assert rows[0]["id"] == str(int(t))
+    assert rows[0]["checklist"] == "пункт"
+    created, updated, skipped = import_tasks(conn, BOARD, ROOT, rows, UTC)
+    assert (created, updated, skipped) == (0, 1, [])
+    assert get_task(conn, int(t))["title"] == "посчитать заново"
 
 
 # --- фаза 4: приёмка, время, отпуск, передача ----------------------------
