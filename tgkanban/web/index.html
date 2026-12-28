@@ -506,7 +506,7 @@ function renderTask(d) {
   side.push(`<button class="sbtn" data-pick="review">${ICON.done}приёмка <b>${esc(d.accept || 'не нужна')}</b></button>`);
 
   side.push(`<div class="grp"><h3>детали</h3>`);
-  side.push(`<div class="srow">${ICON.list}${esc(d.column)}</div>`);
+  side.push(`<button class="sbtn" data-act="status">${ICON.list}статус <b>${esc(d.column)}</b></button>`);
   side.push(`<div class="srow fld${d.late?' late':''}" data-fld="due">${ICON.cal}${d.due_at?fmtFull(d.due_at):'срок не задан'}</div>`);
   side.push(`<button class="sbtn" data-act="rep">${ICON.repeat}повтор <b>${esc(d.repeat || 'нет')}</b></button>`);
   side.push(`<div class="prchips">${[0,1,2,3].map(p =>
@@ -770,6 +770,11 @@ function actionButtons(btn) {
     return;
   }
   if (a === 'lbl') { openLabelPick(); return; }
+  if (a === 'status') {
+    openSheet('перевести задачу в колонку', DATA.columns.map(c =>
+      `<div class="pickrow${c.name === CUR.column ? ' cur' : ''}" data-setslug="${c.slug}">${esc(c.name)} <span class="sub">${c.count}</span></div>`).join(''));
+    return;
+  }
   if (a === 'rep') {
     const opts = ['каждый день','по будням','каждый месяц','каждые 3 дня','нет'];
     openSheet('повтор задачи', opts.map(o => `<div class="pickrow${(o==='нет'? !CUR.repeat : CUR.repeat===o)?' cur':''}" data-rep="${esc(o)}">${esc(o)}</div>`).join('')
@@ -878,6 +883,12 @@ document.addEventListener('click', e => {
     }
     const act2 = e.target.closest('[data-act]');
     if (act2) { actionButtons(act2); return; }
+  }
+  const stt = e.target.closest('[data-setslug]');
+  if (stt && CUR) {
+    closeSheet();
+    doMove(CUR.id, DATA.columns.find(c => c.slug === stt.dataset.setslug), !!CUR.blocked);
+    return;
   }
   const mv = e.target.closest('[data-mv-slug]');
   if (mv && CUR) { doMove(CUR.id, DATA.columns.find(c=>c.slug===mv.dataset.mvSlug), !!CUR.blocked); return; }
