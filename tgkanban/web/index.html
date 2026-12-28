@@ -208,9 +208,16 @@ main::-webkit-scrollbar{display:none}
   transform:translateY(102%); transition:transform .32s cubic-bezier(.32,.72,0,1);
   padding:8px 0 calc(10px + env(safe-area-inset-bottom)); overflow-y:auto}
 .picker.on{transform:translateY(0)}
+#bd{position:fixed; inset:0; z-index:11; background:rgba(9,30,66,.45);
+  opacity:0; pointer-events:none; transition:opacity .22s}
+#bd.on{opacity:1; pointer-events:auto}
 #sheet{z-index:12}
-.grab{width:36px; height:4px; border-radius:99px; background:#b3bac5; margin:2px auto 8px}
+.grab{width:36px; height:5px; border-radius:99px; background:#b3bac5; margin:6px auto 10px}
 .picker h2{font-size:15px; padding:0 16px 8px; color:var(--sub)}
+.sheet-h{display:flex; align-items:center; padding:0 10px 2px 16px}
+.sheet-h h2{flex:1; padding:0 0 6px}
+.sheet-x{color:var(--sub); font-size:15px; line-height:1; padding:7px 10px; border-radius:9px}
+.sheet-x:active{background:#d5d9e0}
 .pickrow{display:flex; align-items:center; gap:10px; padding:12px 16px; font-size:15px;
   color:var(--ink); background:var(--list); border-top:1px solid #dcdfe4; cursor:pointer}
 .pickrow.cur{color:var(--accent); font-weight:700}
@@ -237,7 +244,7 @@ main::-webkit-scrollbar{display:none}
   .dlg-in{grid-template-columns:1fr}
   .side{border-left:none; border-bottom:1px solid var(--line); order:-1}
   .tools input{width:90px}
-  .tbtn span{display:none}
+  .tbtn.nolab span{display:none}
 }
 @media (prefers-reduced-motion:reduce){.card,.picker{transition:none}}
 </style>
@@ -247,11 +254,10 @@ main::-webkit-scrollbar{display:none}
   <div class="crumb" id="crumb"></div>
   <div class="pick" id="pick"><h1 id="bname">…</h1><span class="chev">▾</span></div>
   <div class="tools">
-    <input id="q" placeholder="поиск…" autocomplete="off">
-    <button class="tbtn" id="btn-mine" title="только мои задачи">◉ <span>мои</span></button>
-    <button class="tbtn" id="btn-undo" title="отменить последнее действие">↶</button>
-    <button class="tbtn" id="btn-arch" title="архив доски">▤</button>
-    <button class="tbtn" id="btn-xlsx" title="Excel-форма импорта">⬇</button>
+    <input id="q" placeholder="🔍 поиск" autocomplete="off">
+    <button class="tbtn" id="btn-mine" title="Показывать только мои задачи">◉ <span>мои</span></button>
+    <button class="tbtn nolab" id="btn-undo" title="Отменить последнее действие">↶ <span>отменить</span></button>
+    <button class="tbtn" id="btn-board" title="Дела доски: создать, переименовать, лимиты, архив">⋯ <span>борд</span></button>
   </div>
   <div class="me" id="me"></div>
 </header>
@@ -267,15 +273,19 @@ main::-webkit-scrollbar{display:none}
   </div>
 </div>
 
+<div id="bd" aria-hidden="true"></div>
+
 <div class="picker" id="picker" aria-hidden="true">
   <div class="grab"></div>
-  <h2>сменить борд</h2>
+  <div class="sheet-h"><h2>сменить борд</h2>
+    <button class="sheet-x" data-close="1" aria-label="закрыть">✕</button></div>
   <div id="picker-body"></div>
 </div>
 
 <div class="picker" id="sheet" aria-hidden="true">
   <div class="grab"></div>
-  <h2 id="sheet-h"></h2>
+  <div class="sheet-h"><h2 id="sheet-h"></h2>
+    <button class="sheet-x" data-close="1" aria-label="закрыть">✕</button></div>
   <div id="sheet-body"></div>
 </div>
 
@@ -614,20 +624,36 @@ async function setPriority(p) {
 }
 
 /* --- универсальный bottom-sheet (пикеры, архив, поиск) --- */
+const bdEl = $('bd');
+function showBd(z) { bdEl.style.zIndex = z; bdEl.classList.add('on'); bdEl.setAttribute('aria-hidden','false'); }
+function hideBd() {
+  if ($('sheet').classList.contains('on') || $('picker').classList.contains('on')) return;
+  bdEl.classList.remove('on'); bdEl.setAttribute('aria-hidden','true');
+}
+bdEl.addEventListener('click', () => {
+  if ($('sheet').classList.contains('on')) closeSheet(); else closePicker();
+});
 function openSheet(title, bodyHtml) {
   $('sheet-h').textContent = title;
   $('sheet-body').innerHTML = bodyHtml;
   $('sheet').classList.add('on'); $('sheet').setAttribute('aria-hidden','false');
+  $('sheet').style.transform = '';
   $('sheet').scrollTop = 0;
+  showBd(11);
   haptic('light');
 }
 function closeSheet() {
   $('sheet').classList.remove('on'); $('sheet').setAttribute('aria-hidden','true');
+  $('sheet').style.transform = '';
+  hideBd();
 }
 const sheetEl = $('sheet');
 sheetEl.addEventListener('click', e => { if (e.target === sheetEl) closeSheet(); });
 let sheetY = null, sheetDrag = false;
-sheetEl.addEventListener('pointerdown', e => { sheetDrag = true; sheetY = e.clientY; sheetEl.style.transition = 'none'; });
+sheetEl.addEventListener('pointerdown', e => {
+  if (e.target.closest('input, textarea, button')) return;   // поля и кнопки не «утащим» вниз
+  sheetDrag = true; sheetY = e.clientY; sheetEl.style.transition = 'none';
+});
 addEventListener('pointermove', e => {
   if (!sheetDrag) return;
   sheetEl.style.transform = `translateY(${Math.max(0, e.clientY - sheetY)}px)`;
@@ -635,7 +661,11 @@ addEventListener('pointermove', e => {
 addEventListener('pointerup', e => {
   if (!sheetDrag) return;
   sheetDrag = false; sheetEl.style.transition = '';
-  if (e.clientY - sheetY > 70) closeSheet(); else sheetEl.style.transform = '';
+  if (e.clientY - sheetY > 50) closeSheet(); else sheetEl.style.transform = '';
+});
+addEventListener('pointercancel', () => {
+  if (!sheetDrag) return;
+  sheetDrag = false; sheetEl.style.transition = ''; sheetEl.style.transform = '';
 });
 
 function memberRows(kind) {
@@ -689,15 +719,20 @@ function openPicker() {
   $('picker-body').innerHTML = DATA.boards.map(b => `<div class="pickrow${b.id===DATA.board.id?' cur':''}" data-board="${b.id}">
     ${b.id===DATA.board.id?'●&nbsp;':''}${esc(b.name)}<span class="area">${esc(b.area)}</span></div>`).join('');
   $('picker').classList.add('on'); $('picker').setAttribute('aria-hidden','false');
+  $('picker').style.transform = '';
+  showBd(9);
   haptic('light');
 }
 function closePicker() {
   $('picker').classList.remove('on'); $('picker').setAttribute('aria-hidden','true');
   $('picker').style.transform = '';
+  hideBd();
 }
 $('pick').addEventListener('click', openPicker);
 const pickerEl = $('picker');
+pickerEl.addEventListener('click', e => { if (e.target === pickerEl) closePicker(); });
 pickerEl.addEventListener('pointerdown', e => {
+  if (e.target.closest('input, textarea, button')) return;
   pickDrag = true; pickY = e.clientY; pickerEl.style.transition = 'none';
 });
 addEventListener('pointermove', e => {
@@ -707,7 +742,11 @@ addEventListener('pointermove', e => {
 addEventListener('pointerup', e => {
   if (!pickDrag) return;
   pickDrag = false; pickerEl.style.transition = '';
-  if (e.clientY - pickY > 70) closePicker(); else pickerEl.style.transform = '';
+  if (e.clientY - pickY > 50) closePicker(); else pickerEl.style.transform = '';
+});
+addEventListener('pointercancel', () => {
+  if (!pickDrag) return;
+  pickDrag = false; pickerEl.style.transition = ''; pickerEl.style.transform = '';
 });
 
 /* --- карточные действия: один диспетчер на все кнопки модалки --- */
@@ -890,6 +929,37 @@ document.addEventListener('click', e => {
     doMove(CUR.id, DATA.columns.find(c => c.slug === stt.dataset.setslug), !!CUR.blocked);
     return;
   }
+  const bc = e.target.closest('[data-bact]');
+  if (bc) {
+    const k = bc.dataset.bact;
+    closeSheet();
+    if (k === 'switch') { openPicker(); return; }
+    if (k === 'xlsx') { openXlsxSheet(); return; }
+    if (k === 'arch') { openArchived(); return; }
+    if (k === 'cols') { openColsSheet(); return; }
+    boardAct(k);
+    return;
+  }
+  const wp = e.target.closest('[data-wipslug]');
+  if (wp) {
+    closeSheet();
+    const raw = window.prompt('Лимит «' + wp.textContent.trim().split(' ')[0] + '» — сколько задач одновременно (пусто — снять):');
+    if (raw === null) return;
+    const lim = raw.trim() === '' ? null : Number(raw.trim());
+    if (lim !== null && (!Number.isInteger(lim) || lim < 0)) { toast('нужно число или пусто'); return; }
+    mut({action:'board_wip', board: DATA.board.id, column: wp.dataset.wipslug, limit: lim})
+      .then(() => { toast('лимит обновлён'); return loadBoard(DATA.board.id); })
+      .catch(err => toast(err.message));
+    return;
+  }
+  const bu = e.target.closest('[data-bunarch]');
+  if (bu) {
+    closeSheet();
+    mut({action:'board_unarchive', board: Number(bu.dataset.bunarch)})
+      .then(() => { toast('доска возвращена'); return loadBoard(Number(bu.dataset.bunarch)); })
+      .catch(err => toast(err.message));
+    return;
+  }
   const mv = e.target.closest('[data-mv-slug]');
   if (mv && CUR) { doMove(CUR.id, DATA.columns.find(c=>c.slug===mv.dataset.mvSlug), !!CUR.blocked); return; }
   if (e.target.closest('[data-act="mvback"]')) { renderActions(); return; }
@@ -1025,12 +1095,51 @@ $('btn-undo').addEventListener('click', async () => {
   } catch (err) { toast(err.message); }
 });
 $('btn-mine').addEventListener('click', () => { mineOnly = !mineOnly; if (DATA) renderBoard(); });
-$('btn-arch').addEventListener('click', openArchived);
-$('btn-xlsx').addEventListener('click', () => {
+function openXlsxSheet() {
   openSheet('форма Excel', '<div class="pickrow" data-xlsx="blank">пустая — заполнить с нуля</div>'
     + '<div class="pickrow" data-xlsx="tasks">с задачами — правка по ID</div>'
     + '<p class="subhead">заполни и пришли файл боту в /import</p>');
-});
+}
+function openColsSheet() {
+  openSheet('лимиты колонок (WIP)', DATA.columns.map(c =>
+    `<div class="pickrow" data-wipslug="${c.slug}">${esc(c.name)} <span class="sub">${c.wip==null?'без лимита':'лимит '+c.wip+' · в работе '+c.count}</span></div>`).join('')
+    + '<p class="subhead">выбери колонку — сколько задач в ней может быть одновременно</p>');
+}
+function openBoardMenu() {
+  const arch = (DATA.archived_boards || []).map(b =>
+    `<div class="pickrow" data-bunarch="${b.id}">↩ вернуть доску «${esc(b.name)}»</div>`).join('');
+  openSheet('дела доски · ' + DATA.board.name,
+    '<div class="pickrow" data-bact="switch">🔁 сменить борд</div>'
+    + '<div class="pickrow" data-bact="new">➕ создать доску</div>'
+    + '<div class="pickrow" data-bact="rename">✏️ переименовать доску</div>'
+    + '<div class="pickrow" data-bact="cols">📊 лимиты колонок (WIP)</div>'
+    + '<div class="pickrow" data-bact="xlsx">⬇ excel-форма <span class="sub">импорт и план</span></div>'
+    + '<div class="pickrow" data-bact="arch">📦 архив задач <span class="sub">вернуть из архива</span></div>'
+    + '<div class="pickrow" data-bact="barch">🗃 архивировать доску</div>' + arch);
+}
+async function boardAct(kind) {
+  try {
+    if (kind === 'new') {
+      const name = window.prompt('Название новой доски:');
+      if (!name || !name.trim()) return;
+      const r = await mut({action:'board_create', area: DATA.board.area_id, name: name.trim()});
+      toast(`доска «${r.board.name}» создана`);
+      await loadBoard(r.board.id);
+    } else if (kind === 'rename') {
+      const name = window.prompt('Новое название доски:', DATA.board.name);
+      if (!name || !name.trim() || name.trim() === DATA.board.name) return;
+      await mut({action:'board_rename', board: DATA.board.id, name: name.trim()});
+      toast('доска переименована');
+      await loadBoard(DATA.board.id);
+    } else if (kind === 'barch') {
+      if (!window.confirm(`Архивировать доску «${DATA.board.name}»?`)) return;
+      await mut({action:'board_archive', board: DATA.board.id});
+      toast('доска в архиве — вернуть можно через «⋯ борд»');
+      await loadBoard(null);
+    }
+  } catch (err) { toast(err.message); }
+}
+$('btn-board').addEventListener('click', openBoardMenu);
 
 /* --- мутации: композер, перемещение, архив (оптимистично + откат тостом) --- */
 let CUR = null;          // открытая в модалке задача

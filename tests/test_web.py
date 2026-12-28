@@ -457,6 +457,37 @@ async def test_menu_button_follows_web_url(conn, monkeypatch):
     assert fake.targets == ["https://msi.tail8f857b.ts.net", "https://joyful-rain-123.trycloudflare.com"]
 
 
+async def test_web_board_actions(client):
+    """Меню «⋯ борд»: создать, переименовать, лимит WIP, архив/возврат доски."""
+    async def post(**body):
+        return await client.post("/api/web/task", params={"tma": initdata(ROOT)}, json=body)
+
+    resp = await post(action="board_create", area=1, name="Вторая")
+    assert resp.status == 200
+    bid = (await resp.json())["board"]["id"]
+    resp = await post(action="board_rename", board=bid, name="Переименована")
+    assert resp.status == 200
+    assert (await resp.json())["name"] == "Переименована"
+    resp = await post(action="board_wip", board=bid, column="queue", limit=3)
+    assert resp.status == 200
+    assert (await resp.json())["wip"] == 3
+    resp = await post(action="board_wip", board=bid, column="queue", limit=None)
+    assert (await resp.json())["wip"] is None
+    resp = await post(action="board_rename", board=bid, name="  ")
+    assert resp.status == 400
+
+    resp = await post(action="board_archive", board=bid)
+    assert resp.status == 200
+    data = await (await client.get("/api/web/data", params={"tma": initdata(ROOT)})).json()
+    assert [b["id"] for b in data["archived_boards"]] == [bid]
+    assert bid not in [b["id"] for b in data["boards"]]
+    resp = await post(action="board_unarchive", board=bid)
+    assert resp.status == 200
+    data = await (await client.get("/api/web/data", params={"tma": initdata(ROOT)})).json()
+    assert data["archived_boards"] == []
+    assert bid in [b["id"] for b in data["boards"]]
+
+
 BOARD_REF = 1
 
 

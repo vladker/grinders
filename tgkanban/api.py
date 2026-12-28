@@ -234,6 +234,9 @@ async def handle_web_data(request: web.Request) -> web.Response:
         "labels": [{"name": str(lb["name"]), "color": str(lb["color"] or "")}
                    for lb in board.list_labels(conn, area_id)],
         "types": [{"id": int(x["id"]), "name": str(x["name"])} for x in board.list_types(conn, area_id)],
+        "archived_boards": [{"id": int(x["id"]), "name": str(x["name"])}
+                            for x in board.list_boards(conn, area_id, include_archived=True)
+                            if x.get("archived_at") is not None],
         "themes": [{"id": int(x["id"]), "title": str(x["title"])}
                    for x in board.list_themes(conn, area_id)],
     })
@@ -391,6 +394,26 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
             return web.json_response({"ok": True})
         if action == "undo":
             return web.json_response({"ok": True, "message": board.undo_last(conn, user_id)})
+        if action in ("board_create", "board_rename", "board_archive", "board_unarchive", "board_wip"):
+            target = int(payload.get("board", 0))
+            if action == "board_create":
+                area_id = int(payload.get("area", 0))
+                b = board.create_board(conn, area_id, str(payload.get("name", "")), user_id)
+                return web.json_response({"ok": True, "board": {"id": int(b["id"]), "name": str(b["name"])}})
+            if action == "board_rename":
+                b = board.rename_board(conn, target, str(payload.get("name", "")), user_id)
+                return web.json_response({"ok": True, "name": str(b["name"])})
+            if action == "board_archive":
+                board.archive_board(conn, target, user_id)
+                return web.json_response({"ok": True})
+            if action == "board_unarchive":
+                board.unarchive_board(conn, target, user_id)
+                return web.json_response({"ok": True})
+            raw = payload.get("limit")
+            col = board.set_wip(
+                conn, target, str(payload.get("column", "")), None if raw is None else int(raw), user_id
+            )
+            return web.json_response({"ok": True, "wip": col["wip_limit"]})
         if action in (
             "set_title", "set_desc", "set_priority", "set_due", "set_start", "set_duration"
         ):
