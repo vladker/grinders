@@ -651,15 +651,16 @@ lanes.addEventListener('dragover', e => {
 });
 lanes.addEventListener('drop', async e => {
   if (dragId == null) return;
+  const id = dragId;   // dragCleanup() обнуляет dragId — запоминаем до отмены
   const zone = e.target.closest('.cards');
   if (zone) e.preventDefault();
   const list = zone && zone.closest('.list');
   const col = list && DATA.columns.find(c => c.id === Number(list.dataset.col));
-  const task = DATA.columns.flatMap(c => c.tasks).find(t => t.id === dragId);
-  const fromCol = DATA.columns.find(c => c.tasks.some(t => t.id === dragId));
+  const task = DATA.columns.flatMap(c => c.tasks).find(t => t.id === id);
+  const fromCol = DATA.columns.find(c => c.tasks.some(t => t.id === id));
   dragCleanup();
   if (!col || !task || col.id === fromCol.id) return;   // перестановка внутри колонки — на P3
-  await doMove(dragId, col, !!task.blocked);
+  await doMove(id, col, !!task.blocked);
 });
 lanes.addEventListener('dragend', dragCleanup);
 function dragCleanup() {
