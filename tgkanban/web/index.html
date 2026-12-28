@@ -839,6 +839,10 @@ function actionButtons(btn) {
 
 /* --- большой кликабельный диспетчер документа --- */
 document.addEventListener('click', e => {
+  if (e.target.closest('[data-close]')) {
+    if ($('sheet').classList.contains('on')) closeSheet(); else closePicker();
+    return;
+  }
   const prb = e.target.closest('[data-prio]');
   if (prb && CUR) { setPriority(Number(prb.dataset.prio)); return; }
   const sv = e.target.closest('[data-save-desc]');
