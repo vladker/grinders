@@ -112,6 +112,111 @@ async def test_web_task_detail_and_outsider(client):
     assert out.status == 403
 
 
+async def test_web_task_move_and_archive_via_post(client):
+    """P2: перенос между колонками и архив — через POST с той же подписью."""
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn_of(client), BOARD_REF) if t["title"] == "собрать борд"
+    )
+    resp = await client.post(
+        "/api/web/task", params={"tma": initdata(ROOT)}, json={"action": "move", "id": task_id, "to": "doing"}
+    )
+    assert resp.status == 200
+    assert (await resp.json())["ok"] is True
+    t = board.get_task(conn_of(client), task_id)
+    assert board.column(conn_of(client), int(t["column_id"]))["slug"] == "doing"
+
+    resp = await client.post(
+        "/api/web/task", params={"tma": initdata(ROOT)}, json={"action": "archive", "id": task_id}
+    )
+    assert resp.status == 200
+    assert board.get_task(conn_of(client), task_id)["archived_at"] is not None
+    resp = await client.post(
+        "/api/web/task",
+        params={"tma": initdata(ROOT)},
+        json={"action": "archive", "id": task_id, "on": False},
+    )
+    assert resp.status == 200
+    assert board.get_task(conn_of(client), task_id)["archived_at"] is None
+
+
+async def test_web_task_create_via_post(client):
+    conn = conn_of(client)
+    board_id = int(board.list_boards(conn, 1)[0]["id"])
+    queue = board.pick_column(conn, board_id, "queue")
+    resp = await client.post(
+        "/api/web/task",
+        params={"tma": initdata(ROOT)},
+        json={"action": "create", "board": board_id, "column": int(queue["id"]), "title": "через борд"},
+    )
+    assert resp.status == 200
+    new_id = (await resp.json())["id"]
+    t = board.get_task(conn, new_id)
+    assert int(t["column_id"]) == int(queue["id"])
+    assert t["title"] == "через борд"
+
+    bad = await client.post(
+        "/api/web/task",
+        params={"tma": initdata(ROOT)},
+        json={"action": "create", "board": board_id, "title": " "},
+    )
+    assert bad.status == 400  # пустой заголовок
+
+
+async def test_web_post_guards(client):
+    """Подпись обязательна, чужая область — нет, WIP-лимит не пропускает переполнение."""
+    assert (await client.post("/api/web/task", json={"action": "undo"})).status == 401
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn_of(client), BOARD_REF) if t["title"] == "собрать борд"
+    )
+    out = await client.post(
+        "/api/web/task",
+        params={"tma": initdata(999)},
+        json={"action": "archive", "id": task_id},
+    )
+    assert out.status == 403
+    conn = conn_of(client)
+    board.set_wip(conn, BOARD_REF, "doing", 0, ROOT)
+    resp = await client.post(
+        "/api/web/task", params={"tma": initdata(ROOT)}, json={"action": "move", "id": task_id, "to": "doing"}
+    )
+    assert resp.status == 400
+    assert "лимит" in (await resp.json())["error"]
+
+
+async def test_web_edit_actions_via_post(client):
+    """P3a: заголовок, описание, приоритет, срок — через POST; конфликт по updated_at."""
+    conn = conn_of(client)
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn, BOARD_REF) if t["title"] == "собрать борд"
+    )
+
+    async def edit(**body):
+        body.setdefault("id", task_id)
+        return await client.post("/api/web/task", params={"tma": initdata(ROOT)}, json=body)
+
+    assert (await edit(action="set_title", text="собрать борд v2")).status == 200
+    assert board.get_task(conn, task_id)["title"] == "собрать борд v2"
+    assert (await edit(action="set_desc", text="подробности")).status == 200
+    assert board.get_task(conn, task_id)["description"] == "подробности"
+    assert (await edit(action="set_priority", value=3)).status == 200
+    assert int(board.get_task(conn, task_id)["priority"]) == 3
+    future = int(time.time()) + 86400
+    assert (await edit(action="set_due", value=future)).status == 200
+    assert int(board.get_task(conn, task_id)["due_at"]) == future
+
+    # устаревшая метка времени -> 409 и свежее тело карточки
+    # (все правки могли уложиться в ту же секунду — берём заведомо неверную метку)
+    stale = int(board.get_task(conn, task_id)["updated_at"]) + 7
+    resp = await edit(action="set_title", text="устарело", if_updated_at=stale)
+    assert resp.status == 409
+    fresh = await resp.json()
+    assert fresh["conflict"] is True
+    assert fresh["task"]["title"] == "собрать борд v2"
+
+    assert (await edit(action="set_title", text=" ")).status == 400
+    assert (await edit(action="set_priority", value=9)).status == 400
+
+
 async def test_public_url_prefers_env_then_tunnel(monkeypatch):
     """Без TGKANBAN_WEB_URL берём адрес, который отдаёт сам cloudflared."""
 

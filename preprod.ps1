@@ -13,9 +13,11 @@ foreach ($line in Get-Content $EnvFile -Encoding UTF8) {
 if (-not $env:TG_BOT_TOKEN) { Write-Error "в $EnvFile нет строки TG_BOT_TOKEN=" }
 
 Write-Output "— статика: ruff + pytest"
-C:/Python314/python.exe -m ruff check tgkanban tests
+# cmd /c — чтобы stderr нативных команд не становился NativeCommandError при Stop;
+# код возврата всё равно приходит через $LASTEXITCODE
+& cmd /c "C:/Python314/python.exe -m ruff check tgkanban tests 2>&1"
 if ($LASTEXITCODE -ne 0) { Write-Error "ruff не доволен" }
-.\.venv\Scripts\python.exe -m pytest tests -q -p no:warnings
+& cmd /c ".\.venv\Scripts\python.exe -m pytest tests -q -p no:warnings 2>&1"
 if ($LASTEXITCODE -ne 0) { Write-Error "pytest упал" }
 
 New-Item -ItemType Directory -Force .tmp | Out-Null
@@ -23,12 +25,12 @@ $tmp = ".tmp/preprod.db"
 
 Write-Output "— check: путь до Telegram и живость тестового токена"
 Remove-Item $tmp -ErrorAction SilentlyContinue
-.\.venv\Scripts\python.exe -m tgkanban --database $tmp check
+& cmd /c ".\.venv\Scripts\python.exe -m tgkanban --database $tmp check 2>&1"
 if ($LASTEXITCODE -ne 0) { Write-Error "check: тестовый токен/путь до Telegram не прошли" }
 
 Write-Output "— smoke: tgkanban run --once на чистой базе (тестовый бот)"
 Remove-Item $tmp -ErrorAction SilentlyContinue
-.\.venv\Scripts\python.exe -m tgkanban --database $tmp run --once
+& cmd /c ".\.venv\Scripts\python.exe -m tgkanban --database $tmp run --once 2>&1"
 if ($LASTEXITCODE -ne 0) { Write-Error "smoke run --once завершился с кодом $LASTEXITCODE" }
 Remove-Item $tmp -ErrorAction SilentlyContinue
 

@@ -239,11 +239,20 @@ async def handle_web_task(request: web.Request) -> web.Response:
         conn.execute("SELECT title FROM themes WHERE id = ?", (t["theme_id"],)).fetchone()
         if t["theme_id"] is not None else None
     )
+    return web.json_response(_web_task_json(conn, t, theme_row))
+
+
+def _web_task_json(conn: Any, t: dict[str, Any], theme_row: Any = None) -> dict[str, Any]:
+    """Карточка задачи для модалки: GET и ответ 409 (конфликт) используют одно тело."""
+    if t.get("theme_id") is not None and theme_row is None:
+        theme_row = conn.execute(
+            "SELECT title FROM themes WHERE id = ?", (t["theme_id"],)
+        ).fetchone()
     notes = [
         {"body": str(n["body"]), "author": board.display_name(conn, n["author_id"]), "at": n["created_at"]}
         for n in board.notes_of(conn, int(t["id"]))[-8:]
     ]
-    data = {
+    return {
         "id": int(t["id"]), "title": str(t["title"]), "description": t["description"],
         "column": board.column(conn, int(t["column_id"]))["name"],
         "priority": int(t["priority"] or 1), "prio_label": board.PRIO_LABEL[int(t["priority"] or 1)],
@@ -263,8 +272,88 @@ async def handle_web_task(request: web.Request) -> web.Response:
             for s in board.children_of(conn, int(t["id"]))
         ],
         "notes": notes,
+        "updated_at": t["updated_at"],
     }
-    return web.json_response(data)
+
+
+async def handle_web_task_post(request: web.Request) -> web.Response:
+    """Мутации борда из Mini App: create / move / archive / undo.
+
+    Права не дублируем — create_task/move_task/arch… сами вызывают require().
+    """
+    user_id = _web_user(request)
+    if user_id is None:
+        return web.json_response({"error": "нет подписи Telegram"}, status=401)
+    try:
+        payload = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        return web.json_response({"error": "нужен JSON"}, status=400)
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "нужен JSON-объект"}, status=400)
+    conn = request.app["state"].conn
+    action = str(payload.get("action", ""))
+    try:
+        if action == "create":
+            board_id = int(payload.get("board", 0))
+            column_id = payload.get("column")
+            t = board.create_task(
+                conn,
+                board_id=board_id,
+                actor_id=user_id,
+                title=str(payload.get("title", "")),
+                column_id=None if column_id is None else int(column_id),
+            )
+            return web.json_response({"ok": True, "id": int(t["id"])})
+        if action == "move":
+            t, _freed = board.move_task(
+                conn,
+                int(payload.get("id", 0)),
+                user_id,
+                to=str(payload.get("to", "")),
+                reason=(str(payload["reason"]).strip() or None) if payload.get("reason") else None,
+            )
+            return web.json_response({"ok": True, "column": int(t["column_id"])})
+        if action == "archive":
+            if bool(payload.get("on", True)):
+                board.archive_task(conn, int(payload.get("id", 0)), user_id)
+            else:
+                board.unarchive_task(conn, int(payload.get("id", 0)), user_id)
+            return web.json_response({"ok": True})
+        if action == "undo":
+            return web.json_response({"ok": True, "message": board.undo_last(conn, user_id)})
+        if action in ("set_title", "set_desc", "set_priority", "set_due"):
+            task_id = int(payload.get("id", 0))
+            stamp = payload.get("if_updated_at")
+            if stamp is not None:  # optimistic lock: карточку успели изменить из другого окна
+                cur = board.get_task(conn, task_id)
+                if cur["updated_at"] is None or int(stamp) != int(cur["updated_at"]):
+                    return web.json_response(
+                        {"error": "задача изменилась — показываю свежую", "conflict": True,
+                         "task": _web_task_json(conn, cur)},
+                        status=409,
+                    )
+            if action == "set_title":
+                t = board.set_title(conn, task_id, user_id, str(payload.get("text", "")))
+            elif action == "set_desc":
+                raw = payload.get("text")
+                clean = None if raw is None or str(raw).strip() == "" else str(raw)
+                t = board.set_description(conn, task_id, user_id, clean)
+            elif action == "set_priority":
+                pr = int(payload.get("value", 1))
+                if pr not in board.PRIO_LABEL:
+                    return web.json_response({"error": "приоритет: 0..3"}, status=400)
+                t = board.set_priority(conn, task_id, user_id, pr)
+            else:
+                raw = payload.get("value")
+                t = board.set_due(conn, task_id, user_id, None if raw is None else int(raw))
+            return web.json_response({"ok": True, "updated_at": t["updated_at"]})
+    except board.NotFound as exc:
+        return web.json_response({"error": str(exc)}, status=404)
+    except board.Forbidden as exc:
+        return web.json_response({"error": str(exc)}, status=403)
+    except board.BoardError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    return web.json_response({"error": f"неизвестное действие «{action}»"}, status=400)
 
 
 def create_app(state: Any) -> web.Application:
@@ -275,6 +364,7 @@ def create_app(state: Any) -> web.Application:
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/web/data", handle_web_data)
     app.router.add_get("/api/web/task", handle_web_task)
+    app.router.add_post("/api/web/task", handle_web_task_post)
     return app
 
 

@@ -120,6 +120,48 @@ main::-webkit-scrollbar{display:none}
 .sbtn:disabled{color:var(--faint); cursor:default}
 .sbtn:not(:disabled):hover{background:#eef1f4}
 .side .grp{margin-top:16px}
+/* inline-редактирование в модалке (P3a): клик по полю -> textarea/input, автосейв */
+.fld{cursor:text; border-radius:4px}
+.fld:hover{background:rgba(9,30,66,.05)}
+.ed textarea,.ed input[type=date]{width:100%; background:#fff; border:2px solid var(--accent);
+  border-radius:6px; padding:8px 10px; font:inherit; font-size:14px; color:var(--ink); outline:none}
+.ed textarea{resize:vertical; min-height:64px; overflow-wrap:anywhere}
+.crow{display:flex; gap:6px; margin-top:6px; align-items:center}
+.prchips{display:flex; flex-wrap:wrap; gap:4px; padding:4px 0}
+.prp{border:1px solid var(--line); border-radius:99px; padding:3px 10px; font-size:12.5px;
+  color:var(--sub); background:#fff}
+.prp.p0.on{background:#8c9bab; border-color:#8c9bab; color:#fff}
+.prp.p1.on{background:#0079bf; border-color:#0079bf; color:#fff}
+.prp.p2.on{background:#ff9f1a; border-color:#ff9f1a; color:#fff}
+.prp.p3.on{background:#eb5a46; border-color:#eb5a46; color:#fff}
+/* композер карточки (низ списка, как в Trello) */
+.addc{display:flex; align-items:center; gap:6px; margin:0 8px 8px; padding:8px 10px;
+  border-radius:var(--r); color:var(--sub); font-size:13.5px; text-align:left; flex:none}
+.addc:hover{background:#dcdfe4; color:var(--ink)}
+.comp{padding:0 8px 8px; flex:none}
+.comp textarea{width:100%; background:#fff; border-radius:var(--r); box-shadow:var(--shadow);
+  padding:8px 10px; font:inherit; font-size:14px; color:var(--ink); resize:none;
+  border:2px solid var(--accent); outline:none}
+.crow{display:flex; gap:6px; margin-top:6px}
+.cbtn{background:var(--accent); color:#fff; border-radius:6px; padding:6px 12px;
+  font-size:13.5px; font-weight:600}
+.cbtn:hover{background:#026aa9}
+.cx{width:30px; border-radius:6px; color:var(--sub)}
+.cx:hover{background:#dcdfe4}
+/* drag&drop: перетаскиваемая карточка и плейсхолдер места вставки */
+.card.dragging{opacity:.35}
+.card.nodrop{cursor:grabbing}
+.ph{border:2px dashed #b3bac5; background:rgba(255,255,255,.55); border-radius:var(--r);
+  min-height:44px; flex:none}
+.list.drop-hi{outline:2px solid rgba(255,255,255,.7); outline-offset:2px}
+/* тост с возможной кнопкой «Отменить» */
+.toast{position:fixed; left:50%; bottom:calc(16px + env(safe-area-inset-bottom)); z-index:30;
+  transform:translate(-50%,16px); background:#172b4d; color:#fff; border-radius:8px;
+  padding:10px 14px; font-size:13.5px; max-width:88vw; box-shadow:0 4px 12px rgba(9,30,66,.4);
+  opacity:0; pointer-events:none; transition:opacity .25s, transform .25s;
+  display:flex; align-items:center; gap:12px}
+.toast.on{opacity:1; transform:translate(-50%,0); pointer-events:auto}
+.toast button{color:#85c8f5; font-weight:700; font-size:13.5px}
 /* борд-пикер — bottom sheet, палитра Trello (референс open-ui tag-bottom-sheet) */
 .picker{position:fixed; left:0; right:0; bottom:0; z-index:10; max-height:70dvh;
   background:var(--list); border-radius:16px 16px 0 0; box-shadow:0 -6px 24px rgba(9,30,66,.35);
@@ -176,6 +218,7 @@ main::-webkit-scrollbar{display:none}
 </div>
 
 <div class="state" id="state"><div class="box" id="state-box"></div></div>
+<div class="toast" id="toast" role="status"></div>
 
 <script>
 const tg = window.Telegram && Telegram.WebApp ? Telegram.WebApp : null;
@@ -246,7 +289,7 @@ function cardHtml(t) {
   const bar = total != null && total < 1 ? `<div class="bar"><i style="width:${Math.round(total*100)}%"></i></div>` :
               (total != null ? `<div class="bar"><i class="ok" style="width:100%"></i></div>` : '');
   const av = t.assignee ? `<span class="av" title="${esc(t.assignee)}">${esc(initials(t.assignee))}</span>` : '';
-  return `<div class="card${t.blocked?' blk':''}" data-id="${t.id}" tabindex="0">
+  return `<div class="card${t.blocked?' blk':''}" data-id="${t.id}" draggable="true" tabindex="0">
     ${labsHtml(t.labels)}
     <div class="t"><span class="id">#${t.id}</span>${esc(t.title)}</div>
     ${m.length||av ? `<div class="meta">${m.join('')}${av}</div>` : ''}${bar}
@@ -261,12 +304,22 @@ function renderBoard() {
   $('lanes').innerHTML = DATA.columns.map(c => {
     const over = c.wip != null && c.count > c.wip ? ' over' : '';
     const cards = c.tasks.map(cardHtml).join('') || '<div class="empty">пусто</div>';
-    return `<section class="list"><div class="list-h">
+    const comp = compOpen === c.id ? composerHtml() : '';
+    return `<section class="list" data-col="${c.id}"><div class="list-h">
       <span class="dot" style="background:${KIND_DOT[c.kind]||'#8c9bab'}"></span>
       <h2>${esc(c.name)}</h2>
       <span class="n${over}">${c.count}${c.wip!=null?' / '+c.wip:''}</span></div>
-      <div class="cards">${cards}</div></section>`;
+      <div class="cards">${cards}</div>
+      ${comp || `<button class="addc" data-add="${c.id}">+ добавить карточку</button>`}
+      </section>`;
   }).join('');
+  if (compOpen != null) { const ta = $('lanes').querySelector('.comp textarea'); if (ta) ta.focus(); }
+}
+
+function composerHtml() {
+  return `<div class="comp"><textarea rows="2" placeholder="название задачи…"></textarea>
+    <div class="crow"><button class="cbtn" data-save>Создать</button>
+    <button class="cx" data-compclose aria-label="закрыть">✕</button></div></div>`;
 }
 
 async function loadBoard(boardId) {
@@ -287,6 +340,7 @@ function openDlg(html, cid) {
 }
 function closeDlg() {
   $('ov').classList.remove('on');
+  CUR = null;
   if (lastFocus) { try { lastFocus.focus(); } catch(e){} }
 }
 $('dlg-x').addEventListener('click', closeDlg);
@@ -313,6 +367,13 @@ function itemRow(done, text) {
 async function openTask(id) {
   openDlg('<div style="padding:16px"><div class="skel"></div><div class="skel"></div></div>', '#'+id);
   let d; try { d = await api('/api/web/task', {id}); } catch(e) { openDlg(`<div style="padding:16px"><p>${esc(e.message)}</p></div>`, '#'+id); return; }
+  renderTask(d);
+}
+
+const PRIO_NAMES = ['низкий','обычный','высокий','критичный'];
+
+function renderTask(d) {
+  CUR = d;
   const sec = [];
   if (d.checks.length) sec.push(`<div class="blk"><h3>${ICON.check}чек-лист ${d.checks.filter(c=>c.done).length}/${d.checks.length}</h3>
     ${d.checks.map(c=>itemRow(c.done, c.text)).join('')}</div>`);
@@ -323,9 +384,9 @@ async function openTask(id) {
       <div><div class="who">${esc(n.author)} · ${fmt(n.at)}</div><div class="body">${esc(n.body)}</div></div></div>`).join('')}</div>` : '';
   const side = [];
   side.push(`<div class="srow">${ICON.list}${esc(d.column)}</div>`);
-  if (d.priority >= 2 && PRIO[d.priority]) side.push(
-    `<div class="srow" style="color:${PRIO[d.priority].c}">${ICON.flag}${esc(d.prio_label)}</div>`);
-  if (d.due_at) side.push(`<div class="srow${d.late?' late':''}"${d.late?' style="color:var(--danger);font-weight:600"':''}>${ICON.cal}${fmtFull(d.due_at)}</div>`);
+  side.push(`<div class="prchips">${[0,1,2,3].map(p =>
+    `<button class="prp p${p}${p === (d.priority|0) ? ' on' : ''}" data-prio="${p}">${PRIO_NAMES[p]}</button>`).join('')}</div>`);
+  side.push(`<div class="srow fld${d.late?' late':''}" data-fld="due">${ICON.cal}${d.due_at?fmtFull(d.due_at):'срок не задан'}</div>`);
   if (d.assignee) side.push(`<div class="srow">${ICON.person}${esc(d.assignee)}</div>`);
   if (d.helpers.length) side.push(`<div class="srow">${ICON.users}${esc(d.helpers.join(', '))}</div>`);
   side.push(`<div class="srow">${ICON.person}создал(а): ${esc(d.creator)}</div>`);
@@ -333,9 +394,9 @@ async function openTask(id) {
   if (d.type) side.push(`<div class="srow">${ICON.tag}${esc(d.type)}</div>`);
   openDlg(`<div class="dlg-in"><div class="dlg-main">
       ${labsHtml(d.labels)}
-      <h2>${esc(d.title)}</h2>
+      <h2 class="fld" data-fld="title">${esc(d.title)}</h2>
       ${d.blocked ? `<div class="banner">${ICON.ban} ${esc(d.blocked)}</div>` : ''}
-      ${d.description ? `<div class="desc">${esc(d.description)}</div>` : ''}
+      ${d.description ? `<div class="desc fld" data-fld="desc">${esc(d.description)}</div>` : '<p class="subhead fld" data-fld="desc">+ добавить описание</p>'}
       ${sec.join('')}
       ${notes || '<p class="subhead" style="margin-top:14px">комментариев нет</p>'}
     </div><aside class="side">
@@ -343,10 +404,75 @@ async function openTask(id) {
       ${d.labels.length ? `<div class="grp"><h3>ярлыки</h3><div class="labs">${d.labels.map(l=>
         `<span class="lb" style="background:${labelColor(l)}">${esc(l)}</span>`).join('')}</div></div>` : ''}
       <div class="grp"><h3>действия</h3>
-        <button class="sbtn" disabled title="появится в следующей версии">${ICON.move}переместить</button>
-        <button class="sbtn" disabled title="появится в следующей версии">${ICON.archive}архивировать</button>
+        <div id="mv-panel">
+          <button class="sbtn" data-act="mv">${ICON.move}переместить</button>
+          <button class="sbtn" data-act="arch">${ICON.archive}архивировать</button>
+        </div>
       </div>
     </aside></div>`, '#'+d.id);
+}
+
+/* --- P3a: inline-редактирование карточки (title/desc/priority/due), optimistic + 409 --- */
+function startEdit(el) {
+  const fld = el.dataset.fld;
+  const wrap = document.createElement('div');
+  wrap.className = 'ed';
+  if (fld === 'title') {
+    wrap.innerHTML = `<textarea rows="1">${esc(CUR.title)}</textarea>`;
+    el.replaceWith(wrap);
+    const ta = wrap.querySelector('textarea');
+    ta.style.fontSize = '16px'; ta.style.fontWeight = '600';
+    ta.style.height = Math.max(40, ta.scrollHeight) + 'px';
+    ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+    ta.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 'px'; });
+    ta.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); saveEdit('set_title', ta.value.trim()); }
+      else if (ev.key === 'Escape') renderTask(CUR);
+    });
+  } else if (fld === 'desc') {
+    wrap.innerHTML = `<textarea rows="4">${esc(CUR.description || '')}</textarea>
+      <div class="crow"><button class="cbtn" data-save-desc>Сохранить</button>
+      <button class="sbtn" data-cancel-edit>Отмена</button></div>`;
+    el.replaceWith(wrap);
+    wrap.querySelector('textarea').focus();
+  } else if (fld === 'due') {
+    const c = CUR.due_at ? new Date(CUR.due_at*1000) : null;
+    const iso = c ? new Date(c.getTime() - c.getTimezoneOffset()*60000).toISOString().slice(0,10) : '';
+    wrap.innerHTML = `<input type="date" value="${iso}">
+      <div class="crow"><button class="cbtn" data-save-due>Срок</button>
+      <button class="sbtn" data-clear-due>убрать</button>
+      <button class="sbtn" data-cancel-edit>Отмена</button></div>`;
+    el.replaceWith(wrap);
+    wrap.querySelector('input').focus();
+  }
+}
+
+async function saveEdit(action, value) {
+  const body = {action, id: CUR.id, if_updated_at: CUR.updated_at};
+  if (action === 'set_due') body.value = value; else body.text = value;
+  try {
+    const r = await mut(body);
+    CUR.updated_at = r.updated_at;
+    if (action === 'set_title') CUR.title = String(value);
+    if (action === 'set_desc') CUR.description = value;
+    if (action === 'set_due') { CUR.due_at = value; CUR.late = value != null && value < Math.floor(Date.now()/1000); }
+    hapticDone(); renderTask(CUR); loadBoard(DATA.board.id);
+  } catch (err) {
+    toast(err.message);
+    if (err.conflict && err.task) renderTask(err.task);
+  }
+}
+
+async function setPriority(p) {
+  if (p === (CUR.priority|0)) return;
+  try {
+    const r = await mut({action:'set_priority', id: CUR.id, value: p, if_updated_at: CUR.updated_at});
+    CUR.priority = p; CUR.updated_at = r.updated_at;
+    hapticDone(); renderTask(CUR); loadBoard(DATA.board.id);
+  } catch (err) {
+    toast(err.message);
+    if (err.conflict && err.task) renderTask(err.task);
+  }
 }
 
 /* --- борд-пикер: bottom sheet --- */
@@ -377,15 +503,171 @@ addEventListener('pointerup', e => {
 });
 
 document.addEventListener('click', e => {
+  const prb = e.target.closest('[data-prio]');
+  if (prb && CUR) { setPriority(Number(prb.dataset.prio)); return; }
+  const sv = e.target.closest('[data-save-desc]');
+  if (sv) { saveEdit('set_desc', sv.closest('.ed').querySelector('textarea').value.trim() || null); return; }
+  if (e.target.closest('[data-cancel-edit]')) { if (CUR) renderTask(CUR); return; }
+  const sd = e.target.closest('[data-save-due]');
+  if (sd) {
+    const inp = sd.closest('.ed').querySelector('input');
+    if (!inp.value) { toast('выберите дату'); return; }
+    const [y, m, dd] = inp.value.split('-').map(Number);
+    saveEdit('set_due', Math.floor(new Date(y, m-1, dd, 18, 0, 0).getTime() / 1000));
+    return;
+  }
+  if (e.target.closest('[data-clear-due]')) { saveEdit('set_due', null); return; }
+  const fld = e.target.closest('.fld');
+  if (fld && CUR && $('ov').classList.contains('on')) { startEdit(fld); return; }
+  const act = e.target.closest('[data-act]');
+  if (act && CUR) { act.dataset.act === 'mv' ? toggleMovePanel() : archiveTask(); return; }
+  const mv = e.target.closest('[data-mv-slug]');
+  if (mv && CUR) { doMove(CUR.id, DATA.columns.find(c=>c.slug===mv.dataset.mvSlug), !!CUR.blocked); return; }
+  const add = e.target.closest('[data-add]');
+  if (add) { compOpen = Number(add.dataset.add); renderBoard(); return; }
+  if (e.target.closest('[data-compclose]')) { compOpen = null; renderBoard(); return; }
+  if (e.target.closest('[data-save]')) { createFromComposer(); return; }
   const card = e.target.closest('.card');
   if (card) { openTask(card.dataset.id); return; }
   const pick = e.target.closest('.pickrow');
   if (pick) { closePicker(); loadBoard(pick.dataset.board); }
 });
 document.addEventListener('keydown', e => {
+  const ta = document.activeElement;
+  if (ta && ta.tagName === 'TEXTAREA' && ta.closest('.comp')) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); createFromComposer(); }
+    if (e.key === 'Escape') { compOpen = null; renderBoard(); }
+    return;
+  }
   if (e.key === 'Escape') { closeDlg(); closePicker(); }
   if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('card')) openTask(e.target.dataset.id);
 });
+
+/* --- мутации P2: композер, перемещение, архив (оптимистично + откат тостом) --- */
+let CUR = null;          // открытая в модалке задача
+let compOpen = null;     // id списка с открытым композером (переживает перезагрузку)
+
+async function mut(payload) {
+  const q = new URLSearchParams();
+  const tma = (tg && tg.initData) || new URLSearchParams(location.search).get('tma') || '';
+  if (tma) q.set('tma', tma);
+  const r = await fetch('/api/web/task?' + q, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(d.error || ('ошибка ' + r.status)),
+    {status: r.status, conflict: !!d.conflict, task: d.task});
+  return d;
+}
+
+let toastTimer = null;
+function toast(text, undoFn) {
+  const el = $('toast');
+  el.innerHTML = `<span>${esc(text)}</span>` + (undoFn ? '<button id="toast-undo">Отменить</button>' : '');
+  el.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('on'), undoFn ? 6000 : 3500);
+  if (undoFn) { const b = $('toast-undo'); if (b) b.onclick = () => { el.classList.remove('on'); undoFn().catch(er => toast(er.message)); }; }
+}
+function hapticDone() { try { if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('success'); } catch(e){} }
+
+async function createFromComposer() {
+  const ta = $('lanes').querySelector('.comp textarea');
+  if (!ta) return;
+  const title = ta.value.trim();
+  if (!title) { compOpen = null; renderBoard(); return; }
+  try {
+    await mut({action:'create', board: DATA.board.id, column: compOpen, title});
+    hapticDone();
+    await loadBoard(DATA.board.id);   // композер остаётся открытым (compOpen не сброшен)
+  } catch (err) { toast(err.message); }
+}
+
+async function doMove(id, col, taskBlocked) {
+  if (!col) return;
+  let reason = null;
+  if (col.kind === 'blocked' && !taskBlocked) {
+    reason = window.prompt('Причина блока:');
+    if (reason === null) return;
+    reason = reason.trim();
+    if (!reason) { toast('для колонки «Блок» нужна причина'); return; }
+  }
+  try {
+    await mut({action:'move', id, to: col.slug, reason});
+    hapticDone(); closeDlg();
+    await loadBoard(DATA.board.id);
+  } catch (err) { toast(err.message); loadBoard(DATA.board.id); }
+}
+
+function toggleMovePanel() {
+  const panel = $('mv-panel');
+  if (panel.dataset.open) { renderActions(); return; }
+  panel.dataset.open = '1';
+  const opts = DATA.columns.filter(c => c.name !== CUR.column);
+  panel.innerHTML = opts.map(c => `<button class="sbtn" data-mv-slug="${c.slug}">${ICON.move}${esc(c.name)}</button>`).join('')
+    + '<button class="sbtn" data-act="mvback" style="color:var(--sub)">назад</button>';
+}
+function renderActions() {
+  const panel = $('mv-panel');
+  delete panel.dataset.open;
+  panel.innerHTML = `<button class="sbtn" data-act="mv">${ICON.move}переместить</button>
+    <button class="sbtn" data-act="arch">${ICON.archive}архивировать</button>`;
+}
+async function archiveTask() {
+  const id = CUR.id;
+  try {
+    await mut({action:'archive', id, on: true});
+    hapticDone(); closeDlg();
+    await loadBoard(DATA.board.id);
+    toast('архивирована', async () => { await mut({action:'archive', id, on: false}); await loadBoard(DATA.board.id); });
+  } catch (err) { toast(err.message); }
+}
+document.addEventListener('click', e => {
+  if (e.target.closest('[data-act="mvback"]')) renderActions();
+});
+
+/* --- drag&drop только для указателя-мыши; на тач-экранах — «переместить» в модалке --- */let dragId = null;
+const lanes = $('lanes');
+lanes.addEventListener('dragstart', e => {
+  const card = e.target.closest('.card');
+  if (!card) return;
+  dragId = Number(card.dataset.id);
+  e.dataTransfer.setData('text/plain', String(dragId));
+  e.dataTransfer.effectAllowed = 'move';
+  requestAnimationFrame(() => card.classList.add('dragging'));
+});
+lanes.addEventListener('dragover', e => {
+  if (dragId == null) return;
+  const zone = e.target.closest('.cards');
+  if (!zone) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  let ph = lanes.querySelector('.ph');
+  if (!ph) { ph = document.createElement('div'); ph.className = 'ph'; }
+  const after = [...zone.querySelectorAll('.card:not(.dragging)')]
+    .find(c => e.clientY < c.getBoundingClientRect().top + c.getBoundingClientRect().height / 2);
+  if (after) zone.insertBefore(ph, after); else zone.appendChild(ph);
+  lanes.querySelectorAll('.list').forEach(l => l.classList.toggle('drop-hi', l.contains(ph)));
+});
+lanes.addEventListener('drop', async e => {
+  if (dragId == null) return;
+  const zone = e.target.closest('.cards');
+  if (zone) e.preventDefault();
+  const list = zone && zone.closest('.list');
+  const col = list && DATA.columns.find(c => c.id === Number(list.dataset.col));
+  const task = DATA.columns.flatMap(c => c.tasks).find(t => t.id === dragId);
+  const fromCol = DATA.columns.find(c => c.tasks.some(t => t.id === dragId));
+  dragCleanup();
+  if (!col || !task || col.id === fromCol.id) return;   // перестановка внутри колонки — на P3
+  await doMove(dragId, col, !!task.blocked);
+});
+lanes.addEventListener('dragend', dragCleanup);
+function dragCleanup() {
+  dragId = null;
+  lanes.querySelectorAll('.ph').forEach(p => p.remove());
+  lanes.querySelectorAll('.dragging').forEach(c => c.classList.remove('dragging'));
+  lanes.querySelectorAll('.drop-hi').forEach(l => l.classList.remove('drop-hi'));
+}
 
 $('lanes').innerHTML = '<section class="list"><div class="list-h"><h2>…</h2></div><div class="cards"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div></section>'.repeat(3);
 loadBoard();
