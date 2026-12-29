@@ -17,6 +17,7 @@
 *{box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent}
 html,body{height:100%}
 body{
+  display:flex; flex-direction:column;
   background:var(--canvas);
   background-image:radial-gradient(1300px 900px at 18% -10%, #2d8fd0, var(--canvas) 70%);
   color:var(--ink); overscroll-behavior:none; -webkit-font-smoothing:antialiased;
@@ -25,28 +26,30 @@ body{
 button{font:inherit; color:inherit; background:none; border:none; cursor:pointer}
 svg{width:13px; height:13px; flex:none; stroke:currentColor; fill:none;
   stroke-width:2; stroke-linecap:round; stroke-linejoin:round}
+/* шапка = поток, а не абсолютная строка: на узком экране строка переносится,
+   подписи кнопок остаются видимыми, высота шапки считается сама */
 header{
-  position:sticky; top:0; z-index:5; display:flex; align-items:center; gap:10px;
-  padding:calc(10px + env(safe-area-inset-top)) 14px 10px; color:#fff;
+  position:sticky; top:0; z-index:5; display:flex; flex-wrap:wrap; align-items:center; gap:8px 10px;
+  padding:calc(10px + env(safe-area-inset-top)) 14px calc(10px + env(safe-area-inset-bottom)); color:#fff;
 }
-.crumb{font-size:12px; color:rgba(255,255,255,.75); letter-spacing:.03em; position:absolute;
-  top:calc(8px + env(safe-area-inset-top)); left:15px}
-.pick{display:flex; align-items:center; gap:7px; cursor:pointer; margin-top:12px}
+.crumb{font-size:12px; color:rgba(255,255,255,.75); letter-spacing:.03em; flex:1 0 100%}
+.pick{display:flex; align-items:center; gap:7px; cursor:pointer}
 .pick h1{font-size:17px; font-weight:700; text-shadow:0 1px 1px rgba(9,30,66,.3)}
 .pick .chev{width:26px; height:26px; border-radius:6px; background:rgba(255,255,255,.24);
   display:grid; place-items:center; color:#fff}
-.tools{display:flex; align-items:center; gap:6px; margin-left:auto; margin-top:12px}
+.tools{display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-left:auto}
 .tools input{background:rgba(255,255,255,.24); color:#fff; border:none; border-radius:6px;
-  padding:6px 9px; font:inherit; font-size:13px; width:150px; outline:none}
+  padding:6px 9px; font:inherit; font-size:13px; width:150px; min-width:110px; outline:none}
 .tools input::placeholder{color:rgba(255,255,255,.7)}
 .tbtn{height:30px; border-radius:6px; background:rgba(255,255,255,.24); color:#fff;
-  padding:0 10px; font-size:13px; display:inline-flex; align-items:center; gap:5px}
+  padding:0 10px; font-size:13px; display:inline-flex; align-items:center; gap:5px; white-space:nowrap}
 .tbtn:hover{background:rgba(255,255,255,.36)}
 .tbtn.on{background:#fff; color:var(--accent); font-weight:700}
-.me{margin-top:12px}
+.me{display:flex; align-items:center; gap:7px}
 main{
-  display:flex; gap:12px; align-items:flex-start; overflow-x:auto; overflow-y:hidden;
-  padding:2px 12px calc(12px + env(safe-area-inset-bottom)); height:calc(100vh - 60px);
+  display:flex; flex:1; min-height:0; gap:12px; align-items:flex-start;
+  overflow-x:auto; overflow-y:hidden;
+  padding:2px 12px calc(12px + env(safe-area-inset-bottom));
   scrollbar-width:none;
 }
 main::-webkit-scrollbar{display:none}
@@ -252,11 +255,11 @@ main::-webkit-scrollbar{display:none}
    недели hairline-разделителями, выходные hatch-полосой, ряды — только фоновая
    полоса. Состояния панели: loading / empty / ready / error. */
 main[hidden],.gantt[hidden]{display:none}
-.gantt{display:flex; flex-direction:column; height:calc(100vh - 60px);
+.gantt{display:flex; flex-direction:column; flex:1; min-height:0;
   padding:2px 12px calc(12px + env(safe-area-inset-bottom))}
 .g-panel{flex:1; min-height:0; background:var(--list); border-radius:12px;
   box-shadow:var(--shadow); display:flex; flex-direction:column; overflow:hidden}
-.g-bar{display:flex; align-items:center; gap:10px; padding:10px 12px; flex:none}
+.g-bar{display:flex; flex-wrap:wrap; align-items:center; gap:8px 10px; padding:10px 12px; flex:none}
 .g-bar h2{font-size:14px; font-weight:600}
 .g-meta{margin-left:auto; font-size:12px; color:var(--sub); font-variant-numeric:tabular-nums}
 .g-act{background:#d6dae2; border-radius:6px; padding:6px 10px; font-size:13px; font-weight:600}
@@ -288,8 +291,13 @@ main[hidden],.gantt[hidden]{display:none}
   .dlg{width:100%; max-width:none; height:100dvh; max-height:100dvh; border-radius:0}
   .dlg-in{grid-template-columns:1fr}
   .side{border-left:none; border-bottom:1px solid var(--line); order:-1}
-  .tools input{width:90px}
-  .tbtn.nolab span{display:none}
+  header{gap:6px 8px; padding:calc(8px + env(safe-area-inset-top)) 12px calc(8px + env(safe-area-inset-bottom))}
+  .pick{flex:0 1 auto; min-width:70px}
+  .pick h1{max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .me{flex:none}
+  .tools{flex:1 0 100%}
+  .tools input{flex:1 1 100px; width:auto; min-width:70px}
+  .tbtn{height:28px; padding:0 8px; font-size:12.5px}
 }
 @media (prefers-reduced-motion:reduce){.card,.picker{transition:none}}
 </style>
@@ -298,15 +306,15 @@ main[hidden],.gantt[hidden]{display:none}
 <header>
   <div class="crumb" id="crumb"></div>
   <div class="pick" id="pick"><h1 id="bname">…</h1><span class="chev">▾</span></div>
+  <div class="me" id="me"></div>
   <div class="tools">
     <button class="tbtn on" data-view="board" title="Канбан-доска: колонки и карточки">борд</button>
     <button class="tbtn" data-view="gantt" title="План по зависимостям: рабочие дни">гантт</button>
     <input id="q" placeholder="🔍 поиск" autocomplete="off">
     <button class="tbtn" id="btn-mine" title="Показывать только мои задачи">◉ <span>мои</span></button>
-    <button class="tbtn nolab" id="btn-undo" title="Отменить последнее действие">↶ <span>отменить</span></button>
+    <button class="tbtn" id="btn-undo" title="Отменить последнее действие">↶ <span>отменить</span></button>
     <button class="tbtn" id="btn-board" title="Дела доски: создать, переименовать, лимиты, архив">⋯ <span>борд</span></button>
   </div>
-  <div class="me" id="me"></div>
 </header>
 <main id="lanes"></main>
 
