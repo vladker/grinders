@@ -41,7 +41,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from . import api, backup, board, boardpic, lifecycle, ocr, render, tgnet, xlsxio
+from . import api, backup, board, boardpic, lifecycle, ocr, plan, render, tgnet, xlsxio
 from .db import now, save_file, tx
 from .times import get_tz, minutes_label, parse_due, parse_minutes, recurrence_label
 
@@ -77,6 +77,7 @@ MY_COMMANDS = [
     BotCommand(command="labels", description="ярлыки области: словарь и цвета"),
     BotCommand(command="repeat", description="повтор задачи: /repeat 12 каждый пн"),
     BotCommand(command="focus", description="где борд сейчас: лимиты и застои"),
+    BotCommand(command="plan", description="план борда: расставить даты по зависимостям"),
     BotCommand(command="load", description="загрузка людей борда"),
     BotCommand(command="calendar", description="сроки и вехи тем: что горит"),
     BotCommand(command="notify", description="личные уведомления и стендап"),
@@ -2544,6 +2545,22 @@ async def cmd_focus(message: Message) -> None:
     )
 
 
+@router.message(Command("plan"))
+async def cmd_plan(message: Message) -> None:
+    """План борда: расстановка дат по зависимостям; кнопка «⟳ пересчёт» делает то же."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    try:
+        board.require(st().conn, int(ctx.who.id), ctx.area_id, "plan.run")
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    current = board.board_for_chat(st().conn, int(message.chat.id)) or {}
+    data = plan.reschedule_board(st().conn, int(ctx.board_id), int(ctx.who.id), ts=now())
+    await message.answer(render.plan_text(str(current.get("name", "")), data, st().tz, now()))
+
+
 @router.message(Command("load"))
 async def cmd_load(message: Message) -> None:
     ctx = await scope(message)
@@ -4126,6 +4143,7 @@ def menu_tools() -> InlineKeyboardMarkup:
     return _kb(
         [
             [_btn("⛔ снять блок", "ask:unblock"), _btn("🔗 связь задач", "ask:depends")],
+            [_btn("📐 пересчёт плана", "do:plan"), _btn("📏 план в .xlsx", "do:template:plan")],
             [_btn("🗄 что в архиве", "do:archive"), _btn("📦 массой", "ask:bulk")],
             [_btn("🕓 история задачи", "ask:history"), _btn("🧾 мои фильтры", "do:views")],
             [_btn("🔤 прочитать скриншот задачи", "ask:ocr")],
@@ -5416,6 +5434,7 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "digest": cmd_digest,
     "quiet": cmd_quiet,
     "focus": cmd_focus,
+    "plan": cmd_plan,
     "load": cmd_load,
     "calendar": cmd_calendar,
     "notify": cmd_notify,

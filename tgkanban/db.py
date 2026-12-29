@@ -691,9 +691,18 @@ ALTER TABLE attachments ADD COLUMN local_path TEXT;
 ALTER TABLE attachments ADD COLUMN ocr_text TEXT;
 """
 
+# v14: расчёт планировщика (G1). Ручные поля v12 остаются как заданные человеком:
+# старт — ограничение «не ранее», длительность — рабочие дни. Calc — результат
+# расстановки по связям, его показывает борд; пустые поля значат «плана нет».
+_V14 = """
+ALTER TABLE tasks ADD COLUMN calc_start INTEGER;
+ALTER TABLE tasks ADD COLUMN calc_finish INTEGER;
+CREATE INDEX IF NOT EXISTS idx_tasks_calc ON tasks(board_id, calc_start);
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7), (8, _V8), (9, _V9),
-    (10, _V10), (11, _V11), (12, _V12), (13, _V13),
+    (10, _V10), (11, _V11), (12, _V12), (13, _V13), (14, _V14),
 )
 
 

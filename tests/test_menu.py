@@ -7,7 +7,7 @@ from test_bot import CHAT, args, callback, fresh, msg, sent_texts, slug_of
 
 from tgkanban import board
 from tgkanban import bot as layer
-from tgkanban.db import connect, migrate
+from tgkanban.db import connect, migrate, tx
 
 
 async def test_menu_button_then_text_creates_task():
@@ -117,3 +117,15 @@ async def test_second_board_and_rebind():
     assert slug_of(conn, 2) == "queue"
     bound = board.board_for_chat(conn, -100042)
     assert bound["name"] == "Общая"
+
+
+async def test_plan_button_runs_the_same_handler_as_the_command():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сделать"))
+    with tx(conn):
+        board.set_schedule(conn, 1, 1, duration_days=2)
+    buttons = [b for row in layer.menu_tools().inline_keyboard for b in row]
+    assert any((b.callback_data or "") == "do:plan" for b in buttons)
+    await layer.on_callback(callback(bot, "do:plan"), bot)
+    assert any("План ·" in t for t in sent_texts(session))
+    assert board.get_task(conn, 1)["calc_start"] is not None

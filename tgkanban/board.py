@@ -94,7 +94,15 @@ _NEW: dict[str, frozenset[str]] = {
         }
     ),
     "manager": frozenset(
-        {"task.update.any", "task.delete.any", "note.delete.any", "wip.set", "member.manage", "team.manage"}
+        {
+            "task.update.any",
+            "task.delete.any",
+            "note.delete.any",
+            "wip.set",
+            "member.manage",
+            "team.manage",
+            "plan.run",
+        }
     ),
     "admin": frozenset(
         {

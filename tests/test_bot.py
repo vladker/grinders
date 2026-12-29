@@ -1244,3 +1244,36 @@ async def test_screenshot_is_saved_and_read_into_description(tmp_path, monkeypat
     finally:
         ocr.use_engine(None)
 
+
+# --- фаза: планировщик -----------------------------------------------------
+
+
+async def test_plan_command_sets_dates_by_links():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сделать"))
+    await layer.cmd_add(msg(bot, "/add"), bot, args("вслед за"))
+    with tx(conn):
+        board.set_schedule(conn, 1, 1, duration_days=2)
+        board.depend(conn, 2, 1, 1, lag_days=1)
+    await layer.cmd_plan(msg(bot, "/plan"))
+    text = sent_texts(session)[-1]
+    assert "План ·" in text
+    assert "<b>пересчитано:</b> 2 из 2" in text
+    assert "#1" in text
+    assert "#2" in text
+    assert all(board.get_task(conn, i)["calc_start"] is not None for i in (1, 2))
+    row = conn.execute("SELECT action FROM audit_log WHERE action = 'plan'").fetchone()
+    assert row is not None
+    assert row[0] == "plan"
+
+
+async def test_plan_command_needs_the_right_role():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сделать"))
+    await layer.cmd_plan(msg(bot, "/plan", user_id=2))
+    assert "не позволяет" in sent_texts(session)[-1]
+    assert board.get_task(conn, 1)["calc_start"] is None
+    # без опоры расчёт не пишет: ни старта, ни длительности, ни предшественника
+    await layer.cmd_plan(msg(bot, "/plan"))
+    assert "<b>пересчитано:</b> 0 из 1" in sent_texts(session)[-1]
+

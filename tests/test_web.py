@@ -590,6 +590,67 @@ async def test_web_plan_actions_and_template(client):
     assert "spreadsheetml" in resp.headers["Content-Type"]
     assert resp.headers["Content-Disposition"].endswith('board-plan.xlsx"')
     assert (await resp.read())[:2] == b"PK"
+
+
+async def test_web_gantt_reads_saved_plan_and_reschedule_needs_plan_run(client):
+    """Гантт: читает сохранённый расчёт, пересчёт — право manager, чтение — любой доступ к доске."""
+    conn = conn_of(client)
+    assert (await client.get("/api/web/gantt", params={"board": BOARD_REF})).status == 401
+    ensure_user(conn, 3, "eve", "Eve")
+    assert (await client.get(
+        "/api/web/gantt", params={"board": BOARD_REF, "tma": initdata(3)}
+    )).status == 403
+
+    html = await (await client.get("/")).text()
+    assert 'data-view="gantt"' in html
+    assert "g-state" in html
+    assert "пересчёт" in html
+
+    resp = await client.get("/api/web/gantt", params={"board": BOARD_REF, "tma": initdata(ROOT)})
+    assert resp.status == 200
+    data = await resp.json()
+    keys = {"tz", "today", "week_start", "weekdays", "holidays", "range", "rows", "links", "planned"}
+    assert keys <= set(data)
+    assert data["planned"] == 0
+    assert all(r["start"] is None for r in data["rows"])
+
+    data = await (await client.get(
+        "/api/web/data", params={"tma": initdata(ROOT), "board": BOARD_REF}
+    )).json()
+    assert data["can"]["plan"] is True
+    data = await (await client.get(
+        "/api/web/data", params={"tma": initdata(ANNA), "board": BOARD_REF}
+    )).json()
+    assert data["can"]["plan"] is False
+
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn, BOARD_REF) if t["title"] == "собрать борд"
+    )
+
+    async def post(user_id: int, **body):
+        return await client.post("/api/web/task", params={"tma": initdata(user_id)}, json=body)
+
+    assert (await post(ANNA, action="reschedule", board=BOARD_REF)).status == 403
+
+    assert (await post(ROOT, action="set_start", id=task_id, value=1767571200)).status == 200
+    assert (await post(ROOT, action="set_duration", id=task_id, value=3)).status == 200
+    resp = await post(ROOT, action="reschedule", board=BOARD_REF)
+    assert resp.status == 200
+    out = await resp.json()
+    assert out["ok"]
+    assert out["changed"] == 1
+    row = next(r for r in out["gantt"]["rows"] if r["id"] == task_id)
+    assert row["start"] == "2026-01-05"
+    assert row["finish"] == "2026-01-07"
+    assert row["planned"]
+    assert row["manual"]
+
+    data = await (await client.get(
+        "/api/web/gantt", params={"board": BOARD_REF, "tma": initdata(ANNA)}
+    )).json()
+    assert data["planned"] == 1
+    assert [r["start"] for r in data["rows"] if r["id"] == task_id] == ["2026-01-05"]
+
 ANY_HOST = "0.0.0.0"  # noqa: S104 — тут важно, что env читается, а не реальный bind
 
 

@@ -428,6 +428,43 @@ def focus_text(
     return "\n".join(lines)
 
 
+def day_label(iso: Any) -> str:
+    """Дата из плана (ISO) в вид дд.мм — так же читает борд."""
+    if not iso:
+        return "—"
+    return f"{iso[8:10]}.{iso[5:7]}"
+
+
+def plan_text(board_name: str, plan: dict[str, Any], tz: ZoneInfo, ts: int) -> str:
+    """План борда: что сдвинулось, границы сетки и строки, которых касается цикл."""
+    lines = [f"<b>План · {esc(board_name)}</b>", ""]
+    lines.append(f"<b>пересчитано:</b> {plan.get('changed', 0)} из {len(plan['rows'])}")
+    grid = plan.get("range") or {}
+    if grid:
+        lines.append(
+            f"<b>сетка:</b> {day_label(grid['from'])} → {day_label(grid['to'])} · "
+            f"{grid['workdays']} рабочих дней"
+        )
+    rows = [r for r in plan["rows"] if r["planned"]]
+    if not rows:
+        lines.append("ни у одной задачи нет опоры: ни старта, ни длительности, ни предшественника")
+    else:
+        lines.append("")
+        for r in rows[:15]:
+            mark = "◇" if r["milestone"] else ("⤮" if r.get("cycle") else "")
+            lines.append(
+                f"{mark}#{r['id']} {esc(str(r['title'])[:50])} — {day_label(r['start'])} → "
+                f"{day_label(r['finish'])} ({r['duration']} р.дн.)"
+            )
+    cycles = [r for r in plan["rows"] if r.get("cycle")]
+    if cycles:
+        lines.append("")
+        lines.append("<b>циклы:</b> " + ", ".join(f"#{r['id']}" for r in cycles))
+    lines.append("")
+    lines.append(f"<i>расчёт на {stamp(ts, tz, '%d.%m %H:%M')}</i>")
+    return "\n".join(lines)
+
+
 def calendar_text(
     board_name: str,
     cal: dict[str, Any],
@@ -562,6 +599,12 @@ _HELP_BLOCKS: list[tuple[str, str]] = [
             "родителя · кнопка «🧩 подзадача»",
         ),
         ("сроки", "/due 12 завтра · /prio 12 высокий · /label 12 hotfix"),
+        (
+            "план",
+            "/план — расставить даты по зависимостям: длительность в рабочих днях, "
+            "ручной старт — ограничение «не ранее», лаг добавляется после следующего "
+            "рабочего дня предшественника · кнопка «⟳ пересчёт» на веб-борде",
+        ),
         (
             "ярлыки",
             "/labels словарь области · /label create hotfix · /label rename старое новое · "

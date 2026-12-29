@@ -200,7 +200,7 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 13
+    assert schema_version(conn) == 14
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
@@ -220,6 +220,11 @@ def test_migrations_are_versioned(conn):
     assert conn.execute("SELECT COUNT(*) FROM columns WHERE board_id = 1").fetchone()[0] == 6
     cols = {r[1] for r in conn.execute("PRAGMA table_info(attachments)")}
     assert {"local_path", "ocr_text"} <= cols
+    plan_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+    assert {"calc_start", "calc_finish"} <= plan_cols
+    assert conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_calc'"
+    ).fetchone() is not None
 
 
 def test_personal_area_and_board_are_created_once(conn):

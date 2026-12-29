@@ -18,7 +18,7 @@ import aiohttp
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 from aiohttp import web
 
-from . import board, ocr, times, xlsxio
+from . import board, ocr, plan, times, xlsxio
 from .db import save_file, tx
 
 log = logging.getLogger("tgkanban.api")
@@ -256,6 +256,7 @@ async def handle_web_data(request: web.Request) -> web.Response:
             "members": board.allowed(my_role, "member.manage"),
             "roles": board.allowed(my_role, "role.assign"),
             "attach": board.allowed(my_role, "task.attach"),
+            "plan": board.allowed(my_role, "plan.run"),
         },
         "boards": options, "board": picked, "columns": columns, "ts": ts,
         "members": members,
@@ -349,6 +350,7 @@ def _web_task_json(
         "creator": board.display_name(conn, t["created_by"]),
         "due_at": t["due_at"], "late": t["due_at"] is not None and int(t["due_at"]) < board.now(),
         "start_at": t["start_at"], "duration_days": t["duration_days"],
+        "calc_start": t.get("calc_start"), "calc_finish": t.get("calc_finish"),
         "blocked": t["blocked_reason"],
         "labels": board.labels_of(conn, int(t["id"])),
         "label_colors": {
@@ -497,6 +499,15 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
                     conn, task_id, user_id, duration_days=None if raw is None else int(raw)
                 )
             return ok_task(t)
+
+        # --- план: расчёт дат по зависимостям (зеркало команды /план) ---
+        if action == "reschedule":
+            board_id = int(payload.get("board", 0) or 0)
+            if board.role_of(conn, user_id, board.area_for_board(conn, board_id)) is None:
+                return web.json_response({"error": "нет доступа к этой доске"}, status=403)
+            board.require(conn, user_id, board.area_for_board(conn, board_id), "plan.run")
+            data = plan.reschedule_board(conn, board_id, user_id)
+            return web.json_response({"ok": True, "changed": data["changed"], "gantt": data})
 
         # --- люди области: приглашение, роль, выселение ---
         if action in ("invite", "role_set", "kick"):
@@ -658,6 +669,18 @@ async def handle_web_archived(request: web.Request) -> web.Response:
     ])
 
 
+async def handle_web_gantt(request: web.Request) -> web.Response:
+    """Гантт борда: строки по сохранённым расчётным датам, без пересчёта на чтение."""
+    user_id = _web_user(request)
+    if user_id is None:
+        return web.json_response({"error": "нет подписи Telegram"}, status=401)
+    conn = request.app["state"].conn
+    board_id = int(request.query.get("board", 0) or 0)
+    if board.role_of(conn, user_id, board.area_for_board(conn, board_id)) is None:
+        return web.json_response({"error": "нет доступа к этой доске"}, status=403)
+    return web.json_response(plan.gantt_data(conn, board_id))
+
+
 async def handle_web_search(request: web.Request) -> web.Response:
     """Поиск по доске (/find): id, заголовок, колонка — клик открывает карточку."""
     user_id = _web_user(request)
@@ -750,6 +773,7 @@ def create_app(state: Any) -> web.Application:
     app.router.add_get("/api/web/task", handle_web_task)
     app.router.add_post("/api/web/task", handle_web_task_post)
     app.router.add_get("/api/web/archived", handle_web_archived)
+    app.router.add_get("/api/web/gantt", handle_web_gantt)
     app.router.add_get("/api/web/search", handle_web_search)
     app.router.add_get("/api/web/template", handle_web_template)
     app.router.add_post("/api/web/attach", handle_web_attach)

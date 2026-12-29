@@ -247,6 +247,42 @@ main::-webkit-scrollbar{display:none}
   background-image:linear-gradient(100deg,#fff 40%,#f0f2f5 50%,#fff 60%);
   background-size:200% 100%; animation:sh 1.2s infinite linear}
 @keyframes sh{to{background-position:-200% 0}}
+/* гantt: план по зависимостям. 1px hairline, приглушённый фокус, бары не neon;
+   колонка = рабочий день 20px, месячная линейка small-caps, дни tabular-nums,
+   недели hairline-разделителями, выходные hatch-полосой, ряды — только фоновая
+   полоса. Состояния панели: loading / empty / ready / error. */
+main[hidden],.gantt[hidden]{display:none}
+.gantt{display:flex; flex-direction:column; height:calc(100vh - 60px);
+  padding:2px 12px calc(12px + env(safe-area-inset-bottom))}
+.g-panel{flex:1; min-height:0; background:var(--list); border-radius:12px;
+  box-shadow:var(--shadow); display:flex; flex-direction:column; overflow:hidden}
+.g-bar{display:flex; align-items:center; gap:10px; padding:10px 12px; flex:none}
+.g-bar h2{font-size:14px; font-weight:600}
+.g-meta{margin-left:auto; font-size:12px; color:var(--sub); font-variant-numeric:tabular-nums}
+.g-act{background:#d6dae2; border-radius:6px; padding:6px 10px; font-size:13px; font-weight:600}
+.g-act:hover{background:#cdd2d9}
+.g-act:disabled{color:var(--faint)}
+.g-stage{flex:1; min-height:0; overflow:auto; background:#fff; border-top:1px solid var(--line)}
+.g-stage svg{display:block; width:auto; height:auto; stroke:none}
+.g-stage .off{fill:rgba(23,43,77,.05)}
+.g-stage .stripe{fill:rgba(23,43,77,.045)}
+.g-stage .hair,.g-stage .wk{stroke:var(--line);stroke-width:1;shape-rendering:crispEdges}
+.g-stage .mon{font-size:10px;fill:var(--sub);font-variant:small-caps;letter-spacing:.07em}
+.g-stage .num{font-size:9.5px;fill:var(--faint);font-variant-numeric:tabular-nums}
+.g-stage .num.off{fill:#b3bac5}
+.g-stage .rid{font-size:10px;fill:var(--faint);font-variant-numeric:tabular-nums}
+.g-stage .rlab{font-size:11px;fill:var(--sub)}
+.g-stage .dep{stroke:#a1abba;stroke-width:1;fill:none}
+.g-stage .today{stroke:var(--danger);stroke-width:1;shape-rendering:crispEdges}
+.g-stage .tmark{fill:var(--danger)}
+.g-stage .bar{cursor:pointer}
+.g-stage .bar .sh{fill:rgba(9,30,66,.14)}
+.g-stage .bar:focus-visible{outline:1.5px solid #6b3d2e;outline-offset:2px}
+.g-state{padding:20px;max-width:440px}
+.g-state h2{font-size:15px;margin-bottom:6px}
+.g-state p{font-size:13px;color:var(--sub)}
+.g-state button{margin-top:10px;background:#d6dae2;border-radius:6px;padding:6px 10px;font-size:13px}
+.g-skel{height:12px;border-radius:3px;background:#f0f2f5;margin-bottom:10px}
 @media (max-width:720px){
   .ov{padding:0}
   .dlg{width:100%; max-width:none; height:100dvh; max-height:100dvh; border-radius:0}
@@ -263,6 +299,8 @@ main::-webkit-scrollbar{display:none}
   <div class="crumb" id="crumb"></div>
   <div class="pick" id="pick"><h1 id="bname">…</h1><span class="chev">▾</span></div>
   <div class="tools">
+    <button class="tbtn on" data-view="board" title="Канбан-доска: колонки и карточки">борд</button>
+    <button class="tbtn" data-view="gantt" title="План по зависимостям: рабочие дни">гантт</button>
     <input id="q" placeholder="🔍 поиск" autocomplete="off">
     <button class="tbtn" id="btn-mine" title="Показывать только мои задачи">◉ <span>мои</span></button>
     <button class="tbtn nolab" id="btn-undo" title="Отменить последнее действие">↶ <span>отменить</span></button>
@@ -271,6 +309,17 @@ main::-webkit-scrollbar{display:none}
   <div class="me" id="me"></div>
 </header>
 <main id="lanes"></main>
+
+<section class="gantt" id="gantt" hidden>
+  <div class="g-panel">
+    <div class="g-bar">
+      <h2>план по зависимостям</h2>
+      <span class="g-meta" id="g-info"></span>
+      <button class="g-act" id="g-recalc" data-gact="recalc" title="Расставить даты по связям: длительность в рабочих днях">⟳ пересчёт</button>
+    </div>
+    <div class="g-stage" id="g-stage" aria-live="polite"></div>
+  </div>
+</section>
 
 <div class="ov" id="ov">
   <div class="dlg" id="dlg" role="dialog" aria-modal="true">
@@ -435,8 +484,196 @@ function composerHtml() {
 async function loadBoard(boardId) {
   const p = {}; if (boardId) p.board = boardId;
   try { DATA = await api('/api/web/data', p); renderBoard(); } catch(e) { if (!e.shown) console.error(e); showError(e); }
+  if (VIEW === 'gantt') loadGantt(DATA ? DATA.board.id : null);
 }
 const refreshSoon = () => loadBoard(DATA ? DATA.board.id : null);   // борд догоняет без блокировки модалки
+
+/* --- гantt: план по зависимостям (open-ui tag-gantt) ---
+   Сетка: колонка = рабочий день 20px, ряд 22px, hairline 1px, месячная линейка
+   small-caps, дни tabular-nums, недели разделены hairline, выходные — hatch.
+   Бары приглушённые (не neon), rx=3 с тенью-офсетом 1.5px; веха — повёрнутый
+   квадрат; «сегодня» — красная hairline с треугольником; зависимости — 1px polyline
+   со стрелкой; фокус — обводка #6b3d2e. Бар открывается клик/Enter → карточка. */
+const DAY_W = 20, ROW_H = 22, RULER_H = 34, GUT_W = 132, BAR_H = 10;
+const KIND_BAR = {
+  backlog: '#8c9bab', queue: '#5c7f9c', doing: '#5f8a72',
+  blocked: '#a06a5c', review: '#8b7f9b', done: '#93a08c',
+};
+const MONTH_SMALL = ['янв','фев','мар','апр','май','июн','июл','авг','сен','окт','ноя','дек'];
+const asDay = iso => new Date(String(iso) + 'T00:00:00Z');
+const dmy = iso => iso ? String(iso).slice(8, 10) + '.' + String(iso).slice(5, 7) : '—';
+const cut = (s, n) => String(s ?? '').slice(0, n);
+let VIEW = 'board';
+let PLAN = null;
+
+function isOffDay(iso) {
+  const dow = (asDay(iso).getUTCDay() + 6) % 7 + 1;
+  return !(PLAN.weekdays || []).includes(dow) || (PLAN.holidays || []).includes(iso);
+}
+
+function planState(kind, msg) {
+  const stage = $('g-stage');
+  if (kind === 'loading') {
+    stage.innerHTML = '<div class="g-state">' + '<div class="g-skel"></div>'.repeat(7) + '</div>';
+    return;
+  }
+  if (kind === 'empty') {
+    stage.innerHTML = `<div class="g-state"><h2>плана пока нет</h2>
+      <p>${esc(msg || 'ни у одной задачи нет опоры: ни старта, ни длительности, ни предшественника')}</p></div>`;
+    return;
+  }
+  if (kind === 'error') {
+    stage.innerHTML = `<div class="g-state"><h2>не получилось</h2><p>${esc(msg || '')}</p>
+      <button data-gact="reload">повторить</button></div>`;
+    return;
+  }
+  stage.innerHTML = ganttSvg();
+}
+
+function planInfo() {
+  $('g-recalc').style.display = DATA && DATA.can && DATA.can.plan ? '' : 'none';
+  $('g-info').textContent = PLAN
+    ? `${PLAN.planned} из ${PLAN.rows.length} · ${dmy(PLAN.range.from)} → ${dmy(PLAN.range.to)}`
+    : '';
+}
+
+function ganttSvg() {
+  const base = asDay(PLAN.range.from);
+  const days = Math.max(1, PLAN.range.days);
+  const rows = PLAN.rows;
+  const W = GUT_W + days * DAY_W;
+  const H = RULER_H + Math.max(1, rows.length) * ROW_H;
+  const xOf = iso => GUT_W + Math.round((asDay(iso) - base) / 86400000) * DAY_W;
+  const yOf = i => RULER_H + i * ROW_H;
+  const at = new Map(rows.map((r, i) => [r.id, i]));
+  const p = [`<svg viewBox="0 0 ${W} ${H}" style="width:${W}px;height:${H}px" role="img"
+    aria-label="план борда по рабочим дням">`];
+  p.push('<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">' +
+    '<line x1="0" y1="0" x2="0" y2="6" stroke="rgba(23,43,77,.06)" stroke-width="1.5"></line></pattern>' +
+    '<marker id="arw" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">' +
+    '<path d="M0 0L8 4L0 8z" fill="#a1abba"></path></marker></defs>');
+
+  // ряды: только фоновая полоса
+  rows.forEach((r, i) => {
+    if (i % 2) p.push(`<rect class="stripe" x="0" y="${yOf(i)}" width="${W}" height="${ROW_H}"></rect>`);
+  });
+
+  // выходные — hatch, начало недели — hairline
+  const wkStart = PLAN.week_start || 1;
+  for (let n = 0; n < days; n++) {
+    const d = new Date(base.getTime() + n * 86400000);
+    const x = GUT_W + n * DAY_W;
+    if (isOffDay(d.toISOString().slice(0, 10))) {
+      p.push(`<rect class="off" x="${x}" y="${RULER_H}" width="${DAY_W}" height="${H - RULER_H}" fill="url(#hatch)"></rect>`);
+    }
+    if ((d.getUTCDay() + 6) % 7 + 1 === wkStart) {
+      p.push(`<line class="wk" x1="${x}" y1="${RULER_H}" x2="${x}" y2="${H}"></line>`);
+    }
+  }
+  p.push(`<line class="hair" x1="0" y1="${RULER_H}" x2="${W}" y2="${RULER_H}"></line>`);
+  p.push(`<line class="hair" x1="${GUT_W}" y1="0" x2="${GUT_W}" y2="${H}"></line>`);
+
+  // месячная линейка small-caps + дни tabular-nums
+  let n = 0;
+  while (n < days) {
+    const d = new Date(base.getTime() + n * 86400000);
+    const m = d.getUTCMonth();
+    let k = n;
+    while (k < days && new Date(base.getTime() + k * 86400000).getUTCMonth() === m) k++;
+    p.push(`<text class="mon" x="${GUT_W + n * DAY_W + 4}" y="12">${MONTH_SMALL[m]}</text>`);
+    n = k;
+  }
+  for (let i = 0; i < days; i++) {
+    const d = new Date(base.getTime() + i * 86400000);
+    const iso = d.toISOString().slice(0, 10);
+    p.push(`<text class="num${isOffDay(iso) ? ' off' : ''}" x="${GUT_W + i * DAY_W + 10}" y="24"
+      text-anchor="middle">${String(d.getUTCDate()).padStart(2, '0')}</text>`);
+  }
+
+  // зависимости: 1px polyline со стрелкой
+  (PLAN.links || []).forEach(l => {
+    const a = at.get(l.from), b = at.get(l.to);
+    if (a == null || b == null || !rows[a].start || !rows[b].start) return;
+    const x1 = xOf(rows[a].finish) + DAY_W, y1 = yOf(a) + ROW_H / 2;
+    const y2 = yOf(b) + ROW_H / 2, x2 = xOf(rows[b].start);
+    p.push(`<path class="dep" d="M${x1} ${y1}H${x1 + 6}V${y2}H${x2 - 3}" marker-end="url(#arw)"></path>`);
+  });
+
+  // строки: метка + бар
+  rows.forEach((r, i) => {
+    const y = yOf(i), cy = y + ROW_H / 2;
+    p.push(`<text class="rid" x="8" y="${cy + 4}">#${r.id}</text>`);
+    p.push(`<text class="rlab" x="34" y="${cy + 4}">${esc(cut(r.title, 24))}</text>`);
+    if (!r.start) return;
+    const fill = KIND_BAR[r.kind] || '#8c9bab';
+    if (r.milestone) {
+      const cx = xOf(r.start) + DAY_W / 2;
+      p.push(`<g class="bar" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — веха ${dmy(r.start)}">`);
+      p.push(`<g transform="translate(${cx + 1.5} ${cy + 1.5}) rotate(45)"><rect class="sh" width="9" height="9" rx="1.5"></rect></g>`);
+      p.push(`<g transform="translate(${cx} ${cy}) rotate(45)"><rect width="9" height="9" rx="1.5" fill="${fill}"></rect></g>`);
+      p.push('</g>');
+      return;
+    }
+    const x = xOf(r.start) + 2;
+    const span = Math.round((asDay(r.finish) - asDay(r.start)) / 86400000) + 1;
+    const w = Math.max(4, span * DAY_W - 4);
+    p.push(`<g class="bar" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — ${dmy(r.start)} → ${dmy(r.finish)}">`);
+    p.push(`<rect class="sh" x="${x + 1.5}" y="${cy - BAR_H / 2 + 1.5}" width="${w}" height="${BAR_H}" rx="3"></rect>`);
+    p.push(`<rect x="${x}" y="${cy - BAR_H / 2}" width="${w}" height="${BAR_H}" rx="3" fill="${fill}"></rect>`);
+    if (r.manual) p.push(`<rect x="${x}" y="${cy - BAR_H / 2 - 3}" width="3" height="3" rx="1.5" fill="rgba(23,43,77,.5)"></rect>`);
+    p.push('</g>');
+  });
+
+  // «сегодня»: красная hairline + треугольник
+  const tx = xOf(PLAN.today);
+  p.push(`<line class="today" x1="${tx}" y1="${RULER_H - 3}" x2="${tx}" y2="${H}"></line>`);
+  p.push(`<path class="tmark" d="M${tx - 4} ${RULER_H - 8}L${tx + 4} ${RULER_H - 8}L${tx} ${RULER_H - 3}z"></path>`);
+  p.push('</svg>');
+  return p.join('');
+}
+
+async function loadGantt(boardId) {
+  if (VIEW !== 'gantt') return;
+  planState('loading');
+  try {
+    PLAN = await api('/api/web/gantt', boardId ? {board: boardId} : {});
+    planInfo();
+    if (!PLAN.rows.length || !PLAN.planned) planState('empty');
+    else planState('ready');
+  } catch (err) {
+    if (!err.shown) console.error(err);
+    planState('error', err.message);
+  }
+}
+
+async function recalcPlan() {
+  if (!DATA) return;
+  const btn = $('g-recalc');
+  btn.disabled = true;
+  planState('loading');
+  try {
+    const d = await mut({action: 'reschedule', board: DATA.board.id});
+    PLAN = d.gantt;
+    planInfo();
+    hapticDone();
+    if (!PLAN.planned) planState('empty');
+    else planState('ready');
+    toast(`пересчитано: ${d.changed} из ${PLAN.rows.length}`);
+  } catch (err) {
+    planInfo();
+    planState('error', err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function setView(v) {
+  VIEW = v;
+  document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('on', b.dataset.view === v));
+  $('lanes').hidden = v !== 'board';
+  $('gantt').hidden = v !== 'gantt';
+  if (v === 'gantt') { planInfo(); loadGantt(DATA ? DATA.board.id : null); }
+}
 
 /* --- модалка карточки: фокус внутрь, возврат открывателю (open-ui Asana impl checks) --- */
 let lastFocus = null;
@@ -1125,6 +1362,15 @@ document.addEventListener('click', e => {
   if (add) { compOpen = Number(add.dataset.add); renderBoard(); return; }
   if (e.target.closest('[data-compclose]')) { compOpen = null; renderBoard(); return; }
   if (e.target.closest('[data-save]')) { createFromComposer(); return; }
+  const vw = e.target.closest('[data-view]');
+  if (vw) { setView(vw.dataset.view); return; }
+  const ga = e.target.closest('[data-gact]');
+  if (ga) {
+    if (ga.dataset.gact === 'recalc') recalcPlan(); else loadGantt(DATA ? DATA.board.id : null);
+    return;
+  }
+  const bar = e.target.closest('.bar');
+  if (bar) { openTask(Number(bar.dataset.id)); return; }
   const card = e.target.closest('.card');
   if (card) {
     if (Date.now() - (window.__draggedAt || 0) < 500) return;  // палец закончил drag — не открывать
@@ -1156,6 +1402,7 @@ document.addEventListener('keydown', e => {
     closeDlg(); closePicker();
   }
   if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('card')) openTask(e.target.dataset.id);
+  if (e.key === 'Enter' && e.target.closest && e.target.closest('.bar')) openTask(Number(e.target.closest('.bar').dataset.id));
 });
 
 /* --- файл с борда: сохраняется рядом с базой, потом читается распознаванием --- */
