@@ -13,7 +13,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from tgkanban import api, board
+from tgkanban import api, board, ocr
 from tgkanban import bot as tgbot
 from tgkanban.board import (
     add_check,
@@ -28,6 +28,7 @@ from tgkanban.db import connect, migrate, tx
 
 TOKEN = "42:TESTTOKEN"  # noqa: S105 — тестовый токен, не секрет
 ROOT, ANNA = 1, 2
+BOARD_REF = 1
 
 
 def initdata(user_id: int, token: str = TOKEN) -> str:
@@ -89,7 +90,7 @@ async def test_data_requires_valid_signature(client):
 
 
 async def test_web_data_shows_columns_and_rollups(client):
-    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT)})
+    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT), "board": BOARD_REF})
     assert resp.status == 200
     data = await resp.json()
     assert data["me"] == "@root"
@@ -104,13 +105,65 @@ async def test_web_data_shows_columns_and_rollups(client):
 
 async def test_web_data_carries_pickers(client):
     """Справочники области для пикеров модалки: люди, роли, словари."""
-    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT)})
+    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT), "board": BOARD_REF})
     data = await resp.json()
     assert data["me_id"] == ROOT
     assert data["role"] == "owner"
     assert {m["name"] for m in data["members"]} == {"@root", "@anna"}
     for key in ("labels", "types", "themes"):
         assert isinstance(data[key], list)
+    assert data["can"]["attach"] is True
+
+
+async def test_personal_board_is_first_in_the_picker(client):
+    """Личная доска есть априори и открывается первой; общая остаётся по id."""
+    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT)})
+    assert resp.status == 200
+    data = await resp.json()
+    assert data["board"]["name"] == "Личная"
+    assert data["board"].get("personal") is True
+    assert data["role"] == "owner"
+    assert next(b["id"] for b in data["boards"]) == data["board"]["id"]
+    # общий борд никуда не делся: он по-прежнему открывается по id
+    shared = await (
+        await client.get("/api/web/data", params={"tma": initdata(ROOT), "board": BOARD_REF})
+    ).json()
+    assert shared["board"]["name"] == "Основной"
+    assert shared["board"].get("personal") is None
+    assert any(b["id"] == BOARD_REF for b in shared["boards"])
+
+
+async def test_web_people_and_roles_are_the_creators_right(client):
+    """Приглашает и роли назначает только создатель области; роли видны в справочнике."""
+    conn = conn_of(client)
+    area_id = board.area_for_board(conn, BOARD_REF)
+
+    async def post(user_id: int, **body):
+        return await client.post("/api/web/task", params={"tma": initdata(user_id)}, json=body)
+
+    data = await (
+        await client.get("/api/web/data", params={"tma": initdata(ROOT), "board": BOARD_REF})
+    ).json()
+    assert data["can"]["members"] is True
+    assert data["can"]["roles"] is True
+    assert {m["role"] for m in data["members"]} == {"owner", "member"}
+    assert next(m for m in data["members"] if m["id"] == ANNA)["role_label"] == "участник"
+
+    resp = await post(ROOT, action="invite", area=area_id, username="petrov", role="member")
+    assert resp.status == 200
+    assert (await resp.json())["invite"]["role"] == "member"
+    # участник ни зовёт, ни назначает
+    assert (await post(ANNA, action="invite", area=area_id, username="petrov", role="member")).status == 403
+    assert (await post(ANNA, action="role_set", area=area_id, user=ROOT, role="member")).status == 403
+
+    resp = await post(ROOT, action="role_set", area=area_id, user=ANNA, role="admin")
+    assert resp.status == 200
+    assert (await resp.json())["role_label"] == "админ"
+    assert board.role_of(conn, ANNA, area_id) == "admin"
+    resp = await post(ROOT, action="kick", area=area_id, user=ANNA)
+    assert resp.status == 200
+    assert (await resp.json())["was"] == "admin"
+    assert board.role_of(conn, ANNA, area_id) is None
 
 
 async def test_web_parity_actions_via_post(client):
@@ -465,6 +518,12 @@ async def test_web_board_actions(client):
     resp = await post(action="board_create", area=1, name="Вторая")
     assert resp.status == 200
     bid = (await resp.json())["board"]["id"]
+    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT), "board": BOARD_REF})
+    data = await resp.json()
+    assert data["board"]["area_id"] == 1
+    # area можно не слать — берётся из текущей доски
+    resp = await post(action="board_create", board=1, name="Третья")
+    assert resp.status == 200
     resp = await post(action="board_rename", board=bid, name="Переименована")
     assert resp.status == 200
     assert (await resp.json())["name"] == "Переименована"
@@ -478,17 +537,16 @@ async def test_web_board_actions(client):
 
     resp = await post(action="board_archive", board=bid)
     assert resp.status == 200
-    data = await (await client.get("/api/web/data", params={"tma": initdata(ROOT)})).json()
+    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT), "board": BOARD_REF})
+    data = await resp.json()
     assert [b["id"] for b in data["archived_boards"]] == [bid]
     assert bid not in [b["id"] for b in data["boards"]]
     resp = await post(action="board_unarchive", board=bid)
     assert resp.status == 200
-    data = await (await client.get("/api/web/data", params={"tma": initdata(ROOT)})).json()
+    resp = await client.get("/api/web/data", params={"tma": initdata(ROOT), "board": BOARD_REF})
+    data = await resp.json()
     assert data["archived_boards"] == []
     assert bid in [b["id"] for b in data["boards"]]
-
-
-BOARD_REF = 1
 
 
 async def test_web_plan_actions_and_template(client):
@@ -533,3 +591,83 @@ async def test_web_plan_actions_and_template(client):
     assert resp.headers["Content-Disposition"].endswith('board-plan.xlsx"')
     assert (await resp.read())[:2] == b"PK"
 ANY_HOST = "0.0.0.0"  # noqa: S104 — тут важно, что env читается, а не реальный bind
+
+
+async def test_web_attach_file_and_ocr(client, monkeypatch, tmp_path):
+    """Скриншот с борда: файл сохраняется, текст читается, вставка — отдельным шагом."""
+    conn = conn_of(client)
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn, BOARD_REF) if t["title"] == "собрать борд"
+    )
+    monkeypatch.setenv("TGKANBAN_ATT_DIR", str(tmp_path))
+    ocr.use_engine(lambda path: "текст с экрана")
+    try:
+        resp = await client.post(
+            "/api/web/attach",
+            params={"tma": initdata(ROOT), "task": task_id, "name": "screen.png"},
+            data=b"png-bytes",
+        )
+        assert resp.status == 200
+        att = (await resp.json())["attachment"]
+        assert att["file"] is True
+        assert att["url"] == f"/api/web/file/{att['id']}"
+        saved = await client.get(att["url"], params={"tma": initdata(ROOT)})
+        assert saved.status == 200
+        assert await saved.read() == b"png-bytes"
+        # файл открывает только тот, кто состоит в области
+        assert (await client.get(att["url"], params={"tma": initdata(999)})).status == 403
+
+        # вставка до распознавания — отказ
+        resp = await client.post(
+            "/api/web/task",
+            params={"tma": initdata(ROOT)},
+            json={"action": "ocr_apply", "attachment": att["id"], "mode": "append"},
+        )
+        assert resp.status == 400
+
+        resp = await client.post(
+            "/api/web/task",
+            params={"tma": initdata(ROOT)},
+            json={"action": "ocr", "attachment": att["id"]},
+        )
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["ocr"] == "текст с экрана"
+        assert body["attachment"]["ocr"] == "текст с экрана"
+        resp = await client.get("/api/web/task", params={"tma": initdata(ROOT), "id": task_id})
+        detail = await resp.json()
+        assert att["id"] in [a["id"] for a in detail["attachments"]]
+
+        await client.post(
+            "/api/web/task",
+            params={"tma": initdata(ROOT)},
+            json={"action": "set_desc", "id": task_id, "text": "было описание"},
+        )
+        resp = await client.post(
+            "/api/web/task",
+            params={"tma": initdata(ROOT)},
+            json={"action": "ocr_apply", "attachment": att["id"], "mode": "append"},
+        )
+        assert resp.status == 200
+        assert (await resp.json())["task"]["description"] == "было описание\n\nтекст с экрана"
+
+        # наблюдатель не прикладывает и не читает
+        area_id = board.area_for_board(conn, BOARD_REF)
+        assert board.set_role(conn, area_id, ANNA, "viewer", ROOT) == "viewer"
+        data = await (
+            await client.get("/api/web/data", params={"tma": initdata(ANNA), "board": BOARD_REF})
+        ).json()
+        assert data["can"]["attach"] is False
+        resp = await client.post(
+            "/api/web/attach",
+            params={"tma": initdata(ANNA), "task": task_id, "name": "x.png"},
+            data=b"y",
+        )
+        assert resp.status == 403
+        assert (await client.post(
+            "/api/web/task",
+            params={"tma": initdata(ANNA)},
+            json={"action": "ocr", "attachment": att["id"]},
+        )).status == 403
+    finally:
+        ocr.use_engine(None)

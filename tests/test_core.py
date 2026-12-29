@@ -75,6 +75,7 @@ from tgkanban.board import (
     digest,
     due_reminders,
     duplicate_task,
+    ensure_personal_board,
     ensure_user,
     export_xlsx,
     get_task,
@@ -109,6 +110,7 @@ from tgkanban.board import (
     open_tasks_by,
     parse_import,
     participants_of,
+    personal_board_id,
     pick_column,
     rebind_chat,
     recurrence_catchup,
@@ -198,7 +200,7 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 12
+    assert schema_version(conn) == 13
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
@@ -216,6 +218,23 @@ def test_migrations_are_versioned(conn):
     assert conn.execute("SELECT COUNT(*) FROM flows").fetchone()[0] == 0
     assert "invitee_username" in [r[1] for r in conn.execute("PRAGMA table_info(invites)")]
     assert conn.execute("SELECT COUNT(*) FROM columns WHERE board_id = 1").fetchone()[0] == 6
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(attachments)")}
+    assert {"local_path", "ocr_text"} <= cols
+
+
+def test_personal_area_and_board_are_created_once(conn):
+    """Личная доска — априори: человек в своей области владелец, повтор не создаёт копию."""
+    with tx(conn):
+        area_id, board_id, created = ensure_personal_board(conn, ANNA, ANNA)
+    assert created
+    assert conn.execute("SELECT name FROM areas WHERE id = ?", (area_id,)).fetchone()["name"] == "Личная"
+    assert role_of(conn, ANNA, area_id) == "owner"
+    assert personal_board_id(conn, ANNA) == board_id
+    with tx(conn):
+        again = ensure_personal_board(conn, ANNA, ANNA)
+    assert (again[0], again[1]) == (area_id, board_id)
+    assert again[2] is False
+    assert conn.execute("SELECT COUNT(*) FROM boards WHERE name = 'Личная'").fetchone()[0] == 1
 
 
 def test_new_task_lands_in_queue_sorted_by_priority(conn):

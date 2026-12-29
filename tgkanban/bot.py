@@ -41,8 +41,8 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from . import api, backup, board, boardpic, lifecycle, render, tgnet, xlsxio
-from .db import now, tx
+from . import api, backup, board, boardpic, lifecycle, ocr, render, tgnet, xlsxio
+from .db import now, save_file, tx
 from .times import get_tz, minutes_label, parse_due, parse_minutes, recurrence_label
 
 log = logging.getLogger("tgkanban")
@@ -94,6 +94,7 @@ MY_COMMANDS = [
     BotCommand(command="people", description="кто в области и с какой ролью"),
     BotCommand(command="board", description="доски области: создать, перевести чат"),
     BotCommand(command="share", description="задача в личку: /share 12 @anna"),
+    BotCommand(command="ocr", description="текст со скриншота задачи: /ocr 12"),
     BotCommand(command="menu", description="меню со всеми действиями"),
     BotCommand(command="link", description="ссылка на задачу"),
     BotCommand(command="help", description="справка"),
@@ -240,6 +241,9 @@ def keyboard(t: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔔 следить", callback_data=f"wt:{t['id']}"),
         ]
     )
+    if _ocr_target(int(t["id"])) is not None:
+        # строка появляется только там, где есть читаемый скриншот
+        rows.append([InlineKeyboardButton(text="🔤 прочитать скриншот", callback_data=f"oc:{t['id']}")])
     rows.append(
         [
             InlineKeyboardButton(text="⬆", callback_data=f"ro:{t['id']}:-1"),
@@ -550,12 +554,19 @@ async def _scope(chat: Chat, who: User) -> Ctx | None:
     """Кто пишет, куда его это приводит, и надо ли впускать его в область."""
     with tx(st().conn):
         board.ensure_user(st().conn, int(who.id), who.username, who.full_name)
-        title = chat.title or f"личный чат {who.id}"
-        area_id, board_id, created = board.ensure_board_for_chat(st().conn, int(chat.id), title, int(who.id))
-        # В групповом чате участник = человек, который в нём пишет: роль поднимут отдельно.
-        joined = False
-        if not created and str(chat.type) != "private":
-            joined = board.autojoin(st().conn, area_id, int(who.id))
+        if str(chat.type) == "private":
+            # личный чат — личная область и доска «Личная», человек в ней владелец
+            area_id, board_id, created = board.ensure_personal_board(st().conn, int(who.id), int(chat.id))
+            joined = False
+        else:
+            title = chat.title or f"личный чат {who.id}"
+            area_id, board_id, created = board.ensure_board_for_chat(
+                st().conn, int(chat.id), title, int(who.id)
+            )
+            # В групповом чате участник = человек, который в нём пишет: роль поднимут отдельно.
+            joined = False
+            if not created:
+                joined = board.autojoin(st().conn, area_id, int(who.id))
     return Ctx(who, area_id, board_id, created, joined)
 
 
@@ -3115,16 +3126,24 @@ async def on_media(message: Message, bot: Bot) -> None:
         return
     task_id = _id_of(caption.split(None, 1)[1] if " " in caption else "")
     file_id = ""
+    name = ""
     if message.photo:
-        file_id = message.photo[-1].file_id
+        file_id = str(message.photo[-1].file_id)
+        name = f"{file_id}.png"
     elif message.document:
-        file_id = message.document.file_id
+        file_id = str(message.document.file_id)
+        name = str(message.document.file_name or file_id)
     parts = caption.split(None, 2)
     note = parts[2] if len(parts) > 2 else None
+    # файл сохраняем рядом с базой: «распознать» читает то, что осталось, а не то,
+    # что Telegram отдаёт по file_id несколько дней
+    local: str | None = None
+    with suppress(Exception):  # сеть рвётся — вложение без файла всё равно принимается
+        local = str(save_file(await _download_file(bot, file_id), name))
     try:
         with tx(st().conn):
             kind = str(message.content_type)
-            board.add_attachment(st().conn, task_id, int(ctx.who.id), file_id, kind, note)
+            board.add_attachment(st().conn, task_id, int(ctx.who.id), file_id, kind, note, local)
     except board.BoardError as exc:
         await message.answer(str(exc))
         return
@@ -3209,6 +3228,10 @@ async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
             return
         if head in ("thb", "ths", "thn", "thx"):
             await _theme_task_button(cb, bot, head, rest, ctx, chat_id)
+            return
+        if head == "oc":
+            await run_command(cb.message, bot, "ocr", rest)
+            await cb.answer("читаю картинку")
             return
         if head == "lk":
             await send_link(bot, chat_id, int(rest))
@@ -4013,6 +4036,7 @@ ASKS: dict[str, tuple[str, str, str]] = {
     "hookadd": ("вебхук: «add URL create,move,close» или «del 3»", "hook", ""),
     "apikeyadd": ("ключ API: «create Имя» или «del 3»", "apikey", ""),
     "history": ("история задачи: номер, например «12»", "history", ""),
+    "ocr": ("скриншот какой задачи прочитать? номер, например «12»", "ocr", ""),
     "digestat": ("время сводки в этот чат: «09:30» или «выкл»", "digest", ""),
     "quiethours": ("ночные тихие часы: «22-09» (с 22 до 9) или «off»", "quiet", ""),
     "import": ("скинь CSV файлом или вставь текст со строками задач", "import", ""),
@@ -4104,6 +4128,7 @@ def menu_tools() -> InlineKeyboardMarkup:
             [_btn("⛔ снять блок", "ask:unblock"), _btn("🔗 связь задач", "ask:depends")],
             [_btn("🗄 что в архиве", "do:archive"), _btn("📦 массой", "ask:bulk")],
             [_btn("🕓 история задачи", "ask:history"), _btn("🧾 мои фильтры", "do:views")],
+            [_btn("🔤 прочитать скриншот задачи", "ask:ocr")],
             [_btn("🚦 правила переходов", "do:flow"), _btn("✏️ правило", "ask:flowadd")],
             [_btn("🪝 вебхуки", "do:hook"), _btn("✏️ вебхук", "ask:hookadd")],
             [_btn("🔑 ключи API", "do:apikey"), _btn("✏️ ключ", "ask:apikeyadd")],
@@ -4419,6 +4444,97 @@ async def cmd_share(message: Message, bot: Bot, command: CommandObject) -> None:
     await send_card(bot, int(person["tg_user_id"]), task_id)
     to = board.display_name(st().conn, int(person["tg_user_id"]))
     await message.answer(f"задача #{task_id} отправлена: {to}")
+
+
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def _ocr_target(task_id: int) -> dict[str, Any] | None:
+    """Свежий скриншот задачи: только то, что сохранено файлом и читается картинкой."""
+    for row in reversed(board.attachments_of(st().conn, int(task_id))):
+        path = Path(str(row.get("local_path") or ""))
+        if not str(row.get("local_path") or ""):
+            continue
+        if path.exists() and (str(row.get("kind")) == "photo" or path.suffix.lower() in IMAGE_EXT):
+            return row
+    return None
+
+
+def _ocr_keyboard(attachment_id: int) -> InlineKeyboardMarkup:
+    return _kb(
+        [
+            [_btn("📄 как описание", f"do:ocr_apply:{int(attachment_id)}:replace")],
+            [_btn("➕ дополнить описание", f"do:ocr_apply:{int(attachment_id)}:append")],
+        ]
+    )
+
+
+@router.message(Command("ocr"))
+async def cmd_ocr(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Текст со скриншота задачи; вставка в описание — отдельным шагом."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    args = (command.args or "").strip()
+    if not args:
+        await message.answer("/ocr 12 — прочитать скриншот задачи", reply_markup=menu_tools())
+        return
+    try:
+        task_id = _id_of(args)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    row = _ocr_target(task_id)
+    if row is None:
+        await message.answer(
+            f"у задачи #{task_id} нет сохранённого скриншота — пришли картинку с подписью «/attach {task_id}»"
+        )
+        return
+    try:
+        text = await ocr.recognize_image(Path(str(row["local_path"])))
+    except Exception as exc:  # движок может быть недоступен — это не роняет приём
+        log.warning("ocr #%s: %s", row["id"], exc)
+        await message.answer("текст не читается: движок распознавания сейчас недоступен")
+        return
+    if not text:
+        await message.answer("на картинке текста нет")
+        return
+    with tx(st().conn):
+        row = board.set_ocr_text(st().conn, int(row["id"]), int(ctx.who.id), text)
+    await message.answer(
+        f"текст с картинки задачи #{task_id}:\n{render.esc(text[:3000])}",
+        reply_markup=_ocr_keyboard(int(row["id"])),
+    )
+
+
+@router.message(Command("ocr_apply"))
+async def cmd_ocr_apply(message: Message, bot: Bot, command: CommandObject) -> None:
+    """Распознанный текст в описание: заменяет или дополняет."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    raw = (command.args or "").strip().replace(" ", ":")
+    ident, _, mode = raw.partition(":")
+    if not ident.isdigit():
+        await message.answer("/ocr_apply <вложение> replace|append — нужен распознанный текст")
+        return
+    try:
+        row = board.get_attachment(st().conn, int(ident))
+        text = str(row.get("ocr_text") or "").strip()
+        if not text:
+            await message.answer("текст ещё не распознан: /ocr <номер задачи>")
+            return
+        task_id = int(row["task_id"])
+        old = str(board.get_task(st().conn, task_id).get("description") or "").strip()
+        new = f"{old}\n\n{text}" if mode == "append" and old else text
+        t = board.set_description(st().conn, task_id, int(ctx.who.id), new)
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    await after_change(bot, int(t["id"]))
+    await message.answer(
+        f"описание задачи #{int(t['id'])} обновлено", reply_markup=_ocr_keyboard(int(row["id"]))
+    )
 
 
 async def open_task_link(bot: Bot, message: Message, task_id: int, ctx: Ctx) -> None:
@@ -5311,6 +5427,8 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "role": cmd_role,
     "invite": cmd_invite,
     "history": cmd_history,
+    "ocr": cmd_ocr,
+    "ocr_apply": cmd_ocr_apply,
     "id": cmd_id,
     "link": cmd_link,
     "share": cmd_share,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,11 +23,12 @@ from aiogram.types import (
     User,
 )
 
-from tgkanban import api, board, lifecycle
+from tgkanban import api, board, lifecycle, ocr
 from tgkanban import bot as layer
 from tgkanban.db import connect, migrate, now, tx
 
 CHAT = Chat.model_construct(id=-100042, type="supergroup", title="Отдел разработки")
+PRIVATE = Chat.model_construct(id=1, type="private")
 
 
 class SpySession(BaseSession):
@@ -76,17 +78,18 @@ def msg(
     reply_text: str | None = None,
     reply_user: User | None = None,
     forward: bool = False,
+    chat: Chat = CHAT,
 ) -> Message:
     reply = None
     if reply_to is not None:
         reply = Message.model_construct(
-            message_id=reply_to, date=None, chat=CHAT, from_user=reply_user, text=reply_text
+            message_id=reply_to, date=None, chat=chat, from_user=reply_user, text=reply_text
         )
     extra: dict[str, Any] = {"forward_date": 1700000000} if forward else {}
     return Message.model_construct(
         message_id=7,
         date=None,
-        chat=CHAT,
+        chat=chat,
         from_user=User.model_construct(id=user_id, username="ann", full_name="Анна Петрова"),
         text=text,
         reply_to_message=reply,
@@ -1190,4 +1193,54 @@ async def test_help_by_domain():
     assert "/add @anna" not in text
     await layer.cmd_help(msg(bot, "/help"), args("чепуха"))
     assert "нет такой темы" in sent_texts(session)[-1]
+
+
+# --- фаза: личная доска и распознавание скриншотов -----------------------
+
+
+async def test_private_chat_gets_its_own_personal_board():
+    conn, bot, _ = fresh()
+    await layer.cmd_add(msg(bot, "/add", chat=PRIVATE), bot, args("личное"))
+    areas = board.list_areas(conn, 1)
+    assert len(areas) == 1
+    assert areas[0]["name"] == "Личная"
+    assert board.role_of(conn, 1, int(areas[0]["id"])) == "owner"
+    boards = board.list_boards(conn, int(areas[0]["id"]))
+    assert [b["name"] for b in boards] == ["Личная"]
+    assert board.personal_board_id(conn, 1) == int(boards[0]["id"])
+
+
+async def test_screenshot_is_saved_and_read_into_description(tmp_path, monkeypatch):
+    conn, bot, session = fresh()
+    monkeypatch.setenv("TGKANBAN_ATT_DIR", str(tmp_path))
+    ocr.use_engine(lambda path: "текст с экрана")
+
+    async def download(_bot: Bot, file_id: str) -> bytes:
+        return b"png-bytes"
+
+    monkeypatch.setattr(layer, "_download_file", download)
+    try:
+        await layer.cmd_add(msg(bot, "/add"), bot, args("дело"))
+        photo = Message.model_construct(
+            message_id=9,
+            date=None,
+            chat=CHAT,
+            from_user=User.model_construct(id=1, username="ann", full_name="Анна Петрова"),
+            caption="/attach 1",
+            photo=[PhotoSize.model_construct(file_id="f1", file_unique_id="u1", width=900, height=600)],
+        ).as_(bot)
+        await layer.on_media(photo, bot)
+        atts = board.attachments_of(conn, 1)
+        assert atts
+        assert atts[0]["local_path"]
+        assert Path(atts[0]["local_path"]).read_bytes() == b"png-bytes"
+
+        await layer.cmd_ocr(msg(bot, "/ocr 1"), bot, args("1"))
+        assert "текст с экрана" in sent_texts(session)[-1]
+        assert board.get_attachment(conn, int(atts[0]["id"]))["ocr_text"] == "текст с экрана"
+
+        await layer.on_callback(callback(bot, f"do:ocr_apply:{int(atts[0]['id'])}:append"), bot)
+        assert board.get_task(conn, 1)["description"] == "текст с экрана"
+    finally:
+        ocr.use_engine(None)
 

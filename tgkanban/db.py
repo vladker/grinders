@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import os
+import re
+import secrets
 import sqlite3
 import time
 from collections.abc import Generator
@@ -17,6 +19,21 @@ from contextlib import contextmanager
 from pathlib import Path
 
 DEFAULT_DB = "data/kanban.sqlite3"
+
+
+def att_dir() -> Path:
+    # Папка сохранённых вложений; тесты переопределяют её через окружение.
+    return Path(os.environ.get("TGKANBAN_ATT_DIR", "data/att"))
+
+
+def save_file(data: bytes, name: str) -> Path:
+    """Сохраняет байты вложений рядом с базой — чтобы их можно было перечитать."""
+    d = att_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "", str(name))[:120] or "file"
+    path = d / f"{secrets.token_hex(4)}_{safe}"
+    path.write_bytes(data)
+    return path
 
 
 def now() -> int:
@@ -667,9 +684,16 @@ ALTER TABLE tasks ADD COLUMN duration_days INTEGER;
 ALTER TABLE links ADD COLUMN lag_days INTEGER NOT NULL DEFAULT 0;
 """
 
+# v13: вложения сохраняются файлами в data/att, текст с распознавания хранится
+# рядом — «распознать» делает текст, а вставка в описание — отдельное действие.
+_V13 = """
+ALTER TABLE attachments ADD COLUMN local_path TEXT;
+ALTER TABLE attachments ADD COLUMN ocr_text TEXT;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7), (8, _V8), (9, _V9),
-    (10, _V10), (11, _V11), (12, _V12),
+    (10, _V10), (11, _V11), (12, _V12), (13, _V13),
 )
 
 

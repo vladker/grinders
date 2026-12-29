@@ -18,7 +18,8 @@ import aiohttp
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 from aiohttp import web
 
-from . import board, times, xlsxio
+from . import board, ocr, times, xlsxio
+from .db import save_file, tx
 
 log = logging.getLogger("tgkanban.api")
 
@@ -162,11 +163,26 @@ def _web_user(request: web.Request) -> int | None:
 
 
 def _web_scope(conn: Any, user_id: int, board_ref: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Доступные человеку борды (по его областям) и выбранный из них."""
+    """Доступные человеку борды (по его областям) и выбранный из них.
+
+    Личная доска — первая: она есть у каждого, кто написал боту в личку, и это
+    его собственная область, где он владелец.
+    """
+    with tx(conn):
+        board.ensure_user(conn, user_id)
+        _, personal, _created = board.ensure_personal_board(conn, user_id, user_id)
     options: list[dict[str, Any]] = []
     for area in board.list_areas(conn, user_id):
         for b in board.list_boards(conn, int(area["id"])):
-            options.append({"id": int(b["id"]), "name": str(b["name"]), "area": str(area["name"])})
+            options.append({
+                "id": int(b["id"]), "name": str(b["name"]),
+                "area": str(area["name"]), "area_id": int(area["id"]),
+            })
+    mine = next((o for o in options if o["id"] == personal), None)
+    if mine is not None:
+        mine["personal"] = True
+        options.remove(mine)
+        options.insert(0, mine)
     if not options:
         return None, []
     if board_ref.isdigit():
@@ -221,14 +237,26 @@ async def handle_web_data(request: web.Request) -> web.Response:
         })
     # справочники области — для пикеров модалки (исполнитель, метки, тип, тема)
     area_id = board.area_for_board(conn, int(picked["id"]))
+    my_role = board.role_of(conn, user_id, area_id)
     members = [
-        {"id": int(m["user_id"]), "name": board.display_name(conn, int(m["user_id"]))}
+        {
+            "id": int(m["user_id"]),
+            "name": board.display_name(conn, int(m["user_id"])),
+            "username": str(m["username"] or ""),
+            "role": str(m["role"]),
+            "role_label": board.ROLE_LABEL.get(str(m["role"]), str(m["role"])),
+        }
         for m in board.members(conn, area_id)
     ]
     return web.json_response({
         "me": board.display_name(conn, user_id),
         "me_id": user_id,
-        "role": board.role_of(conn, user_id, area_id),
+        "role": my_role,
+        "can": {
+            "members": board.allowed(my_role, "member.manage"),
+            "roles": board.allowed(my_role, "role.assign"),
+            "attach": board.allowed(my_role, "task.attach"),
+        },
         "boards": options, "board": picked, "columns": columns, "ts": ts,
         "members": members,
         "labels": [{"name": str(lb["name"]), "color": str(lb["color"] or "")}
@@ -262,6 +290,20 @@ async def handle_web_task(request: web.Request) -> web.Response:
         if t["theme_id"] is not None else None
     )
     return web.json_response(_web_task_json(conn, t, theme_row, user_id=user_id))
+
+
+def _web_attachment(conn: Any, a: dict[str, Any]) -> dict[str, Any]:
+    saved = str(a.get("local_path") or "")
+    return {
+        "id": int(a["id"]),
+        "kind": str(a["kind"]),
+        "caption": a["caption"],
+        "author": board.display_name(conn, int(a["created_by"])),
+        "at": a["created_at"],
+        "file": bool(saved),
+        "url": f"/api/web/file/{int(a['id'])}" if saved else None,
+        "ocr": a.get("ocr_text"),
+    }
 
 
 def _web_task_json(
@@ -332,6 +374,7 @@ def _web_task_json(
             for s in board.children_of(conn, int(t["id"]))
         ],
         "notes": notes,
+        "attachments": [_web_attachment(conn, a) for a in board.attachments_of(conn, int(t["id"]))],
         "history": history,
         "updated_at": t["updated_at"],
     }
@@ -398,6 +441,8 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
             target = int(payload.get("board", 0))
             if action == "board_create":
                 area_id = int(payload.get("area", 0))
+                if not area_id:
+                    area_id = board.area_for_board(conn, target)
                 b = board.create_board(conn, area_id, str(payload.get("name", "")), user_id)
                 return web.json_response({"ok": True, "board": {"id": int(b["id"]), "name": str(b["name"])}})
             if action == "board_rename":
@@ -453,8 +498,51 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
                 )
             return ok_task(t)
 
+        # --- люди области: приглашение, роль, выселение ---
+        if action in ("invite", "role_set", "kick"):
+            area_id = int(payload.get("area", 0))
+            if action == "invite":
+                row = board.invite(
+                    conn, area_id, None, str(payload.get("role", "member")), user_id,
+                    username=str(payload.get("username", "")),
+                )
+                return web.json_response({
+                    "ok": True,
+                    "invite": {"id": int(row["id"]), "role": str(row["role"])},
+                })
+            if action == "role_set":
+                target = int(payload.get("user", 0))
+                role = board.set_role(conn, area_id, target, str(payload.get("role", "")), user_id)
+                label = board.ROLE_LABEL.get(role, role)
+                return web.json_response({"ok": True, "role": role, "role_label": label})
+            was = board.kick(conn, area_id, user_id, int(payload.get("user", 0)))
+            return web.json_response({"ok": True, "was": was})
+
         # --- карточные действия бота: люди, чек-листы, метки, заметки, связи ---
         task_id = int(payload.get("id", 0))
+        if action == "ocr":
+            att = board.get_attachment(conn, int(payload.get("attachment", 0)))
+            saved = str(att.get("local_path") or "")
+            if not saved:
+                return web.json_response(
+                    {"error": "файл не сохранён: распознаю только сохранённые вложения"}, status=400
+                )
+            try:
+                text = await ocr.recognize_image(Path(saved))
+            except Exception as exc:  # движок может быть недоступен — это не роняет борд
+                return web.json_response({"error": f"текст не читается: {exc}"}, status=502)
+            row = board.set_ocr_text(conn, int(att["id"]), user_id, text)
+            return web.json_response({"ok": True, "ocr": text, "attachment": _web_attachment(conn, row)})
+        if action == "ocr_apply":
+            att = board.get_attachment(conn, int(payload.get("attachment", 0)))
+            text = str(att.get("ocr_text") or "").strip()
+            if not text:
+                return web.json_response({"error": "текст ещё не распознан"}, status=400)
+            target = int(att["task_id"])
+            old = str(board.get_task(conn, target).get("description") or "").strip()
+            mode = str(payload.get("mode", "replace"))
+            new = f"{old}\n\n{text}" if mode == "append" and old else text
+            return ok_task(board.set_description(conn, target, user_id, new))
         if action == "assign":
             return ok_task(board.assign(conn, task_id, user_id, _uid(payload.get("user"))))
         if action == "review":  # /review 12 @anna — заказчик приёмки
@@ -610,6 +698,48 @@ async def handle_web_template(request: web.Request) -> web.Response:
     )
 
 
+async def handle_web_attach(request: web.Request) -> web.Response:
+    """Файл, загруженный с борда: сохраняем рядом с базой, чтобы его можно было перечитать."""
+    user_id = _web_user(request)
+    if user_id is None:
+        return web.json_response({"error": "нет подписи Telegram"}, status=401)
+    state = request.app["state"]
+    conn = state.conn
+    task_id = int(request.query.get("task", 0) or 0)
+    data = await request.read()
+    if not data:
+        return web.json_response({"error": "пустой файл"}, status=400)
+    name = request.query.get("name", "") or "file"
+    try:
+        with tx(conn):
+            row = board.add_attachment(
+                conn, task_id, user_id, "", str(request.content_type or ""), None, str(save_file(data, name))
+            )
+    except board.BoardError as exc:
+        return web.json_response({"error": str(exc)}, status=403)
+    return web.json_response({"ok": True, "attachment": _web_attachment(conn, row)})
+
+
+async def handle_web_file(request: web.Request) -> web.Response:
+    """Сохранённый файл вложения — картинка модалки."""
+    user_id = _web_user(request)
+    if user_id is None:
+        return web.json_response({"error": "нет подписи Telegram"}, status=401)
+    state = request.app["state"]
+    conn = state.conn
+    try:
+        att = board.get_attachment(conn, int(request.match_info["attachment_id"]))
+        area_id = board.area_for_board(conn, int(board.get_task(conn, int(att["task_id"]))["board_id"]))
+    except board.BoardError as exc:
+        return web.json_response({"error": str(exc)}, status=404)
+    if board.role_of(conn, user_id, area_id) is None:
+        return web.json_response({"error": "нет доступа к этой доске"}, status=403)
+    saved = str(att.get("local_path") or "")
+    if not saved or not Path(saved).exists():
+        return web.json_response({"error": "файл не сохранён"}, status=404)
+    return web.FileResponse(saved)
+
+
 def create_app(state: Any) -> web.Application:
     app = web.Application()
     app["state"] = state
@@ -622,6 +752,8 @@ def create_app(state: Any) -> web.Application:
     app.router.add_get("/api/web/archived", handle_web_archived)
     app.router.add_get("/api/web/search", handle_web_search)
     app.router.add_get("/api/web/template", handle_web_template)
+    app.router.add_post("/api/web/attach", handle_web_attach)
+    app.router.add_get("/api/web/file/{attachment_id}", handle_web_file)
     return app
 
 

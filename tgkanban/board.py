@@ -840,10 +840,17 @@ def set_role(conn: sqlite3.Connection, area_id: int, target_id: int, role: str, 
         raise Forbidden("роль владельца меняется только вместе с самой областью")
     if current is not None and ROLE_RANK[current] >= ROLE_RANK[mine] and mine != "owner":
         raise Forbidden("нельзя менять роль человеку не ниже себя")
-    conn.execute(
-        "INSERT OR REPLACE INTO area_members (area_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
-        (area_id, target_id, role, now()),
+    # Живую запись составля обновляем, а не добавляем новую: без уникального ключа
+    # вставка оставила бы прежнюю строку, и понижение роли не применилось бы.
+    cur = conn.execute(
+        "UPDATE area_members SET role = ? WHERE area_id = ? AND user_id = ? AND left_at IS NULL",
+        (role, int(area_id), int(target_id)),
     )
+    if cur.rowcount == 0:
+        conn.execute(
+            "INSERT INTO area_members (area_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
+            (int(area_id), int(target_id), role, now()),
+        )
     _audit(conn, area_id, actor_id, "role", "member", int(target_id), current, role)
     return role
 
@@ -1039,6 +1046,31 @@ def ensure_board_for_chat(
     add_default_columns(conn, board_id)
     conn.execute("INSERT INTO chat_board (chat_id, board_id) VALUES (?, ?)", (chat_id, board_id))
     return int(a["id"]), board_id, True
+
+
+def ensure_personal_board(
+    conn: sqlite3.Connection, user_id: int, chat_id: int
+) -> tuple[int, int, bool]:
+    """Личная область и доска «Личная» — априори у каждого, кто пишет боту в личку.
+
+    Идемпотентно: уже созданная личная область не переименовывается и не дублируется.
+    """
+    row = conn.execute("SELECT board_id FROM chat_board WHERE chat_id = ?", (chat_id,)).fetchone()
+    if row:
+        board_id = int(row["board_id"])
+        return area_for_board(conn, board_id), board_id, False
+    a = create_area(conn, "Личная", user_id)
+    cur = conn.execute("INSERT INTO boards (area_id, name) VALUES (?, 'Личная')", (int(a["id"]),))
+    board_id = _last_id(cur)
+    add_default_columns(conn, board_id)
+    conn.execute("INSERT INTO chat_board (chat_id, board_id) VALUES (?, ?)", (chat_id, board_id))
+    return int(a["id"]), board_id, True
+
+
+def personal_board_id(conn: sqlite3.Connection, user_id: int) -> int | None:
+    """Доска личного чата: в Telegram id приватного чата совпадает с id человека."""
+    row = conn.execute("SELECT board_id FROM chat_board WHERE chat_id = ?", (int(user_id),)).fetchone()
+    return None if row is None else int(row["board_id"])
 
 
 def add_default_columns(conn: sqlite3.Connection, board_id: int) -> None:
@@ -2955,15 +2987,41 @@ def notes_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
 
 
 def add_attachment(
-    conn: sqlite3.Connection, task_id: int, actor_id: int, file_id: str, kind: str, caption: str | None = None
-) -> None:
+    conn: sqlite3.Connection,
+    task_id: int,
+    actor_id: int,
+    file_id: str,
+    kind: str,
+    caption: str | None = None,
+    local_path: str | None = None,
+    ocr_text: str | None = None,
+) -> dict[str, Any]:
     require(conn, actor_id, area_for_board(conn, get_task(conn, task_id)["board_id"]), "task.attach")
-    conn.execute(
-        "INSERT INTO attachments (task_id, file_id, kind, caption, created_by, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (task_id, file_id, kind, caption, actor_id, now()),
+    cur = conn.execute(
+        "INSERT INTO attachments "
+        "(task_id, file_id, kind, caption, created_by, created_at, local_path, ocr_text) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (task_id, file_id, kind, caption, actor_id, now(), local_path, ocr_text),
     )
     _event(conn, task_id, actor_id, "attach", kind)
+    return dict(conn.execute("SELECT * FROM attachments WHERE id = ?", (int(cur.lastrowid),)).fetchone())
+
+
+def get_attachment(conn: sqlite3.Connection, attachment_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM attachments WHERE id = ?", (int(attachment_id),)).fetchone()
+    if row is None:
+        raise NotFound("вложение не найдено")
+    return dict(row)
+
+
+def set_ocr_text(
+    conn: sqlite3.Connection, attachment_id: int, actor_id: int, text: str
+) -> dict[str, Any]:
+    row = get_attachment(conn, int(attachment_id))
+    task = get_task(conn, int(row["task_id"]))
+    require(conn, actor_id, area_for_board(conn, int(task["board_id"])), "task.attach")
+    conn.execute("UPDATE attachments SET ocr_text = ? WHERE id = ?", (text, int(row["id"])))
+    return dict(conn.execute("SELECT * FROM attachments WHERE id = ?", (int(row["id"]),)).fetchone())
 
 
 def attachments_of(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:

@@ -134,6 +134,15 @@ main::-webkit-scrollbar{display:none}
   padding:8px 10px; font:inherit; font-size:14px; resize:none; border:1px solid var(--line);
   outline:none; min-height:38px}
 .note-in textarea:focus{border-color:var(--accent)}
+.attrow{display:flex; gap:10px; align-items:flex-start; padding:8px 0; border-top:1px solid var(--line)}
+.attrow:first-of-type{border-top:0}
+.attimg{width:76px; height:76px; border-radius:8px; background:#eef1f4; flex:none; object-fit:cover;
+  display:grid; place-items:center; font-size:11px; color:var(--sub)}
+.attmeta{flex:1; min-width:0}
+.attmeta .who{font-size:12.5px; color:var(--sub); margin-bottom:3px}
+.attmeta .body{white-space:pre-wrap; overflow-wrap:anywhere}
+.ocrtext{margin:6px 0; padding:8px 10px; background:#f2f5f8; border-radius:6px; font-size:13.5px;
+  white-space:pre-wrap; overflow-wrap:anywhere}
 .hitem{display:flex; gap:8px; align-items:baseline; font-size:12.5px; color:var(--sub);
   padding:5px 0; border-top:1px solid var(--line)}
 .hitem .hwhen{margin-left:auto; color:var(--faint); white-space:nowrap; font-size:11.5px}
@@ -338,6 +347,8 @@ const ICON = {
   back:'<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>',
   trash:'<svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></svg>',
   link:'<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>',
+  att:'<svg viewBox="0 0 24 24"><path d="M21 11.5 12.6 19.9a5 5 0 0 1-7.1-7.1l8.4-8.4a3 3 0 0 1 4.2 4.2l-7.6 7.6a1 1 0 0 1-1.4-1.4l7.6-7.6"/></svg>',
+  scan:'<svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M7 12h10"/></svg>',
   done:'<svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>',
 };
 const ACT_RU = {create:'создал(а)', move:'переместил(а)', close:'закрыл(а)', reopen:'вернул(а)',
@@ -468,6 +479,9 @@ async function openTask(id) {
 }
 
 const PRIO_NAMES = ['низкий','обычный','высокий','критичный'];
+const ROLE_KEYS = ['viewer','requester','member','manager','admin'];
+const ROLE_NAMES = ['наблюдатель','проситель','участник','руководитель','админ'];
+let invRole = 'member';
 
 function renderTask(d) {
   CUR = d;
@@ -504,6 +518,21 @@ function renderTask(d) {
   const hist = d.history.length ? `<div class="blk"><h3>история</h3>
     ${d.history.map(h=>`<div class="hitem"><span>${esc(h.who)} · ${esc(ACT_RU[h.action]||h.action)}${h.detail?' — '+esc(h.detail):''}</span>
       <span class="hwhen">${fmt(h.at)}</span></div>`).join('')}</div>` : '';
+  const att = `<div class="blk"><h3>${ICON.att}вложения${d.attachments.length ? ' ' + d.attachments.length : ''}</h3>
+    ${d.attachments.map(a => `<div class="attrow">
+      ${a.url ? `<img class="attimg" src="${a.url}" alt="" loading="lazy">`
+        : `<span class="attimg">${esc(String(a.kind || 'файл').split('/')[1] || 'файл')}</span>`}
+      <div class="attmeta">
+        <div class="who">${esc(a.author)} · ${fmt(a.at)}</div>
+        ${a.caption ? `<div class="body">${esc(a.caption)}</div>` : ''}
+        ${a.ocr ? `<div class="ocrtext">${esc(a.ocr)}</div>` : ''}
+        ${a.file ? `<button class="cbtn" data-ocr="${a.id}">${ICON.scan}прочитать текст</button>` : ''}
+        ${a.ocr ? `<div class="crow"><button class="cbtn" data-ocrapply="${a.id}" data-mode="replace">как описание</button>
+          <button class="cbtn" data-ocrapply="${a.id}" data-mode="append">дополнить</button></div>` : ''}
+      </div></div>`).join('')}
+    ${DATA.can && DATA.can.attach ? `<input type="file" id="att-in" accept="image/*" hidden>
+      <button class="linkbtn" data-attadd>${ICON.att}прикрепить скриншот или файл</button>` : ''}
+  </div>`;
 
   // --- правая колонка: все карточные действия бота ---
   const side = [];
@@ -554,6 +583,7 @@ function renderTask(d) {
       <h2 class="fld" data-fld="title">${esc(d.title)}</h2>
       ${d.blocked ? `<div class="banner">${ICON.ban} ${esc(d.blocked)}</div>` : ''}
       ${d.description ? `<div class="desc fld" data-fld="desc">${esc(d.description)}</div>` : '<p class="subhead fld" data-fld="desc">+ добавить описание</p>'}
+      ${att}
       ${chk}${subs}${deps}
       <div class="blk"><h3>${ICON.chat}активность</h3>${notes}</div>
       ${hist}
@@ -756,6 +786,10 @@ async function act(action, extra) {
   try {
     const r = await mut(Object.assign({action, id: CUR.id}, extra||{}));
     if (action === 'watch') { CUR.watch = r.watch; hapticDone(); renderTask(CUR); return; }
+    if (action === 'ocr' && r.attachment && CUR) {
+      CUR.attachments = (CUR.attachments || []).map(a => a.id === r.attachment.id ? r.attachment : a);
+      hapticDone(); renderTask(CUR); return;
+    }
     if (r.task) { CUR = r.task; hapticDone(); renderTask(CUR); }
     else hapticDone();
     refreshSoon();
@@ -916,6 +950,11 @@ document.addEventListener('click', e => {
       act('dep_lag', {blocker: Number(lg.dataset.deplag), lag: Number(raw.trim() || 0)});
       return;
     }
+    const oc = e.target.closest('[data-ocr]');
+    if (oc) { toast('читаю скриншот…'); act('ocr', {attachment: Number(oc.dataset.ocr)}); return; }
+    const oa = e.target.closest('[data-ocrapply]');
+    if (oa) { act('ocr_apply', {attachment: Number(oa.dataset.ocrapply), mode: oa.dataset.mode}); return; }
+    if (e.target.closest('[data-attadd]')) { const f = $('att-in'); if (f) f.click(); return; }
     const hh = e.target.closest('[data-delhelper]');
     if (hh) { act('helper_del', {user: Number(hh.dataset.delhelper)}); return; }
     const pk = e.target.closest('[data-pick]');
@@ -941,6 +980,7 @@ document.addEventListener('click', e => {
     if (k === 'xlsx') { openXlsxSheet(); return; }
     if (k === 'arch') { openArchived(); return; }
     if (k === 'cols') { openColsSheet(); return; }
+    if (k === 'people') { openPeopleSheet(); return; }
     boardAct(k);
     return;
   }
@@ -962,6 +1002,35 @@ document.addEventListener('click', e => {
     mut({action:'board_unarchive', board: Number(bu.dataset.bunarch)})
       .then(() => { toast('доска возвращена'); return loadBoard(Number(bu.dataset.bunarch)); })
       .catch(err => toast(err.message));
+    return;
+  }
+  const ir = e.target.closest('[data-irole]');
+  if (ir) {
+    invRole = ir.dataset.irole;
+    document.querySelectorAll('[data-irole]').forEach(b => b.classList.toggle('on', b === ir));
+    return;
+  }
+  const iv = e.target.closest('[data-invite]');
+  if (iv) {
+    const inp = $('inv-in'); const v = inp && inp.value.trim();
+    if (!v) { toast('нужен @username'); return; }
+    peopleAct({action: 'invite', area: DATA.board.area_id, username: v.replace(/^@/, ''), role: invRole},
+      'приглашение создано');
+    return;
+  }
+  const rp = e.target.closest('[data-rolepick]');
+  if (rp) { openRolePick(Number(rp.dataset.rolepick)); return; }
+  const sr = e.target.closest('[data-setrole]');
+  if (sr) {
+    closeSheet();
+    peopleAct({action: 'role_set', area: DATA.board.area_id, user: Number(sr.dataset.setrole),
+      role: sr.dataset.rolekey}, 'роль обновлена');
+    return;
+  }
+  const kc = e.target.closest('[data-kick]');
+  if (kc) {
+    closeSheet();
+    peopleAct({action: 'kick', area: DATA.board.area_id, user: Number(kc.dataset.kick)}, 'человек выселен из области');
     return;
   }
   const mv = e.target.closest('[data-mv-slug]');
@@ -1089,6 +1158,30 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('card')) openTask(e.target.dataset.id);
 });
 
+/* --- файл с борда: сохраняется рядом с базой, потом читается распознаванием --- */
+async function attachFile(taskId, file) {
+  const q = new URLSearchParams({task: taskId, name: file.name});
+  const tma = (tg && tg.initData) || new URLSearchParams(location.search).get('tma') || '';
+  if (tma) q.set('tma', tma);
+  const r = await fetch('/api/web/attach?' + q, {method: 'POST', body: file});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || ('ошибка ' + r.status));
+  return d;
+}
+document.addEventListener('change', async e => {
+  const inp = e.target.closest('#att-in');
+  if (!inp || !inp.files || !inp.files.length || !CUR) return;
+  const file = inp.files[0];
+  inp.value = '';
+  toast(`прикрепляю ${esc(file.name)}…`);
+  try {
+    await attachFile(CUR.id, file);
+    hapticDone();
+    CUR = await api('/api/web/task', {id: CUR.id});
+    renderTask(CUR);
+  } catch (err) { toast(err.message); }
+});
+
 /* --- кнопка «Отменить» в шапке (ботовый /undo) --- */
 $('btn-undo').addEventListener('click', async () => {
   try {
@@ -1109,17 +1202,56 @@ function openColsSheet() {
     `<div class="pickrow" data-wipslug="${c.slug}">${esc(c.name)} <span class="sub">${c.wip==null?'без лимита':'лимит '+c.wip+' · в работе '+c.count}</span></div>`).join('')
     + '<p class="subhead">выбери колонку — сколько задач в ней может быть одновременно</p>');
 }
+function openPeopleSheet() {
+  const canManage = DATA.can.members;
+  const canRoles = DATA.can.roles;
+  const rows = DATA.members.map(m => `<div class="pickrow">
+    <span class="av" style="margin-left:0;width:28px;height:28px">${esc(initials(m.name))}</span>
+    <span style="flex:1;min-width:0">${esc(m.name)}
+      ${m.username ? `<span class="sub">@${esc(m.username)}</span>` : ''}
+      <span class="sub">${esc(m.role_label || m.role)}</span></span>
+    ${canRoles && m.role !== 'owner' ? `<button class="ix2" data-rolepick="${m.id}">роль</button>` : ''}
+    ${canManage && m.role !== 'owner' && m.id !== DATA.me_id
+      ? `<button class="ix" data-kick="${m.id}" aria-label="выселить" style="visibility:visible">×</button>` : ''}
+  </div>`).join('');
+  const invite = canManage ? `<div class="sheet-in"><input id="inv-in" placeholder="@username…">
+    <button class="cbtn" data-invite>пригласить</button></div>
+    <div class="prchips">${ROLE_KEYS.map((k, i) =>
+      `<button class="prp${k === invRole ? ' on' : ''}" data-irole="${k}">${ROLE_NAMES[i]}</button>`).join('')}</div>` : '';
+  openSheet('люди · ' + DATA.board.area, invite + (rows || '<p class="subhead">пока только вы</p>')
+    + '<p class="subhead">роли меняет тот, кто создал доску, или назначенный им админ</p>');
+}
+function openRolePick(userId) {
+  const m = DATA.members.find(x => x.id === userId);
+  if (!m) return;
+  const rows = ROLE_KEYS.map((k, i) => `<div class="pickrow${k === m.role ? ' cur' : ''}"
+    data-setrole="${userId}" data-rolekey="${k}">${ROLE_NAMES[i]}${k === m.role ? ' ✓' : ''}</div>`).join('');
+  openSheet('роль · ' + m.name, rows + '<p class="subhead">роль не ниже своей можно менять только владельцу доски</p>');
+}
+async function peopleAct(payload, done) {
+  try {
+    await mut(payload);
+    hapticDone();
+    toast(done);
+    await loadBoard(DATA.board.id);
+    openPeopleSheet();
+  } catch (err) { toast(err.message); }
+}
 function openBoardMenu() {
+  const boss = ['owner', 'admin', 'manager'].includes(DATA.role);
   const arch = (DATA.archived_boards || []).map(b =>
     `<div class="pickrow" data-bunarch="${b.id}">↩ вернуть доску «${esc(b.name)}»</div>`).join('');
   openSheet('дела доски · ' + DATA.board.name,
     '<div class="pickrow" data-bact="switch">🔁 сменить борд</div>'
-    + '<div class="pickrow" data-bact="new">➕ создать доску</div>'
-    + '<div class="pickrow" data-bact="rename">✏️ переименовать доску</div>'
-    + '<div class="pickrow" data-bact="cols">📊 лимиты колонок (WIP)</div>'
+    + (boss
+      ? '<div class="pickrow" data-bact="new">➕ создать доску</div>'
+        + '<div class="pickrow" data-bact="rename">✏️ переименовать доску</div>'
+        + '<div class="pickrow" data-bact="cols">📊 лимиты колонок (WIP)</div>'
+      : '')
+    + '<div class="pickrow" data-bact="people">👥 люди <span class="sub">роли и приглашения</span></div>'
     + '<div class="pickrow" data-bact="xlsx">⬇ excel-форма <span class="sub">импорт и план</span></div>'
     + '<div class="pickrow" data-bact="arch">📦 архив задач <span class="sub">вернуть из архива</span></div>'
-    + '<div class="pickrow" data-bact="barch">🗃 архивировать доску</div>' + arch);
+    + (boss ? '<div class="pickrow" data-bact="barch">🗃 архивировать доску</div>' : '') + arch);
 }
 async function boardAct(kind) {
   try {
