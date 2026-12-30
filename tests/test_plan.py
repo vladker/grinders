@@ -1,12 +1,14 @@
 # Планировщик: человек задаёт старт и длительность, расчёт строит даты только по связям.
 from __future__ import annotations
 
+import io
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
+from openpyxl import load_workbook
 
-from tgkanban import board, plan
+from tgkanban import board, plan, xlsxio
 from tgkanban.db import connect, migrate, tx
 
 MSK = ZoneInfo("Europe/Moscow")
@@ -252,6 +254,30 @@ def test_baseline_snapshot_and_variance(conn):
     assert rows["след"]["start"] == "2027-01-06"
     assert rows["след"]["baseline_start"] == "2026-12-31"
     assert rows["основа"]["critical"]
+
+
+def test_xlsx_plan_export_shows_calc_baseline_and_critical(conn):
+    """Экспорт плана: расчёт, бейзлайн и критический путь — только для чтения."""
+    first = _task(conn, "основа", duration=2)
+    second = _task(conn, "след", duration=2)
+    with tx(conn):
+        board.depend(conn, second, first, USER)
+    plan.reschedule_board(conn, BOARD, USER, ts=TODAY)
+    plan.set_baseline(conn, BOARD, USER, ts=TODAY)
+
+    wb = load_workbook(io.BytesIO(xlsxio.form_xlsx(conn, BOARD, MSK, with_tasks=True)))
+    header = [c.value for c in wb["Задачи"][1]]
+    idx = {name: i + 1 for i, name in enumerate(header)}
+    rows = {wb["Задачи"].cell(row=r, column=idx["Задача"]).value: r
+            for r in range(2, wb["Задачи"].max_row + 1)}
+    assert wb["Задачи"].cell(row=rows["основа"], column=idx["Расчёт: старт"]).value == "29.12.2026"
+    assert wb["Задачи"].cell(row=rows["основа"], column=idx["Расчёт: финиш"]).value == "30.12.2026"
+    assert wb["Задачи"].cell(row=rows["основа"], column=idx["Бейзлайн: старт"]).value == "29.12.2026"
+    assert wb["Задачи"].cell(row=rows["след"], column=idx["Расчёт: старт"]).value == "31.12.2026"
+    assert wb["Задачи"].cell(row=rows["основа"], column=idx["Крит. путь"]).value == "да"
+    # импорт не трогает расчёт: колонки только для чтения
+    exported = xlsxio.rows_from_xlsx(xlsxio.form_xlsx(conn, BOARD, MSK, with_tasks=True))
+    assert exported[0].get("calc_start") is None
 
 
 def test_reschedule_saves_calc_and_is_idempotent(conn):

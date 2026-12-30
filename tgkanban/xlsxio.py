@@ -20,7 +20,7 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from . import board
+from . import board, plan
 
 # (заголовок, ключ строки импорта, ширина) — порядок колонок бланка
 COLUMNS: tuple[tuple[str, str, int], ...] = (
@@ -43,6 +43,12 @@ COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("Веха", "milestone", 8),
     ("Предшественники", "preds", 16),
     ("Лаг, дн", "lag", 8),
+    # расчёт и бейзлайн — только для чтения: импорт их игнорирует, ручные поля выше
+    ("Расчёт: старт", "calc_start", 12),
+    ("Расчёт: финиш", "calc_finish", 12),
+    ("Бейзлайн: старт", "baseline_start", 13),
+    ("Бейзлайн: финиш", "baseline_finish", 13),
+    ("Крит. путь", "critical", 10),
 )
 
 EXAMPLE = {
@@ -76,6 +82,8 @@ INSTRUCTIONS = (
     "• веха — «да» (задача нулевой длительности); лаг — рабочих дней после предшественника;",
     "• «Старт/Длительность/Предшественники» пригодятся для вида «гантт»; канбан-план",
     "  работает и без них;",
+    "• «Расчёт/Бейзлайн/Крит. путь» — только для чтения: это результат /план и /baseline,", 
+    "  импорт их не меняет;",
     "• серую строку «пример:» удали перед импортом.",
     "",
     "Отдай заполненный файл боту командой /import (или просто пришли файл).",
@@ -119,6 +127,7 @@ def form_xlsx(conn, board_id: int, tz: ZoneInfo, *, with_tasks: bool = False) ->
         return buf.getvalue()
 
     zone = tz
+    gantt = {int(r["id"]): r for r in plan.gantt_data(conn, board_id)["rows"]}
     row_no = 2
     for t in board.board_tasks(conn, board_id):  # незакрытые, без подзадач
         checks = board.checks_of(conn, int(t["id"]))
@@ -145,6 +154,11 @@ def form_xlsx(conn, board_id: int, tz: ZoneInfo, *, with_tasks: bool = False) ->
                 str(b["id"]) for b in board.blockers_of(conn, int(t["id"]))
             ),
             "lag": "",
+            "calc_start": _date_str(t["calc_start"], zone),
+            "calc_finish": _date_str(t["calc_finish"], zone),
+            "baseline_start": _date_str(t["baseline_start"], zone),
+            "baseline_finish": _date_str(t["baseline_finish"], zone),
+            "critical": "да" if gantt.get(int(t["id"]), {}).get("critical") else "",
         }
         for idx, key in enumerate(keys, start=1):
             sheet.cell(row=row_no, column=idx, value=values[key])
