@@ -20,9 +20,10 @@
 
 ## Не коммитить
 
-`.env` (токен бота), `data/` (SQLite + бэкапы + картинки), `.tmp/`, `*.db` —
-это игнорирует корневой `.gitignore` vibelab; в GitHub-репозитории свои
-`.gitignore`/`.dockerignore` правила те же.
+`.env` и `.env.test` (токены ботов), `data/` (SQLite + бэкапы + картинки),
+`.tmp/`, `*.db`, `preview_links.txt` (подписанные ссылки — временный ключ
+доступа). Игнорирует `grinders/.gitignore`; в GitHub-репозитории правила те же
+плюс `.dockerignore`.
 
 ## Рабочий цикл: ZenBook → GitHub → MSI
 
@@ -45,6 +46,26 @@
   `data\autostart-guard.ps1`) и `incy-gui` (INCY GUI при загрузке; профиль
   INCY скопирован в systemprofile — на MSI никто не входит в систему,
   автологин MS-учётки с PIN не работает).
+- На MSI `uv` не в PATH по SSH — `deploy.ps1` сам ищет
+  `%USERPROFILE%\.local\bin\uv.exe` (и `.cargo\bin`, WinGet Links). По SSH
+  `deploy.ps1` запускать только после `-DryRun`.
+
+## Команды (проверено)
+
+- Линт: `C:/Python314/python.exe -m ruff check tgkanban tests`
+  (line-length 110, target py312; кириллица в комментариях/докстрингах намеренная).
+- Тесты **только** через `.venv` — системный `C:/Python314/python.exe` без
+  `aiohttp`: `.\.venv\Scripts\python.exe -m pytest tests -q -p no:warnings`.
+  Выход читать по `$LASTEXITCODE` и из файла, кириллица в stdout — mojibake.
+- `.\preprod.ps1` — приёмка перед пушем: ruff + pytest → `tgkanban check` →
+  smoke `run --once` на чистой `.tmp/preprod.db` с тестовым токеном из
+  `.env.test`. `check` не поллит; smoke — только `run --once` (один цикл).
+- Telegram с MSI — только через Incy SOCKS `socks5://127.0.0.1:10808`
+  (`TGKANBAN_PROXY` в `.env`). Публичный борд
+  `https://tgkanban-board.tgkanban.workers.dev` → Tailscale Funnel MSI →
+  `localhost:8787`; Cloudflare отдаёт `1010` без браузерного UA — проверять
+  через `curl.exe` на MSI или `agent-browser`, не Python-запросом.
+  `preview_link.py` пишет подписанные ссылки в `preview_links.txt`.
 
 Ограничения:
 
