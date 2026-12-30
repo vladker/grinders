@@ -1267,6 +1267,21 @@ async def test_plan_command_sets_dates_by_links():
     assert row[0] == "plan"
 
 
+async def test_baseline_command_snapshots_the_plan():
+    conn, bot, session = fresh()
+    await layer.cmd_add(msg(bot, "/add"), bot, args("сделать"))
+    with tx(conn):
+        board.set_schedule(conn, 1, 1, duration_days=2)
+    await layer.cmd_baseline(msg(bot, "/baseline"))
+    text = sent_texts(session)[-1]
+    assert "Бейзлайн ·" in text
+    assert "<b>зафиксировано:</b> 1 из 1" in text
+    assert board.get_task(conn, 1)["baseline_start"] is not None
+    row = conn.execute("SELECT action FROM audit_log WHERE action = 'baseline'").fetchone()
+    assert row is not None
+    assert row[0] == "baseline"
+
+
 async def test_plan_command_needs_the_right_role():
     conn, bot, session = fresh()
     await layer.cmd_add(msg(bot, "/add"), bot, args("сделать"))

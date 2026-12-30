@@ -200,7 +200,7 @@ BOARD = 1
 
 
 def test_migrations_are_versioned(conn):
-    assert schema_version(conn) == 14
+    assert schema_version(conn) == 15
     assert "mode" in [r[1] for r in conn.execute("PRAGMA table_info(feeds)")]
     assert "theme_id" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
     assert "recurrence" in [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]

@@ -187,6 +187,73 @@ def test_drag_moves_the_whole_chain(conn):
     assert rows["след"]["finish"] == "2027-01-07"
 
 
+def test_critical_path_marks_the_longest_chain(conn):
+    """Длинная цепь A→B→C критична, параллельная короткая D→E — с резервом."""
+    a = _task(conn, "основа", duration=2)
+    b = _task(conn, "середина", duration=2)
+    c = _task(conn, "финал", duration=1)
+    d = _task(conn, "параллель", duration=1)
+    e = _task(conn, "параллель2", duration=1)
+    with tx(conn):
+        board.depend(conn, b, a, USER)
+        board.depend(conn, c, b, USER)
+        board.depend(conn, e, d, USER)
+
+    rows = _rows(conn)
+    assert rows["основа"]["start"] == "2026-12-29"
+    assert rows["основа"]["finish"] == "2026-12-30"
+    assert rows["середина"]["start"] == "2026-12-31"
+    assert rows["середина"]["finish"] == "2027-01-01"
+    assert rows["финал"]["start"] == "2027-01-04"  # после пятницы 01.01 — понедельник
+    assert rows["финал"]["finish"] == "2027-01-04"
+    assert rows["параллель"]["start"] == "2026-12-29"
+    assert rows["параллель2"]["start"] == "2026-12-30"
+    assert rows["основа"]["critical"]
+    assert rows["середина"]["critical"]
+    assert rows["финал"]["critical"]
+    assert not rows["параллель"]["critical"]
+    assert not rows["параллель2"]["critical"]
+
+
+def test_critical_path_gives_slack_after_manual_start(conn):
+    """Ручной старт преемника позже расчёта даёт предшественнику резерв."""
+    a = _task(conn, "основа", duration=1)
+    b = _task(conn, "позже", start=_ts(2027, 1, 7), duration=1)
+    with tx(conn):
+        board.depend(conn, b, a, USER)
+    rows = _rows(conn)
+    assert rows["основа"]["start"] == "2026-12-29"
+    assert rows["позже"]["start"] == "2027-01-07"
+    assert not rows["основа"]["critical"]  # резерв: мог бы стартовать позже
+    assert rows["позже"]["critical"]       # конец проекта — его финиш
+
+
+def test_baseline_snapshot_and_variance(conn):
+    """Бейзлайн — снимок расчёта; сдвиг задачи потом виден как отклонение."""
+    first = _task(conn, "основа", duration=2)
+    second = _task(conn, "след", duration=2)
+    with tx(conn):
+        board.depend(conn, second, first, USER)
+    plan.reschedule_board(conn, BOARD, USER, ts=TODAY)
+    result = plan.set_baseline(conn, BOARD, USER, ts=TODAY)
+    assert result["changed"] == 2
+    rows = {r["title"]: r for r in result["rows"]}
+    assert rows["основа"]["baseline_start"] == "2026-12-29"
+    assert rows["основа"]["baseline_finish"] == "2026-12-30"
+    assert rows["след"]["baseline_start"] == "2026-12-31"
+
+    # drag: старт предшественника позже — бейзлайн не трогается, расчёт сдвигается
+    with tx(conn):
+        board.set_schedule(conn, first, USER, start_at=_ts(2027, 1, 4))
+    plan.reschedule_board(conn, BOARD, USER, ts=TODAY)
+    rows = {r["title"]: r for r in plan.gantt_data(conn, BOARD)["rows"]}
+    assert rows["основа"]["start"] == "2027-01-04"
+    assert rows["основа"]["baseline_start"] == "2026-12-29"  # снимок остался
+    assert rows["след"]["start"] == "2027-01-06"
+    assert rows["след"]["baseline_start"] == "2026-12-31"
+    assert rows["основа"]["critical"]
+
+
 def test_reschedule_saves_calc_and_is_idempotent(conn):
     """Расчёт пишется в calc-поля, повтор ничего не меняет, в журнале — строка plan."""
     task_id = _task(conn, "основа", duration=3)

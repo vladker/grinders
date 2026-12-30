@@ -651,6 +651,37 @@ async def test_web_gantt_reads_saved_plan_and_reschedule_needs_plan_run(client):
     assert data["planned"] == 1
     assert [r["start"] for r in data["rows"] if r["id"] == task_id] == ["2026-01-05"]
 
+async def test_web_baseline_needs_plan_run(client):
+    """Бейзлайн: фиксация — право manager, чтение через гантт — любой доступ к доске."""
+    conn = conn_of(client)
+    task_id = next(
+        int(t["id"]) for t in board.board_tasks(conn, BOARD_REF) if t["title"] == "собрать борд"
+    )
+
+    async def post(user_id: int, **body):
+        return await client.post("/api/web/task", params={"tma": initdata(user_id)}, json=body)
+
+    assert (await post(ANNA, action="baseline", board=BOARD_REF)).status == 403
+    assert (await post(ROOT, action="set_start", id=task_id, value=1767571200)).status == 200
+    assert (await post(ROOT, action="set_duration", id=task_id, value=3)).status == 200
+    assert (await post(ROOT, action="reschedule", board=BOARD_REF)).status == 200
+    resp = await post(ROOT, action="baseline", board=BOARD_REF)
+    assert resp.status == 200
+    out = await resp.json()
+    assert out["ok"]
+    assert out["changed"] == 1
+    row = next(r for r in out["gantt"]["rows"] if r["id"] == task_id)
+    assert row["baseline_start"] == "2026-01-05"
+    assert row["baseline_finish"] == "2026-01-07"
+    assert row["start"] == "2026-01-05"
+
+    data = await (await client.get(
+        "/api/web/gantt", params={"board": BOARD_REF, "tma": initdata(ANNA)}
+    )).json()
+    row = next(r for r in data["rows"] if r["id"] == task_id)
+    assert row["baseline_start"] == "2026-01-05"
+
+
 ANY_HOST = "0.0.0.0"  # noqa: S104 — тут важно, что env читается, а не реальный bind
 
 

@@ -700,9 +700,16 @@ ALTER TABLE tasks ADD COLUMN calc_finish INTEGER;
 CREATE INDEX IF NOT EXISTS idx_tasks_calc ON tasks(board_id, calc_start);
 """
 
+# v15: бейзлайн (G3) — снимок расчёта на момент фиксации; отклонение считается
+# как разница между текущим расчётом и снимком.
+_V15 = """
+ALTER TABLE tasks ADD COLUMN baseline_start INTEGER;
+ALTER TABLE tasks ADD COLUMN baseline_finish INTEGER;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _V1), (2, _V2), (3, _V3), (4, _V4), (5, _V5), (6, _V6), (7, _V7), (8, _V8), (9, _V9),
-    (10, _V10), (11, _V11), (12, _V12), (13, _V13), (14, _V14),
+    (10, _V10), (11, _V11), (12, _V12), (13, _V13), (14, _V14), (15, _V15),
 )
 
 

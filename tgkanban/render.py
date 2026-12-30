@@ -451,7 +451,14 @@ def plan_text(board_name: str, plan: dict[str, Any], tz: ZoneInfo, ts: int) -> s
     else:
         lines.append("")
         for r in rows[:15]:
-            mark = "◇" if r["milestone"] else ("⤮" if r.get("cycle") else "")
+            if r["milestone"]:
+                mark = "◇"
+            elif r.get("cycle"):
+                mark = "⤮"
+            elif r.get("critical"):
+                mark = "⚑"  # критический путь: резерв 0
+            else:
+                mark = ""
             lines.append(
                 f"{mark}#{r['id']} {esc(str(r['title'])[:50])} — {day_label(r['start'])} → "
                 f"{day_label(r['finish'])} ({r['duration']} р.дн.)"
@@ -460,8 +467,30 @@ def plan_text(board_name: str, plan: dict[str, Any], tz: ZoneInfo, ts: int) -> s
     if cycles:
         lines.append("")
         lines.append("<b>циклы:</b> " + ", ".join(f"#{r['id']}" for r in cycles))
+    moved = [
+        r for r in plan["rows"]
+        if r.get("baseline_start") and r["baseline_start"] != r.get("start")
+    ]
+    if moved:
+        lines.append("")
+        lines.append(f"<b>бейзлайн:</b> сдвинуто {len(moved)} из {len(plan['rows'])}")
     lines.append("")
     lines.append(f"<i>расчёт на {stamp(ts, tz, '%d.%m %H:%M')}</i>")
+    return "\n".join(lines)
+
+
+def baseline_text(board_name: str, data: dict[str, Any], tz: ZoneInfo, ts: int) -> str:
+    """Бейзлайн зафиксирован: снимок расчёта, от которого считается отклонение."""
+    lines = [f"<b>Бейзлайн · {esc(board_name)}</b>", ""]
+    lines.append(f"<b>зафиксировано:</b> {data.get('changed', 0)} из {len(data['rows'])}")
+    grid = data.get("range") or {}
+    if grid:
+        lines.append(
+            f"<b>сетка:</b> {day_label(grid['from'])} → {day_label(grid['to'])} · "
+            f"{grid['workdays']} рабочих дней"
+        )
+    lines.append("")
+    lines.append(f"<i>снимок на {stamp(ts, tz, '%d.%m %H:%M')}</i>")
     return "\n".join(lines)
 
 

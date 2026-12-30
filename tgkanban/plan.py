@@ -78,6 +78,69 @@ def add_work_days(day: date, count: int, calendar: dict[str, Any]) -> date:
     return out
 
 
+def prev_work_day(day: date, calendar: dict[str, Any]) -> date:
+    """Первый рабочий день строго до даты."""
+    prev = day - timedelta(days=1)
+    for _ in range(MAX_LOOK):
+        if is_work_day(prev, calendar):
+            return prev
+        prev -= timedelta(days=1)
+    return prev
+
+
+def sub_work_days(day: date, count: int, calendar: dict[str, Any]) -> date:
+    """Рабочие дни назад: prev_work_day, применённый count раз."""
+    out = day
+    for _ in range(max(0, int(count))):
+        out = prev_work_day(out, calendar)
+    return out
+
+
+def critical_ids(
+    starts: dict[int, date],
+    finishes: dict[int, date],
+    preds: dict[int, list[tuple[int, int]]],
+    succs: dict[int, list[tuple[int, int]]],
+    durations: dict[int, int],
+    calendar: dict[str, Any],
+) -> set[int]:
+    """Критический путь: задачи без резерва. Обратный проход от конца проекта:
+    latest_finish — самое позднее окончание, при котором преемник всё ещё
+    успевает на свой latest_start (next_work_day + лаг). Резерв 0 — критично."""
+    ids = [i for i in starts if i in finishes]
+    if not ids:
+        return set()
+    keep = set(ids)
+    preds = {i: [(p, lag) for p, lag in preds.get(i, []) if p in keep] for i in ids}
+    succs = {i: [(s, lag) for s, lag in succs.get(i, []) if s in keep] for i in ids}
+    indeg = {i: len(preds[i]) for i in ids}
+    queue = sorted(i for i in ids if indeg[i] == 0)
+    order: list[int] = []
+    while queue:
+        i = queue.pop(0)
+        order.append(i)
+        for to, _lag in succs[i]:
+            indeg[to] -= 1
+            if indeg[to] == 0:
+                queue.append(to)
+    if len(order) != len(ids):  # цикл: критический путь не раскручивается
+        return set()
+    project_end = max(finishes.values())
+    latest_finish: dict[int, date] = {}
+    latest_start: dict[int, date] = {}
+    for i in reversed(order):
+        if not succs[i]:
+            latest_finish[i] = project_end
+        else:
+            latest_finish[i] = min(
+                sub_work_days(latest_start[s], lag + 1, calendar) for s, lag in succs[i]
+            )
+        latest_start[i] = sub_work_days(
+            latest_finish[i], max(0, durations.get(i, 0) - 1), calendar
+        )
+    return {i for i in ids if latest_start[i] == starts[i]}
+
+
 def _begin(task: dict[str, Any], calendar: dict[str, Any], today: date) -> date:
     """С чего начинается задача без предшественников: ручной старт или сегодня."""
     manual = day_of(task["start_at"], calendar)
@@ -197,6 +260,8 @@ def plan_rows(
             succs[frm].append((to, lag))
             edges.append((frm, to, lag))
     start, finish, cycle = _schedule(ids, preds, succs, by_id, calendar, today)
+    durations = {int(t["id"]): _duration(t) for t in tasks}
+    crit = critical_ids(start, finish, preds, succs, durations, calendar)
     columns = {int(c["id"]): c for c in board.columns_of(conn, board_id)}
     rows = []
     for t in tasks:
@@ -216,6 +281,7 @@ def plan_rows(
             "milestone": dur == 0,
             "manual": t["start_at"] is not None,
             "cycle": task_id in cycle,
+            "critical": task_id in crit,
             "planned": _supported(t, preds[task_id]),
         })
     rows.sort(key=lambda r: (r["start"] is None, r["start"] or "", r["id"]))
@@ -269,6 +335,45 @@ def reschedule_board(
     return result
 
 
+def set_baseline(
+    conn: sqlite3.Connection, board_id: int, actor_id: int, *, ts: int | None = None
+) -> dict[str, Any]:
+    """Фиксирует бейзлайн: снимок текущего расчёта в baseline_start/baseline_finish.
+    Отклонение потом считается как разница между расчётом и снимком."""
+    board_id = int(board_id)
+    fresh = plan_rows(conn, board_id, ts=ts)
+    calendar = calendar_for_board(conn, board_id)
+    changed = 0
+    with tx(conn):
+        for row in fresh["rows"]:
+            task_id = int(row["id"])
+            old = conn.execute(
+                "SELECT baseline_start, baseline_finish FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            new_start = day_ts(date.fromisoformat(row["start"]), calendar) if row["start"] else None
+            new_finish = day_ts(date.fromisoformat(row["finish"]), calendar) if row["finish"] else None
+            if (old["baseline_start"], old["baseline_finish"]) == (new_start, new_finish):
+                continue
+            changed += 1
+            conn.execute(
+                "UPDATE tasks SET baseline_start = ?, baseline_finish = ? WHERE id = ?",
+                (new_start, new_finish, task_id),
+            )
+        board.audit(
+            conn,
+            "baseline",
+            "board",
+            board_id,
+            actor_id=actor_id,
+            area_id=board.area_for_board(conn, board_id),
+            board_id=board_id,
+            after={"changed": changed},
+        )
+    result = gantt_data(conn, board_id)
+    result["changed"] = changed
+    return result
+
+
 def gantt_data(
     conn: sqlite3.Connection,
     board_id: int,
@@ -297,6 +402,8 @@ def gantt_data(
         col = columns.get(int(t["column_id"] or 0), {})
         start = day_of(t["calc_start"], calendar)
         finish = day_of(t["calc_finish"], calendar)
+        base_start = day_of(t["baseline_start"], calendar)
+        base_finish = day_of(t["baseline_finish"], calendar)
         dur = _duration(t)
         rows.append({
             "id": int(t["id"]),
@@ -307,10 +414,13 @@ def gantt_data(
             "parent_id": t["parent_id"],
             "start": start.isoformat() if start else None,
             "finish": finish.isoformat() if finish else None,
+            "baseline_start": base_start.isoformat() if base_start else None,
+            "baseline_finish": base_finish.isoformat() if base_finish else None,
             "duration": dur,
             "milestone": dur == 0,
             "manual": t["start_at"] is not None,
             "cycle": False,
+            "critical": False,
             "planned": bool(start or finish),
         })
     rows.sort(key=lambda r: (r["start"] is None, r["start"] or "", r["id"]))
@@ -323,6 +433,18 @@ def gantt_data(
             (board_id, board_id),
         )
     ]
+    # критический путь по сохранённому расчёту: latest от конца проекта назад
+    starts = {int(r["id"]): date.fromisoformat(r["start"]) for r in rows if r["start"]}
+    finishes = {int(r["id"]): date.fromisoformat(r["finish"]) for r in rows if r["finish"]}
+    durations = {int(r["id"]): int(r["duration"]) for r in rows}
+    preds: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    succs: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    for link in links:
+        preds[link["to"]].append((link["from"], link["lag"]))
+        succs[link["from"]].append((link["to"], link["lag"]))
+    crit = critical_ids(starts, finishes, preds, succs, durations, calendar)
+    for r in rows:
+        r["critical"] = int(r["id"]) in crit
     return {
         "tz": calendar["tz"],
         "today": today.isoformat(),

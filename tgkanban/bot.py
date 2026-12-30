@@ -78,6 +78,7 @@ MY_COMMANDS = [
     BotCommand(command="repeat", description="повтор задачи: /repeat 12 каждый пн"),
     BotCommand(command="focus", description="где борд сейчас: лимиты и застои"),
     BotCommand(command="plan", description="план борда: расставить даты по зависимостям"),
+    BotCommand(command="baseline", description="зафиксировать бейзлайн плана (снимок дат)"),
     BotCommand(command="load", description="загрузка людей борда"),
     BotCommand(command="calendar", description="сроки и вехи тем: что горит"),
     BotCommand(command="notify", description="личные уведомления и стендап"),
@@ -2561,6 +2562,22 @@ async def cmd_plan(message: Message) -> None:
     await message.answer(render.plan_text(str(current.get("name", "")), data, st().tz, now()))
 
 
+@router.message(Command("baseline"))
+async def cmd_baseline(message: Message) -> None:
+    """Бейзлайн: снимок текущего расчёта; отклонение считается от него."""
+    ctx = await scope(message)
+    if ctx is None:
+        return
+    try:
+        board.require(st().conn, int(ctx.who.id), ctx.area_id, "plan.run")
+    except board.BoardError as exc:
+        await message.answer(str(exc))
+        return
+    current = board.board_for_chat(st().conn, int(message.chat.id)) or {}
+    data = plan.set_baseline(st().conn, int(ctx.board_id), int(ctx.who.id), ts=now())
+    await message.answer(render.baseline_text(str(current.get("name", "")), data, st().tz, now()))
+
+
 @router.message(Command("load"))
 async def cmd_load(message: Message) -> None:
     ctx = await scope(message)
@@ -4143,8 +4160,9 @@ def menu_tools() -> InlineKeyboardMarkup:
     return _kb(
         [
             [_btn("⛔ снять блок", "ask:unblock"), _btn("🔗 связь задач", "ask:depends")],
-            [_btn("📐 пересчёт плана", "do:plan"), _btn("📏 план в .xlsx", "do:template:plan")],
-            [_btn("🗄 что в архиве", "do:archive"), _btn("📦 массой", "ask:bulk")],
+            [_btn("📐 пересчёт плана", "do:plan"), _btn("⛳ бейзлайн", "do:baseline")],
+            [_btn("📏 план в .xlsx", "do:template:plan"), _btn("🗄 что в архиве", "do:archive")],
+            [_btn("📦 массой", "ask:bulk")],
             [_btn("🕓 история задачи", "ask:history"), _btn("🧾 мои фильтры", "do:views")],
             [_btn("🔤 прочитать скриншот задачи", "ask:ocr")],
             [_btn("🚦 правила переходов", "do:flow"), _btn("✏️ правило", "ask:flowadd")],
@@ -5435,6 +5453,7 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "quiet": cmd_quiet,
     "focus": cmd_focus,
     "plan": cmd_plan,
+    "baseline": cmd_baseline,
     "load": cmd_load,
     "calendar": cmd_calendar,
     "notify": cmd_notify,

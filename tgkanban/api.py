@@ -508,6 +508,13 @@ async def handle_web_task_post(request: web.Request) -> web.Response:
             board.require(conn, user_id, board.area_for_board(conn, board_id), "plan.run")
             data = plan.reschedule_board(conn, board_id, user_id)
             return web.json_response({"ok": True, "changed": data["changed"], "gantt": data})
+        if action == "baseline":
+            board_id = int(payload.get("board", 0) or 0)
+            if board.role_of(conn, user_id, board.area_for_board(conn, board_id)) is None:
+                return web.json_response({"error": "нет доступа к этой доске"}, status=403)
+            board.require(conn, user_id, board.area_for_board(conn, board_id), "plan.run")
+            data = plan.set_baseline(conn, board_id, user_id)
+            return web.json_response({"ok": True, "changed": data["changed"], "gantt": data})
 
         # --- люди области: приглашение, роль, выселение ---
         if action in ("invite", "role_set", "kick"):

@@ -282,7 +282,11 @@ main[hidden],.gantt[hidden]{display:none}
 .g-stage .bar.draggable{cursor:grab}
 .g-stage .bar.dragging{cursor:grabbing; opacity:.85}
 .g-stage .bar .sh{fill:rgba(9,30,66,.14)}
+.g-stage .bar.crit .main{stroke:var(--danger);stroke-width:1}
 .g-stage .bar:focus-visible{outline:1.5px solid #6b3d2e;outline-offset:2px}
+.g-stage .base{fill:rgba(23,43,77,.06);stroke:#a1abba;stroke-width:1;stroke-dasharray:3 2}
+.g-leg{display:flex; align-items:center; gap:4px; font-size:12px; color:var(--sub)}
+.g-leg i{width:12px;height:6px;border:1px solid var(--danger);border-radius:2px;flex:none}
 .g-hint{font-size:12px;color:var(--sub)}
 .g-tip{position:fixed;z-index:40;background:var(--ink);color:#fff;font-size:12px;
   font-variant-numeric:tabular-nums;padding:4px 8px;border-radius:6px;pointer-events:none;
@@ -328,9 +332,11 @@ main[hidden],.gantt[hidden]{display:none}
   <div class="g-panel">
     <div class="g-bar">
       <h2>план по зависимостям</h2>
+      <span class="g-leg" id="g-leg"><i></i>критический путь</span>
       <span class="g-hint" id="g-hint">перетаскивайте бары по дням</span>
       <span class="g-meta" id="g-info"></span>
       <button class="g-act" id="g-recalc" data-gact="recalc" title="Расставить даты по связям: длительность в рабочих днях">⟳ пересчёт</button>
+      <button class="g-act" id="g-base" data-gact="base" title="Зафиксировать бейзлайн: снимок текущих дат">⛳ бейзлайн</button>
     </div>
     <div class="g-stage" id="g-stage" aria-live="polite"></div>
   </div>
@@ -546,10 +552,15 @@ function planState(kind, msg) {
 }
 
 function planInfo() {
-  $('g-recalc').style.display = DATA && DATA.can && DATA.can.plan ? '' : 'none';
-  $('g-hint').style.display = DATA && DATA.can && DATA.can.plan ? '' : 'none';
+  const can = !!(DATA && DATA.can && DATA.can.plan);
+  $('g-recalc').style.display = can ? '' : 'none';
+  $('g-base').style.display = can ? '' : 'none';
+  $('g-hint').style.display = can ? '' : 'none';
+  $('g-leg').style.display = PLAN && PLAN.rows.some(r => r.critical) ? '' : 'none';
+  const moved = PLAN ? PLAN.rows.filter(r => r.baseline_start && r.baseline_start !== r.start).length : 0;
   $('g-info').textContent = PLAN
     ? `${PLAN.planned} из ${PLAN.rows.length} · ${dmy(PLAN.range.from)} → ${dmy(PLAN.range.to)}`
+      + (moved ? ` · бейзлайн: сдвинуто ${moved}` : '')
     : '';
 }
 
@@ -622,20 +633,31 @@ function ganttSvg() {
     p.push(`<text class="rlab" x="34" y="${cy + 4}">${esc(cut(r.title, 24))}</text>`);
     if (!r.start) return;
     const fill = KIND_BAR[r.kind] || '#8c9bab';
+    const cls = `bar${canDragBar() ? ' draggable' : ''}${r.critical ? ' crit' : ''}`;
     if (r.milestone) {
+      if (r.baseline_start && r.baseline_start !== r.start) {
+        const bx = xOf(r.baseline_start) + DAY_W / 2;
+        p.push(`<g transform="translate(${bx} ${cy}) rotate(45)"><rect class="base" width="9" height="9" rx="1.5"></rect></g>`);
+      }
       const cx = xOf(r.start) + DAY_W / 2;
-      p.push(`<g class="bar${canDragBar() ? ' draggable' : ''}" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — веха ${dmy(r.start)}">`);
+      p.push(`<g class="${cls}" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — веха ${dmy(r.start)}">`);
       p.push(`<g transform="translate(${cx + 1.5} ${cy + 1.5}) rotate(45)"><rect class="sh" width="9" height="9" rx="1.5"></rect></g>`);
-      p.push(`<g transform="translate(${cx} ${cy}) rotate(45)"><rect width="9" height="9" rx="1.5" fill="${fill}"></rect></g>`);
+      p.push(`<g transform="translate(${cx} ${cy}) rotate(45)"><rect class="main" width="9" height="9" rx="1.5" fill="${fill}"></rect></g>`);
       p.push('</g>');
       return;
+    }
+    if (r.baseline_start && (r.baseline_start !== r.start || r.baseline_finish !== r.finish)) {
+      const bx = xOf(r.baseline_start) + 2;
+      const bspan = Math.round((asDay(r.baseline_finish) - asDay(r.baseline_start)) / 86400000) + 1;
+      const bw = Math.max(4, bspan * DAY_W - 4);
+      p.push(`<rect class="base" x="${bx}" y="${cy - BAR_H / 2}" width="${bw}" height="${BAR_H}" rx="3"></rect>`);
     }
     const x = xOf(r.start) + 2;
     const span = Math.round((asDay(r.finish) - asDay(r.start)) / 86400000) + 1;
     const w = Math.max(4, span * DAY_W - 4);
-    p.push(`<g class="bar${canDragBar() ? ' draggable' : ''}" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — ${dmy(r.start)} → ${dmy(r.finish)}">`);
+    p.push(`<g class="${cls}" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — ${dmy(r.start)} → ${dmy(r.finish)}">`);
     p.push(`<rect class="sh" x="${x + 1.5}" y="${cy - BAR_H / 2 + 1.5}" width="${w}" height="${BAR_H}" rx="3"></rect>`);
-    p.push(`<rect x="${x}" y="${cy - BAR_H / 2}" width="${w}" height="${BAR_H}" rx="3" fill="${fill}"></rect>`);
+    p.push(`<rect class="main" x="${x}" y="${cy - BAR_H / 2}" width="${w}" height="${BAR_H}" rx="3" fill="${fill}"></rect>`);
     if (r.manual) p.push(`<rect x="${x}" y="${cy - BAR_H / 2 - 3}" width="3" height="3" rx="1.5" fill="rgba(23,43,77,.5)"></rect>`);
     p.push('</g>');
   });
@@ -675,6 +697,27 @@ async function recalcPlan() {
     if (!PLAN.planned) planState('empty');
     else planState('ready');
     toast(`пересчитано: ${d.changed} из ${PLAN.rows.length}`);
+  } catch (err) {
+    planInfo();
+    planState('error', err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function setBaseline() {
+  if (!DATA) return;
+  const btn = $('g-base');
+  btn.disabled = true;
+  planState('loading');
+  try {
+    const d = await mut({action: 'baseline', board: DATA.board.id});
+    PLAN = d.gantt;
+    planInfo();
+    hapticDone();
+    if (!PLAN.planned) planState('empty');
+    else planState('ready');
+    toast(`бейзлайн: зафиксировано ${d.changed} из ${PLAN.rows.length}`);
   } catch (err) {
     planInfo();
     planState('error', err.message);
@@ -1486,7 +1529,9 @@ document.addEventListener('click', e => {
   if (vw) { setView(vw.dataset.view); return; }
   const ga = e.target.closest('[data-gact]');
   if (ga) {
-    if (ga.dataset.gact === 'recalc') recalcPlan(); else loadGantt(DATA ? DATA.board.id : null);
+    if (ga.dataset.gact === 'recalc') recalcPlan();
+    else if (ga.dataset.gact === 'base') setBaseline();
+    else loadGantt(DATA ? DATA.board.id : null);
     return;
   }
   const bar = e.target.closest('.bar');
