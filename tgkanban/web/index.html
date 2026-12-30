@@ -278,9 +278,15 @@ main[hidden],.gantt[hidden]{display:none}
 .g-stage .dep{stroke:#a1abba;stroke-width:1;fill:none}
 .g-stage .today{stroke:var(--danger);stroke-width:1;shape-rendering:crispEdges}
 .g-stage .tmark{fill:var(--danger)}
-.g-stage .bar{cursor:pointer}
+.g-stage .bar{cursor:pointer; touch-action:none}
+.g-stage .bar.draggable{cursor:grab}
+.g-stage .bar.dragging{cursor:grabbing; opacity:.85}
 .g-stage .bar .sh{fill:rgba(9,30,66,.14)}
 .g-stage .bar:focus-visible{outline:1.5px solid #6b3d2e;outline-offset:2px}
+.g-hint{font-size:12px;color:var(--sub)}
+.g-tip{position:fixed;z-index:40;background:var(--ink);color:#fff;font-size:12px;
+  font-variant-numeric:tabular-nums;padding:4px 8px;border-radius:6px;pointer-events:none;
+  display:none}
 .g-state{padding:20px;max-width:440px}
 .g-state h2{font-size:15px;margin-bottom:6px}
 .g-state p{font-size:13px;color:var(--sub)}
@@ -322,6 +328,7 @@ main[hidden],.gantt[hidden]{display:none}
   <div class="g-panel">
     <div class="g-bar">
       <h2>план по зависимостям</h2>
+      <span class="g-hint" id="g-hint">перетаскивайте бары по дням</span>
       <span class="g-meta" id="g-info"></span>
       <button class="g-act" id="g-recalc" data-gact="recalc" title="Расставить даты по связям: длительность в рабочих днях">⟳ пересчёт</button>
     </div>
@@ -540,6 +547,7 @@ function planState(kind, msg) {
 
 function planInfo() {
   $('g-recalc').style.display = DATA && DATA.can && DATA.can.plan ? '' : 'none';
+  $('g-hint').style.display = DATA && DATA.can && DATA.can.plan ? '' : 'none';
   $('g-info').textContent = PLAN
     ? `${PLAN.planned} из ${PLAN.rows.length} · ${dmy(PLAN.range.from)} → ${dmy(PLAN.range.to)}`
     : '';
@@ -616,7 +624,7 @@ function ganttSvg() {
     const fill = KIND_BAR[r.kind] || '#8c9bab';
     if (r.milestone) {
       const cx = xOf(r.start) + DAY_W / 2;
-      p.push(`<g class="bar" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — веха ${dmy(r.start)}">`);
+      p.push(`<g class="bar${canDragBar() ? ' draggable' : ''}" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — веха ${dmy(r.start)}">`);
       p.push(`<g transform="translate(${cx + 1.5} ${cy + 1.5}) rotate(45)"><rect class="sh" width="9" height="9" rx="1.5"></rect></g>`);
       p.push(`<g transform="translate(${cx} ${cy}) rotate(45)"><rect width="9" height="9" rx="1.5" fill="${fill}"></rect></g>`);
       p.push('</g>');
@@ -625,7 +633,7 @@ function ganttSvg() {
     const x = xOf(r.start) + 2;
     const span = Math.round((asDay(r.finish) - asDay(r.start)) / 86400000) + 1;
     const w = Math.max(4, span * DAY_W - 4);
-    p.push(`<g class="bar" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — ${dmy(r.start)} → ${dmy(r.finish)}">`);
+    p.push(`<g class="bar${canDragBar() ? ' draggable' : ''}" data-id="${r.id}" tabindex="0" aria-label="${esc(r.title)} — ${dmy(r.start)} → ${dmy(r.finish)}">`);
     p.push(`<rect class="sh" x="${x + 1.5}" y="${cy - BAR_H / 2 + 1.5}" width="${w}" height="${BAR_H}" rx="3"></rect>`);
     p.push(`<rect x="${x}" y="${cy - BAR_H / 2}" width="${w}" height="${BAR_H}" rx="3" fill="${fill}"></rect>`);
     if (r.manual) p.push(`<rect x="${x}" y="${cy - BAR_H / 2 - 3}" width="3" height="3" rx="1.5" fill="rgba(23,43,77,.5)"></rect>`);
@@ -674,6 +682,110 @@ async function recalcPlan() {
     btn.disabled = false;
   }
 }
+
+/* --- перетаскивание баров: старт по дням, пересчёт по связям --- */
+let gDrag = null;
+
+function canDragBar() {
+  return !!(DATA && DATA.can && DATA.can.plan);
+}
+
+function dayTs(iso) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return Math.floor(new Date(y, m - 1, d, 12).getTime() / 1000);  // полдень: дата не переезжает в соседний пояс
+}
+
+function addDays(iso, n) {
+  return new Date(asDay(iso).getTime() + n * 86400000).toISOString().slice(0, 10);
+}
+
+function snapWorkDay(iso) {
+  let d = iso, guard = 0;
+  while (isOffDay(d) && guard++ < 31) d = addDays(d, 1);
+  return d;
+}
+
+async function commitBarMove(id, targetIso) {
+  if (!PLAN || !DATA) return;
+  try {
+    await mut({action: 'set_start', id, value: dayTs(targetIso)});
+    const d = await mut({action: 'reschedule', board: DATA.board.id});
+    PLAN = d.gantt;
+    planInfo();
+    hapticDone();
+    if (!PLAN.planned) planState('empty'); else planState('ready');
+    const row = PLAN.rows.find(r => r.id === id);
+    toast(`старт: ${row && row.start ? dmy(row.start) : '—'}${d.changed ? ` · пересчитано ${d.changed}` : ''}`);
+  } catch (err) {
+    toast(err.message || 'не получилось');
+    loadGantt(DATA ? DATA.board.id : null);
+  }
+}
+
+function dragTip() {
+  let tip = document.getElementById('g-tip');
+  if (!tip) {
+    tip = document.createElement('div');
+    tip.id = 'g-tip'; tip.className = 'g-tip';
+    document.body.appendChild(tip);
+  }
+  return tip;
+}
+
+$('g-stage').addEventListener('pointerdown', e => {
+  if (!canDragBar() || gDrag || !PLAN) return;
+  const bar = e.target.closest('.bar');
+  if (!bar) return;
+  const row = PLAN.rows.find(r => r.id === Number(bar.dataset.id));
+  if (!row || !row.start) return;
+  gDrag = {id: Number(bar.dataset.id), el: bar, row, x0: e.clientX, px: e.clientX,
+           started: false, days: 0, scrollTimer: null};
+});
+
+document.addEventListener('pointermove', e => {
+  if (!gDrag) return;
+  gDrag.px = e.clientX;
+  if (!gDrag.started) {
+    if (Math.abs(e.clientX - gDrag.x0) < 5) return;
+    gDrag.started = true;
+    gDrag.el.classList.add('dragging');
+    gDrag.scrollTimer = setInterval(() => {
+      if (!gDrag || !gDrag.started) return clearInterval(gDrag.scrollTimer);
+      const r = $('g-stage').getBoundingClientRect();
+      if (gDrag.px < r.left + 48) $('g-stage').scrollLeft -= 14;
+      else if (gDrag.px > r.right - 48) $('g-stage').scrollLeft += 14;
+    }, 80);
+  }
+  e.preventDefault();
+  const days = Math.round((e.clientX - gDrag.x0) / DAY_W);
+  if (days !== gDrag.days) {
+    gDrag.days = days;
+    gDrag.el.style.transform = `translate(${days * DAY_W}px, 0)`;
+    const tip = dragTip();
+    tip.textContent = dmy(snapWorkDay(addDays(gDrag.row.start, days)));
+    tip.style.display = 'block';
+    tip.style.left = (e.clientX + 12) + 'px';
+    tip.style.top = (e.clientY - 30) + 'px';
+  }
+}, {passive: false});
+
+function endDrag(commit) {
+  if (!gDrag) return;
+  const drag = gDrag; gDrag = null;
+  if (drag.scrollTimer) clearInterval(drag.scrollTimer);
+  drag.el.classList.remove('dragging');
+  drag.el.style.transform = '';
+  const tip = document.getElementById('g-tip');
+  if (tip) tip.style.display = 'none';
+  if (!commit || !drag.started) return;   // обычный клик — открыть карточку
+  window.__draggedAt = Date.now();        // подавляем клик, который шлёт палец после drag
+  if (drag.days === 0) return;
+  const target = snapWorkDay(addDays(drag.row.start, drag.days));
+  if (target !== drag.row.start) commitBarMove(drag.id, target);
+}
+
+document.addEventListener('pointerup', () => endDrag(true));
+document.addEventListener('pointercancel', () => endDrag(false));
 
 function setView(v) {
   VIEW = v;
@@ -1378,7 +1490,10 @@ document.addEventListener('click', e => {
     return;
   }
   const bar = e.target.closest('.bar');
-  if (bar) { openTask(Number(bar.dataset.id)); return; }
+  if (bar) {
+    if (Date.now() - (window.__draggedAt || 0) < 500) return;  // палец закончил drag — не открывать
+    openTask(Number(bar.dataset.id)); return;
+  }
   const card = e.target.closest('.card');
   if (card) {
     if (Date.now() - (window.__draggedAt || 0) < 500) return;  // палец закончил drag — не открывать
@@ -1410,6 +1525,20 @@ document.addEventListener('keydown', e => {
     closeDlg(); closePicker();
   }
   if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('card')) openTask(e.target.dataset.id);
+  if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.target.closest && e.target.closest('.bar')) {
+    const bar = e.target.closest('.bar');
+    if (canDragBar() && PLAN) {
+      const row = PLAN.rows.find(r => r.id === Number(bar.dataset.id));
+      if (row && row.start) {
+        e.preventDefault();
+        const dir = e.key === 'ArrowLeft' ? -1 : 1;
+        let d = addDays(row.start, dir), guard = 0;
+        while (isOffDay(d) && guard++ < 31) d = addDays(d, dir);
+        if (d !== row.start) commitBarMove(row.id, d);
+      }
+    }
+    return;
+  }
   if (e.key === 'Enter' && e.target.closest && e.target.closest('.bar')) openTask(Number(e.target.closest('.bar').dataset.id));
 });
 

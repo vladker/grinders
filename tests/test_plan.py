@@ -163,6 +163,30 @@ def test_links_are_returned_with_their_lag(conn):
     assert links[0]["lag"] == 2
 
 
+def test_drag_moves_the_whole_chain(conn):
+    """Перетаскивание бара: сдвиг старта предшественника тянет преемников после пересчёта."""
+    first = _task(conn, "основа", duration=2)
+    second = _task(conn, "след", duration=2)
+    with tx(conn):
+        board.depend(conn, second, first, USER)
+
+    rows = _rows(conn)
+    assert rows["основа"]["start"] == "2026-12-29"
+    assert rows["основа"]["finish"] == "2026-12-30"
+    assert rows["след"]["start"] == "2026-12-31"
+
+    # drag из веб-борда: set_start на предшественнике + reschedule
+    with tx(conn):
+        board.set_schedule(conn, first, USER, start_at=_ts(2027, 1, 4))
+    result = plan.reschedule_board(conn, BOARD, USER, ts=TODAY)
+    assert result["changed"] >= 2
+    rows = {r["title"]: r for r in result["rows"]}
+    assert rows["основа"]["start"] == "2027-01-04"
+    assert rows["основа"]["finish"] == "2027-01-05"
+    assert rows["след"]["start"] == "2027-01-06"
+    assert rows["след"]["finish"] == "2027-01-07"
+
+
 def test_reschedule_saves_calc_and_is_idempotent(conn):
     """Расчёт пишется в calc-поля, повтор ничего не меняет, в журнале — строка plan."""
     task_id = _task(conn, "основа", duration=3)
